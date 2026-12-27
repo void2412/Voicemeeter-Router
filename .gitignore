@@ -1,0 +1,17 @@
+# graphify: keep the shareable outputs, ignore cache and machine-local state
+graphify-out/*
+!graphify-out/graph.json
+!graphify-out/graph.html
+!graphify-out/GRAPH_REPORT.md
+
+# Claude Code: per-machine settings (may hold local permissions/tokens)
+.claude/settings.local.json
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
