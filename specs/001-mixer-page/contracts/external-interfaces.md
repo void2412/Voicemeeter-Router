@@ -30,6 +30,7 @@ Functions used: `Login`, `Logout`, `GetVoicemeeterType`, `IsParametersDirty`, `G
 | 0 or more | Success |
 | `Login` below 0 | Show the "cannot connect" message with the number |
 | `IsParametersDirty` below 0, or any reading function below 0 | Voicemeeter is not available: show the disconnected message, and check again at the next step |
+| `SetParameter...` 0, but the value does not change | Another program may have logged out: `Logout`, `Login`, write once more |
 | `SetParameter...` -2 | As above |
 | `SetParameter...` other negative | The change failed: show the error with the parameter's name, read again |
 

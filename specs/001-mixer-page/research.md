@@ -105,6 +105,17 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
   changed device names. An ASIO driver that is installed without any Windows audio device sends none; it
   appears after a restart of the application.
 
+## 10a. Changes ignored after another program logs out
+
+- **Found** on 2026-12-29 with `patch.asio[9]` of an unused strip: while a second program is logged in, everything
+  works. After it has logged out, `SetParameterFloat` still returns 0 but changes nothing, also 3 seconds later. Reading
+  still works.
+- **Decision**: `Logout` and `Login`, then write once more, but only after a change was not confirmed. This takes about
+  0.25 seconds, in which the window stands still. Values were right at once after 10 of 10 logins.
+- **Alternatives**: `Login` without `Logout` returns -2 and does not help. Voicemeeter does not report that another
+  program has left, so it cannot be done earlier.
+- **Limit**: The new login includes a logout, so it has the same effect on other programs that are logged in.
+
 ## 11. Settings and log
 
 - **Decision**: TOML in the user's application data folder. The log is a text file beside it, and is started

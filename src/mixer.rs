@@ -122,6 +122,8 @@ pub struct Mixer {
     names: BTreeMap<String, NewName>,
     /// Newly chosen devices Voicemeeter has not reported yet, by bus.
     devices: BTreeMap<usize, NewDevice>,
+    /// Voicemeeter ignored a change, so it may ignore all of them until the next login.
+    reconnect: bool,
     errors: Vec<String>,
     /// Off cells shown as muted, as (strip, bus).
     // shortcut: forgotten when the application closes, store them in the settings if that annoys users
@@ -140,18 +142,22 @@ pub struct Mixer {
 struct Change {
     target: f32,
     written: Option<Written>,
+    /// Written once more after a new login; the next time it is an error.
+    repeated: bool,
 }
 
 struct NewDevice {
     /// `None` for no device.
     target: Option<Output>,
     written: Option<Instant>,
+    repeated: bool,
 }
 
 struct NewName {
     target: String,
     old: String,
     written: Option<Instant>,
+    repeated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -221,6 +227,7 @@ impl Mixer {
             pending: BTreeMap::new(),
             names: BTreeMap::new(),
             devices: BTreeMap::new(),
+            reconnect: false,
             errors: Vec::new(),
             muted: HashSet::new(),
             faders: Faders::default(),
@@ -235,6 +242,19 @@ impl Mixer {
     pub fn step(&mut self, now: Instant) -> bool {
         let Some(remote) = self.remote.clone() else { return false };
         let before = self.connection;
+        if self.reconnect {
+            if let Err(code) = remote.reconnect() {
+                // Tried again in the next step.
+                if before != Connection::Disconnected {
+                    log::error!("the new login to Voicemeeter failed ({code})");
+                }
+                self.connection = Connection::Disconnected;
+                self.forget();
+                return self.connection != before;
+            }
+            self.reconnect = false;
+            self.repeat_all();
+        }
         let mut read = true;
         self.connection = match remote.dirty() {
             Ok(false) if before != Connection::Disconnected && self.names.is_empty() && self.devices.is_empty() => {
@@ -252,11 +272,7 @@ impl Mixer {
                 | self.work_on_names(&*remote, now)
                 | self.work_on_devices(&*remote, now));
         if self.connection != Connection::Connected {
-            self.pending.clear();
-            self.names.clear();
-            self.devices.clear();
-            self.switched_on.clear();
-            self.heard = [MIN_LEVEL; 16];
+            self.forget();
         } else {
             if read || finished {
                 (0..8).for_each(|strip| self.follow(strip));
@@ -266,6 +282,31 @@ impl Mixer {
             self.muted = muted;
         }
         self.connection != before || finished || (read && self.connection == Connection::Connected)
+    }
+
+    /// Without a connection there is nothing to wait for.
+    fn forget(&mut self) {
+        self.pending.clear();
+        self.names.clear();
+        self.devices.clear();
+        self.switched_on.clear();
+        self.heard = [MIN_LEVEL; 16];
+    }
+
+    /// Whatever is not confirmed yet may have been ignored too.
+    fn repeat_all(&mut self) {
+        self.pending.values_mut().for_each(|change| (change.written, change.repeated) = (None, true));
+        self.names.values_mut().for_each(|name| (name.written, name.repeated) = (None, true));
+        self.devices.values_mut().for_each(|device| (device.written, device.repeated) = (None, true));
+    }
+
+    /// Whether a change that was not confirmed in time gets a second chance.
+    fn repeat(&mut self, parameter: &str, repeated: bool) -> bool {
+        if !repeated {
+            log::warn!("Voicemeeter ignored the change of {parameter}; logging in again to repeat it");
+            self.reconnect = true;
+        }
+        !repeated
     }
 
     /// Without its VAIO extension, a hardware strip or bus has no working device in Windows.
@@ -292,7 +333,7 @@ impl Mixer {
                 if now >= due && (reported - value).abs() <= tolerance {
                     continue;
                 }
-                if now > due + CONFIRM {
+                if now > due + CONFIRM && !self.repeat(&parameter, change.repeated) {
                     failed.push(format!("Voicemeeter did not confirm the change of {parameter}."));
                     continue;
                 }
@@ -339,7 +380,7 @@ impl Mixer {
                 if is_name_accepted(&name.target, reported) && (*reported != name.old || late) {
                     continue;
                 }
-                if late {
+                if late && !self.repeat(&parameter, name.repeated) {
                     failed.push(format!("Voicemeeter did not confirm the change of {parameter}."));
                     continue;
                 }
@@ -375,7 +416,7 @@ impl Mixer {
                 if self.reports_device(bus, new.target.as_ref()) {
                     continue;
                 }
-                if now > at + CONFIRM_DEVICE {
+                if now > at + CONFIRM_DEVICE && !self.repeat(&format!("Bus[{bus}].device"), new.repeated) {
                     let name = if name.is_empty() { "None" } else { name };
                     failed.push(format!("Voicemeeter did not switch {} to \"{name}\".", BUSES[bus]));
                     continue;
@@ -435,7 +476,7 @@ impl Mixer {
         let offered = device.as_ref().is_none_or(|d| Self::allows(bus, d.kind) && self.choices(d.kind).contains(d));
         let possible = self.connection == Connection::Connected && bus < DEVICE_BUSES && offered;
         if possible && !self.is_selected(bus, device.as_ref()) {
-            self.devices.insert(bus, NewDevice { target: device, written: None });
+            self.devices.insert(bus, NewDevice { target: device, written: None, repeated: false });
         }
     }
 
@@ -461,7 +502,7 @@ impl Mixer {
         let parameter = format!("{}.Label", line.parameter());
         if self.connection == Connection::Connected && self.text(&parameter) != name {
             let old = self.texts[&parameter].clone();
-            self.names.insert(parameter, NewName { target: name.into(), old, written: None });
+            self.names.insert(parameter, NewName { target: name.into(), old, written: None, repeated: false });
         }
     }
 
@@ -607,7 +648,7 @@ impl Mixer {
         if self.connection != Connection::Connected || target.is_nan() || self.number(&parameter) == target {
             return;
         }
-        self.pending.entry(parameter).or_insert(Change { target, written: None }).target = target;
+        self.pending.entry(parameter).or_insert(Change { target, written: None, repeated: false }).target = target;
     }
 
     /// Messages about failed changes since the last call.
@@ -880,6 +921,70 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_was_ignored_is_repeated_after_a_new_login() {
+        let speakers = Output { name: "Speakers".into(), kind: Kind::Wdm };
+        let mut rig = Rig::new(|_| ());
+        rig.mixer.set_outputs(vec![speakers.clone()]);
+        type Change = fn(&mut Mixer);
+        let changes: [(&str, Change); 4] = [
+            ("Strip[1].Mute=1", |mixer| mixer.set_strip_mute(1, true)),
+            ("Bus[1].Gain=-3", |mixer| mixer.set_bus_level(1, -3.0)),
+            ("Bus[6].Label=Chat", |mixer| mixer.set_name(Line::Bus(6), "Chat")),
+            ("Bus[3].device.wdm=Speakers", |mixer| {
+                let device = mixer.choices(Kind::Wdm).pop();
+                mixer.set_device(3, device);
+            }),
+        ];
+        for (i, (write, change)) in changes.into_iter().enumerate() {
+            rig.fake.state().deaf = true;
+            change(&mut rig.mixer);
+            rig.steps(270);
+            assert_eq!(rig.fake.take_writes(), [write, write]);
+            assert_eq!(rig.fake.state().reconnects, i + 1, "{write}");
+        }
+        assert_eq!(rig.mixer.take_errors(), [""; 0]);
+        assert_eq!((rig.fake.number("Strip[1].Mute"), rig.fake.number("Bus[1].Gain")), (1.0, -3.0));
+        assert_eq!((rig.mixer.name(Line::Bus(6)).as_str(), rig.mixer.bus(3).device.as_str()), ("Chat", "Speakers"));
+        // One login is enough for several changes.
+        rig.fake.state().deaf = true;
+        (0..8).for_each(|strip| rig.mixer.set_send(strip, 0, true));
+        rig.steps(100);
+        assert_eq!(rig.fake.state().reconnects, 5);
+        assert!((0..8).all(|strip| rig.fake.number(&format!("Strip[{strip}].A1")) == 1.0));
+    }
+
+    #[test]
+    fn a_repeated_large_change_still_moves_in_small_steps() {
+        let mut rig = Rig::new(|f| f.state().deaf = true);
+        rig.mixer.set_level(0, 0, -60.0);
+        rig.steps(100);
+        let written = levels_written(&rig);
+        let again = 1 + written.windows(2).position(|w| w[1] > w[0]).expect("not repeated");
+        // Both times from 0 dB, where the level still was.
+        for levels in [&written[..again], &written[again..]] {
+            assert_eq!((levels[0], levels[levels.len() - 1]), (-MAX_STEP, -60.0), "{written:?}");
+            assert!(levels.windows(2).all(|w| (w[1] - w[0]).abs() <= MAX_STEP + 0.001), "{written:?}");
+        }
+        assert_eq!(rig.fake.number("Strip[0].GainLayer[0]"), -60.0);
+    }
+
+    #[test]
+    fn a_failed_login_is_tried_again_and_writes_nothing_meanwhile() {
+        let mut rig = Rig::new(|f| {
+            f.state().deaf = true;
+            f.state().refuse_login = true;
+        });
+        rig.mixer.set_strip_mute(0, true);
+        rig.steps(50);
+        assert_eq!(rig.mixer.connection(), Connection::Disconnected);
+        assert_eq!(rig.fake.take_writes(), ["Strip[0].Mute=1"]);
+        rig.fake.state().refuse_login = false;
+        rig.steps(5);
+        assert_eq!(rig.mixer.connection(), Connection::Connected);
+        assert_eq!((rig.fake.take_writes(), rig.mixer.strip(0).mute), (vec![], false));
+    }
+
+    #[test]
     fn asio_inputs_are_patched_one_channel_at_a_time() {
         let mut rig = Rig::new(|f| {
             f.put("patch.asio[0]", 1.0);
@@ -898,7 +1003,7 @@ mod tests {
         assert_eq!(rig.fake.take_writes(), ["patch.asio[1]=0"]);
         rig.fake.state().ignore.insert("patch.asio[3]".into());
         rig.mixer.next_patch(3);
-        rig.steps(50);
+        rig.steps(60);
         assert_eq!((rig.mixer.patch(3), rig.mixer.take_errors().len()), (0, 1));
     }
 
@@ -911,13 +1016,15 @@ mod tests {
         rig.mixer.set_device(2, Some(speakers.clone()));
         rig.steps(240);
         assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Speakers", 0));
+        rig.steps(250);
+        assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Speakers", 0));
         rig.steps(20);
         assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Old", 1));
         rig.fake.state().refuse.insert("Bus[2].device.wdm".into());
         rig.mixer.set_device(2, Some(speakers.clone()));
         rig.steps(2);
         assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Old", 1));
-        assert_eq!(rig.fake.take_writes(), ["Bus[2].device.wdm=Speakers"]);
+        assert_eq!(rig.fake.take_writes(), ["Bus[2].device.wdm=Speakers", "Bus[2].device.wdm=Speakers"]);
         // Lost with the connection, not written later.
         rig.mixer.set_device(2, Some(speakers));
         rig.fake.state().online = false;
@@ -942,13 +1049,13 @@ mod tests {
         }
         assert_eq!(rig.mixer.take_errors(), [""; 0]);
 
-        // Without a license Voicemeeter may leave it off: one message, no endless attempts.
+        // Without a license Voicemeeter may leave it off: a second attempt, one message, no endless attempts.
         rig.fake.state().ignore.insert("Bus[1].VAIO".into());
         rig.fake.put("Bus[1].VAIO", 0.0);
-        rig.steps(50);
+        rig.steps(60);
         rig.fake.put("Strip[0].Mute", 1.0);
         rig.steps(50);
-        assert_eq!(rig.fake.take_writes(), ["Bus[1].VAIO=1"]);
+        assert_eq!(rig.fake.take_writes(), ["Bus[1].VAIO=1", "Bus[1].VAIO=1"]);
         assert_eq!(rig.mixer.take_errors().len(), 1);
     }
 
@@ -1091,7 +1198,7 @@ mod tests {
                 |f| {
                     f.state().ignore.insert("Strip[0].A1".to_string());
                 },
-                27,
+                54,
             ),
         ];
         for (break_it, steps) in breaks {
@@ -1107,16 +1214,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_write_is_given_half_a_second() {
+    fn an_unconfirmed_write_is_given_half_a_second_twice() {
         let mut rig = Rig::new(|f| {
             f.state().ignore.insert("Strip[0].A1".to_string());
         });
         rig.mixer.set_send(0, 0, true);
         rig.steps(25);
+        assert_eq!(rig.fake.state().reconnects, 0);
+        rig.steps(25);
+        assert_eq!(rig.fake.state().reconnects, 1);
         assert!(rig.mixer.strip(0).sends[0]);
         assert_eq!(rig.mixer.take_errors(), NOTHING);
-        rig.steps(2);
+        rig.steps(4);
         assert!(!rig.mixer.strip(0).sends[0]);
+        assert_eq!(rig.fake.state().reconnects, 1);
         assert_eq!(rig.mixer.take_errors().len(), 1);
     }
 
@@ -1376,7 +1487,7 @@ mod tests {
                 set.insert("Bus[1].Label".into());
             }
             rig.mixer.set_name(Line::Bus(1), "New");
-            rig.steps(30);
+            rig.steps(60);
             assert!(!rig.mixer.is_name_pending(Line::Bus(1)));
             assert_eq!(rig.mixer.name(Line::Bus(1)), "Old");
             assert_eq!(rig.mixer.take_errors().len(), 1);

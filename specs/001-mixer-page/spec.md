@@ -293,6 +293,9 @@ on the whole page.
   this, for example without the license, the user MUST be told once and it MUST NOT be tried repeatedly.
 - **FR-012b**: Only one application MUST control Voicemeeter at a time. A newly started one MUST close the one before
   it and wait for that before connecting. If that takes longer than 5 seconds, it MUST say so and not connect.
+- **FR-012c**: A change that Voicemeeter does not carry out in time MUST be repeated once after a new login, before it
+  is reported as an error. Voicemeeter ignores changes from this application after another program that controls it
+  has disconnected.
 - **FR-013**: Any level the application changes MUST stay between -60 dB and +12 dB, and a change of
   more than 6 dB MUST be applied as a fade. Turning a send on, unmuting
   or changing an output device MUST NOT raise any level.
