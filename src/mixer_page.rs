@@ -16,9 +16,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ContentMask, Context, Element, ElementId, Entity,
-    FocusHandle, GlobalElementId, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, Point, Role,
-    ScrollEvent, ScrollHandle, SharedString, Window, canvas, div, fill, point, px, rgb, size, white,
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ContentMask, Context, DragMoveEvent, Element, ElementId,
+    Entity, FocusHandle, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    Pixels, Point, Role, ScrollEvent, ScrollHandle, SharedString, Window, canvas, div, fill, point, px, rgb, size,
+    white,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -140,6 +141,8 @@ pub struct MixerPage {
     /// The faders of the headings, by `Line::index`.
     overall: Vec<Entity<SliderState>>,
     tracks: Tracks,
+    /// The strip or bus being dragged, and the gap it would go to.
+    target: Option<(Line, usize)>,
 }
 
 impl MixerPage {
@@ -165,6 +168,7 @@ impl MixerPage {
             levels,
             overall,
             tracks: Tracks::default(),
+            target: None,
             scroll: ScrollHandle::new(),
             cell_focus: (0..64).map(|_| cx.focus_handle().tab_stop(true).tab_index(0)).collect(),
             name_focus: Line::all().map(|_| cx.focus_handle()).collect(),
@@ -213,6 +217,67 @@ impl MixerPage {
         let delta = event.delta.pixel_delta(window.line_height());
         self.scroll.set_offset(self.limit(self.scroll.offset() + delta));
         cx.notify();
+    }
+
+    fn relocate(&mut self, line: Line, gap: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.settings.update(cx, |settings, cx| {
+            cx.notify();
+            settings.change(|s| s.relocate(line, gap))
+        });
+        if let Err(e) = saved {
+            log::error!("the new order cannot be saved: {e}");
+            window.push_notification(Notification::error(format!("The new order cannot be saved: {e}")), cx);
+        }
+    }
+
+    fn dragged(&mut self, event: &DragMoveEvent<Line>, _: &mut Window, cx: &mut Context<Self>) {
+        let line = *event.drag(cx);
+        let mouse = event.event.position;
+        let cells = event.bounds.origin + point(STRIP_WIDTH, BUS_HEIGHT) + self.limit(self.scroll.offset());
+        let gap = match line {
+            Line::Strip(_) => (mouse.y - cells.y) / CELL_HEIGHT,
+            Line::Bus(_) => (mouse.x - cells.x) / CELL_WIDTH,
+        };
+        let gap = gap.round().clamp(0., 8.) as usize;
+        let place = self.settings.read(cx).place(line);
+        let moves = event.bounds.contains(&mouse) && gap != place && gap != place + 1;
+        let target = moves.then_some((line, gap));
+        if self.target != target {
+            self.target = target;
+            cx.notify();
+        }
+    }
+
+    fn dropped(&mut self, line: &Line, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, gap)) = self.target.take().filter(|(target, _)| target == line) {
+            self.relocate(*line, gap, window, cx);
+        }
+    }
+
+    /// Alt and an arrow key do the same as dragging.
+    fn key_on_name(&mut self, line: Line, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !event.keystroke.modifiers.alt {
+            return;
+        }
+        let place = self.settings.read(cx).place(line);
+        let gap = match (line, event.keystroke.key.as_str()) {
+            (Line::Strip(_), "up") | (Line::Bus(_), "left") if place > 0 => place - 1,
+            (Line::Strip(_), "down") | (Line::Bus(_), "right") if place < 7 => place + 2,
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.relocate(line, gap, window, cx);
+    }
+
+    /// A line where the dragged strip or bus would go.
+    fn mark(&self, strips: bool, cx: &App) -> Option<impl IntoElement + use<>> {
+        let (line, gap) = self.target.filter(|_| cx.has_active_drag())?;
+        let mark = div().absolute().bg(rgb(THUMB));
+        match line {
+            Line::Strip(_) if strips => Some(mark.left_0().w_full().h(px(4.)).top(CELL_HEIGHT * gap as f32 - px(2.))),
+            Line::Bus(_) if !strips => Some(mark.top_0().h_full().w(px(4.)).left(CELL_WIDTH * gap as f32 - px(2.))),
+            _ => None,
+        }
     }
 
     pub fn open_properties(&mut self, line: Line, cx: &mut Context<Self>) {
@@ -290,6 +355,7 @@ impl MixerPage {
         let name = SharedString::from(self.name(line, cx));
         let position = format!("{} · {}", self.word(line, cx), line.position());
         let right_click = cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open_properties(line, cx));
+        let key = cx.listener(move |this, event: &KeyDownEvent, window, cx| this.key_on_name(line, event, window, cx));
         div()
             .v_flex()
             .min_w_0()
@@ -297,7 +363,7 @@ impl MixerPage {
                 div()
                     .h_flex()
                     .child(
-                        div().flex_1().min_w_0().on_mouse_down(MouseButton::Right, right_click).child(
+                        div().flex_1().min_w_0().on_mouse_down(MouseButton::Right, right_click).on_key_down(key).child(
                             Button::new(("name", line.index()))
                                 .ghost()
                                 .small()
@@ -307,7 +373,11 @@ impl MixerPage {
                                 .accessibility_label(format!("{position}: {name}"))
                                 .tooltip(name.clone())
                                 // For the keyboard.
-                                .on_click(cx.listener(move |this, _, _, cx| this.open_properties(line, cx)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !cx.has_active_drag() {
+                                        this.open_properties(line, cx);
+                                    }
+                                }))
                                 .child(div().w_full().min_w_0().truncate().font_semibold().child(name)),
                         ),
                     )
@@ -360,13 +430,26 @@ impl MixerPage {
         self.button_and_fader(button, Fader::Heading(line), format!("{word}, level"), level, !mute, cx)
     }
 
+    /// Can be dragged, except by its fader and mute button.
+    fn heading(&self, line: Line, muted: bool, cx: &Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let name = SharedString::from(self.name(line, cx));
+        let (width, height) = match line {
+            Line::Strip(_) => (STRIP_WIDTH, CELL_HEIGHT),
+            Line::Bus(_) => (CELL_WIDTH, BUS_HEIGHT),
+        };
+        tile(muted, cx)
+            .w(width)
+            .h(height)
+            .id(("heading", line.index()))
+            .cursor_grab()
+            .on_drag(line, move |_, mouse, _, cx| cx.new(|_| Dragged { name: name.clone(), mouse }))
+    }
+
     fn strip_heading(&self, i: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
         let line = Line::Strip(i);
-        tile(self.mixer.read(cx).strip(i).mute, cx)
+        self.heading(line, self.mixer.read(cx).strip(i).mute, cx)
             .flex()
             .items_center()
-            .w(STRIP_WIDTH)
-            .h(CELL_HEIGHT)
             .child(div().flex_1().min_w_0().child(self.name_and_position(line, cx)))
             .child(div().flex_none().w(px(150.)).px_2().child(self.controls(line, cx)))
     }
@@ -376,11 +459,9 @@ impl MixerPage {
         let mixer = self.mixer.read(cx);
         let bus = mixer.bus(i);
         let missing = !mixer.device_available(i);
-        tile(bus.mute, cx)
+        self.heading(line, bus.mute, cx)
             .v_flex()
             .pt_1()
-            .w(CELL_WIDTH)
-            .h(BUS_HEIGHT)
             .gap_1()
             .child(self.name_and_position(line, cx))
             .child(div().px_2().child(self.controls(line, cx)))
@@ -395,7 +476,11 @@ impl MixerPage {
                     .accessibility_label(format!("{}, output device: {device}", self.word(line, cx)))
                     .tooltip(device.clone())
                     // For the keyboard.
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_outputs(i, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !cx.has_active_drag() {
+                            this.open_outputs(i, cx);
+                        }
+                    }))
                     .child(div().w_full().min_w_0().truncate().text_xs().child(device));
                 this.child(div().on_mouse_down(MouseButton::Right, right_click).child(button))
                     .when(missing, |this| this.child(unavailable(cx)))
@@ -520,15 +605,24 @@ impl MixerPage {
 
     fn grid(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let offset = self.limit(self.scroll.offset());
+        let settings = self.settings.read(cx);
+        let (strips, buses) = (settings.strips(), settings.buses());
         let focused = Line::all().find(|line| self.name_focus[line.index()].is_focused(window));
         div()
             .v_flex()
             .size_full()
+            .on_drag_move(cx.listener(Self::dragged))
+            .on_drop(cx.listener(Self::dropped))
             .child(
                 div().flex().flex_none().on_scroll(cx.listener(Self::scroll)).child(corner()).child(
                     // Moves sideways with the cells below it.
                     div().flex_1().min_w_0().overflow_hidden().child(
-                        div().flex().relative().left(offset.x).children((0..8).map(|i| self.bus_heading(i, cx))),
+                        div()
+                            .flex()
+                            .relative()
+                            .left(offset.x)
+                            .children(buses.map(|i| self.bus_heading(i, cx)))
+                            .children(self.mark(false, cx)),
                     ),
                 ),
             )
@@ -540,13 +634,18 @@ impl MixerPage {
                     .child(
                         // Moves up and down with the cells beside it.
                         div().flex_none().h_full().overflow_hidden().on_scroll(cx.listener(Self::scroll)).child(
-                            div().v_flex().relative().top(offset.y).children((0..8).map(|i| self.strip_heading(i, cx))),
+                            div()
+                                .v_flex()
+                                .relative()
+                                .top(offset.y)
+                                .children(strips.map(|i| self.strip_heading(i, cx)))
+                                .children(self.mark(true, cx)),
                         ),
                     )
                     .child(div().relative().flex_1().min_w_0().h_full().scrollbar(&self.scroll, Both).child(
                         div().id("cells").size_full().overflow_scroll().track_scroll(&self.scroll).child(
                             div().v_flex().w(CELL_WIDTH * 8.).children(
-                                (0..8).map(|strip| div().flex().children((0..8).map(|bus| self.cell(strip, bus, cx)))),
+                                strips.map(|strip| div().flex().children(buses.map(|bus| self.cell(strip, bus, cx)))),
                             ),
                         ),
                     )),
@@ -554,7 +653,7 @@ impl MixerPage {
             // Tooltips need a mouse; this shows shortened names to keyboard users.
             .children(focused.map(|line| {
                 div().flex_none().p_2().text_sm().border_t_1().border_color(cx.theme().border).child(format!(
-                    "{} · {}: {}",
+                    "{} · {}: {} (move it with Alt and the arrow keys)",
                     self.word(line, cx),
                     line.position(),
                     self.name(line, cx)
@@ -576,6 +675,33 @@ fn tile(muted: bool, cx: &App) -> gpui_kit::Div {
     } else {
         theme.secondary
     })
+}
+
+/// The name beside the mouse while a strip or bus is dragged. Small, so that the mark stays in sight.
+struct Dragged {
+    name: SharedString,
+    /// The mouse, seen from the corner of the heading.
+    mouse: Point<Pixels>,
+}
+
+impl Render for Dragged {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = div()
+            .id("dragged")
+            .test_support()
+            .max_w(CELL_WIDTH)
+            .truncate()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(THUMB))
+            .bg(cx.theme().secondary)
+            .text_color(cx.theme().foreground)
+            .font_semibold()
+            .child(self.name.clone());
+        div().pl(self.mouse.x + px(12.)).pt(self.mouse.y + px(12.)).child(name)
+    }
 }
 
 /// Draws a slider larger. Its sizes are fixed, but relative to the size of text.
@@ -785,6 +911,138 @@ mod tests {
             assert!(window.find(("name", 0usize)).label().unwrap().len() > 300);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn headings_are_dragged_to_another_place_with_their_cells(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("vmr-drag-{}", std::process::id()));
+        let file = folder.join("settings.toml");
+        let settings = Settings::load(&file).unwrap();
+        let fake = Arc::new(Fake::potato());
+        let devices = Arc::new(FakeDevices::new(original_name));
+        let window = open_with(cx, fake.clone(), devices, settings, 1900., 1000.);
+        fake.take_writes();
+        let order = |cx: &mut TestAppContext| {
+            act(cx, window, |w, _| {
+                let sorted = |offset: usize, across: bool| {
+                    let place = |i: &usize| {
+                        let at = w.find(("name", offset + i)).bounds().center();
+                        // The cells must be in line with their heading.
+                        let cell = w.find(("cell", if across { *i } else { i * 8 })).bounds();
+                        let (at, cell) = if across {
+                            (at.x, (cell.left(), cell.right()))
+                        } else {
+                            (at.y, (cell.top(), cell.bottom()))
+                        };
+                        assert!(cell.0 <= at && at <= cell.1);
+                        at
+                    };
+                    let mut order: Vec<usize> = (0..8).collect();
+                    order.sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap());
+                    order.iter().map(|i| i + 1).collect::<Vec<_>>()
+                };
+                (sorted(0, false), sorted(8, true))
+            })
+        };
+        let start: Vec<usize> = (1..=8).collect();
+        assert_eq!(order(cx), (start.clone(), start.clone()));
+
+        // Strip 8 by its name to the upper half of strip 2; bus 7 beside its name to the right half of bus 1.
+        act(cx, window, |w, cx| {
+            let to = w.find(("cell", 8usize)).bounds();
+            w.drag(w.find(("name", 7usize)).bounds().center(), point(px(300.), to.top() + px(8.)), cx);
+        });
+        let strips = vec![1, 8, 2, 3, 4, 5, 6, 7];
+        assert_eq!(order(cx), (strips.clone(), start));
+        act(cx, window, |w, cx| {
+            let (from, to) = (w.find(("name", 14usize)).bounds(), w.find(("cell", 0usize)).bounds());
+            let below = from.bottom_left() + point(px(4.), px(8.));
+            w.drag(below, point(to.right() - px(20.), from.center().y), cx);
+        });
+        let buses = vec![1, 7, 2, 3, 4, 5, 6, 8];
+        assert_eq!(order(cx), (strips.clone(), buses.clone()));
+        let saved = Settings::load(&file).unwrap();
+        assert_eq!((saved.strips()[1], saved.buses()[1]), (7, 6));
+
+        // Dropped at its own place, or outside the grid: nothing moves, and no window opens.
+        let windows = cx.windows().len();
+        act(cx, window, |w, cx| {
+            let name = w.find(("name", 14usize)).bounds();
+            w.drag(name.center(), name.center() + point(px(10.), px(0.)), cx);
+        });
+        act(cx, window, |w, cx| w.drag(w.find(("name", 0usize)).bounds().center(), point(px(40.), px(600.)), cx));
+        // A fader moves its level only.
+        act(cx, window, |w, cx| {
+            let bar = w.find_by_label("Strip 1, level").bounds();
+            w.drag(bar.center(), bar.center() + point(px(0.), px(300.)), cx);
+        });
+        advance(cx, 100);
+        assert_eq!(order(cx), (strips, buses));
+        assert_eq!(cx.windows().len(), windows);
+
+        // By keyboard, and not beyond the end.
+        let page = shell(cx, window).read_with(cx, |shell, _| shell.page.clone());
+        for (name, key) in [(0, "alt-up"), (0, "alt-down"), (0, "alt-down"), (15, "alt-left"), (15, "left")] {
+            act(cx, window, |w, cx| page.read(cx).name_focus[name].clone().focus(w, cx));
+            act(cx, window, |w, cx| w.press(key, cx));
+        }
+        assert_eq!(order(cx), (vec![8, 2, 1, 3, 4, 5, 6, 7], vec![1, 7, 2, 3, 4, 5, 8, 6]));
+        // A cell still switches its own strip and bus.
+        fake.take_writes();
+        act(cx, window, |w, cx| w.click_at(("cell", 7 * 8 + 6usize), point(px(4.), px(4.)), cx));
+        run(cx, &fake, 100);
+        assert_eq!(fake.take_writes(), ["Strip[7].B2=1"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_dragged_heading_follows_the_mouse(cx: &mut TestAppContext) {
+        let window = open(cx, Arc::new(Fake::potato()), 1900., 1000.);
+        for (line, way) in [(Line::Strip(7), point(px(0.), px(-300.))), (Line::Bus(6), point(px(-700.), px(0.)))] {
+            let start = act(cx, window, |w, _| w.find(("name", line.index())).bounds().center());
+            let button = MouseButton::Left;
+            let down = MouseDownEvent { button, position: start, click_count: 1, ..Default::default() };
+            act(cx, window, |w, cx| w.dispatch_event(PlatformInput::MouseDown(down), cx));
+            let mut seen = Vec::new();
+            for position in [start + point(px(3.), px(3.)), start + way] {
+                let to = gpui_kit::MouseMoveEvent { position, pressed_button: Some(button), ..Default::default() };
+                act(cx, window, |w, cx| w.dispatch_event(PlatformInput::MouseMove(to), cx));
+                seen.push(act(cx, window, |w, _| w.find("dragged").bounds().origin));
+            }
+            assert_eq!(seen, [start + point(px(15.), px(15.)), start + way + point(px(12.), px(12.))]);
+            let up = MouseUpEvent { button, position: start + way, click_count: 1, ..Default::default() };
+            act(cx, window, |w, cx| w.dispatch_event(PlatformInput::MouseUp(up), cx));
+            act(cx, window, |w, _| assert!(w.try_find("dragged").is_none()));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_can_be_dragged_in_a_scrolled_page_and_is_kept_if_not_saved(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("vmr-drag-small-{}", std::process::id()));
+        let settings = Settings::load(&folder.join("settings.toml")).unwrap();
+        let devices = Arc::new(FakeDevices::new(original_name));
+        let window = open_with(cx, Arc::new(Fake::potato()), devices, settings, 900., 600.);
+        let shell = shell(cx, window);
+        let strips = |cx: &mut TestAppContext| {
+            let page = shell.read_with(cx, |shell, _| shell.page.clone());
+            page.read_with(cx, |page, cx| page.settings.read(cx).strips().map(|i| i + 1))
+        };
+        let above = |cx: &mut TestAppContext, strip: usize, other: usize| {
+            act(cx, window, |w, cx| {
+                let [from, to] = [strip, other].map(|i| w.find(("name", i - 1)).bounds());
+                w.drag(from.center(), to.center() - point(px(0.), px(10.)), cx);
+            });
+        };
+        act(cx, window, |w, cx| w.scroll(("cell", 2usize), ScrollDelta::Pixels(point(px(0.), px(-150.))), cx));
+        above(cx, 6, 4);
+        assert_eq!(strips(cx), [1, 2, 3, 6, 4, 5, 7, 8]);
+        // The file cannot be replaced.
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        above(cx, 5, 6);
+        assert_eq!(strips(cx), [1, 2, 3, 6, 4, 5, 7, 8]);
+        act(cx, window, |w, cx| assert_eq!(w.notifications(cx).len(), 1));
+        std::fs::remove_file(&folder).unwrap();
     }
 
     fn places(cx: &mut TestAppContext, window: AnyWindowHandle) -> [Point<Pixels>; 3] {

@@ -19,6 +19,11 @@ bus = "Bus"
 strips = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 cells = [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ...] # 8 strips of 8 buses
 
+# The strips from top to bottom and the buses from left to right, each number from 1 to 8 once.
+[order]
+strips = [1, 8, 2, 3, 4, 5, 6, 7]
+buses = [1, 2, 3, 4, 5, 6, 7, 8]
+
 # Buffers in samples, vaio-1 (strip 1 and A1) to vaio-8 (strip 8 and B3):
 # 768, 1024, 1536, 2048, 3072, 4096, 5120, 6144 or 7168.
 [buffers]
