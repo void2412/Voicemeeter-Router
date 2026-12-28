@@ -1,0 +1,50 @@
+# Contract: Voicemeeter and Windows
+
+These are all outside settings the application may read or change. Anything not listed is not touched.
+
+## Voicemeeter Remote API
+
+`i` is the strip or bus (0-7), `j` the bus (0-7).
+
+| Parameter | Read | Write | Written when |
+|---|---|---|---|
+| `Strip[i].A1` ... `A5`, `B1` ... `B3` | yes | 0 or 1 | Cell button |
+| `Strip[i].GainLayer[j]` | yes | -60 to +12 | Cell fader; strip's overall fader (all 8) |
+| `Strip[i].Mute`, `Bus[i].Mute` | yes | 0 or 1 | Mute button |
+| `Bus[i].Gain` | yes | -60 to +12 | Bus fader, change of 6 dB or less |
+| `Bus[i].FadeTo` | no | `(dB, 300)` | Bus fader, change over 6 dB |
+| `Strip[i].Label`, `Bus[i].Label` | yes | text | Renaming |
+| `Bus[0-4].device.name` | yes | no | |
+| `Bus[0-4].device.wdm` | no | device name; empty text for none | Output device list |
+| `Bus[0].device.asio` | no | device name | Output device list, A1 only |
+
+Functions used: `Login`, `Logout`, `GetVoicemeeterType`, `IsParametersDirty`, `GetParameterFloat`,
+`GetParameterStringW`, `SetParameterFloat`, `SetParameterStringW`, `Output_GetDeviceNumber`,
+`Output_GetDeviceDescW`.
+
+| Result | Meaning for the application |
+|---|---|
+| 0 or more | Success |
+| -2 | Voicemeeter is not running: show the disconnected message |
+| other negative | The change failed: show the error with the parameter's name, read again |
+
+## Windows device names
+
+| Pin | Playback device: original name | Belongs to | Recording device: original name | Belongs to |
+|---|---|---|---|---|
+| 1-5 | `Voicemeeter In 1` ... `In 5` | Strip 1-5 | `Voicemeeter Out A1` ... `A5` | A1-A5 |
+| 6 | `Voicemeeter Input` | Strip 6 | `Voicemeeter Out B1` | B1 |
+| 7 | `Voicemeeter AUX Input` | Strip 7 | `Voicemeeter Out B2` | B2 |
+| 8 | `Voicemeeter VAIO3 Input` | Strip 8 | `Voicemeeter Out B3` | B3 |
+
+- A device is only considered if its driver path contains `vbvoicemeetervaio` and a pin number. All other
+  devices are ignored, so a physical device can never be renamed.
+- Read: name, driver path, state. Written: name only, after a rename or "Apply to Windows".
+- Pins 1-5 are missing without the VAIO Extension. That is not an error.
+
+## What the interfaces offer to the rest of the application
+
+Each has one real version and one fake for tests.
+
+- `Remote`: check for changes, edition, read a number, read text, write a number, write text, list output devices.
+- `DeviceNames`: list Voicemeeter's virtual devices with pin, id and name; rename one by id.
