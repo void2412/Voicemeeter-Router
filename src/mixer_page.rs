@@ -1,0 +1,1078 @@
+//! The Mixer page: a grid of strips by buses.
+
+use crate::device_names::{DeviceNames, Format, VirtualDevice};
+use crate::effects::{self, Effects};
+use crate::mixer::{Cell, Connection, DEVICE_BUSES, Line, MAX_LEVEL, MIN_LEVEL, Mixer};
+use crate::properties::{self, Properties};
+use crate::settings::Settings;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis::Both};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ContentMask, Context, Element, ElementId, Entity,
+    FocusHandle, GlobalElementId, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, Point, Role,
+    ScrollEvent, ScrollHandle, SharedString, Window, canvas, div, fill, point, px, rgb, size, white,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+const CELL_WIDTH: Pixels = px(168.);
+const CELL_HEIGHT: Pixels = px(76.);
+const STRIP_WIDTH: Pixels = px(310.);
+const BUS_HEIGHT: Pixels = px(168.);
+/// How much bigger the sliders are than the usual ones.
+const SLIDER_SCALE: f32 = 1.25;
+/// The width of the knob at that scale.
+const KNOB: Pixels = px(20.);
+const GREEN: u32 = 0x4caf50;
+const METER: u32 = 0x69df6f;
+const THUMB: u32 = 0x6fbbf5;
+const MUTED_TILE: u32 = 0x341d19;
+/// Cells under the mouse.
+const TILE_HOVER: u32 = 0x363636;
+const MUTED_HOVER: u32 = 0x4d2a24;
+const MUTED_TRACK: u32 = 0x6a4a45;
+
+#[derive(Clone, Copy)]
+enum Fader {
+    Cell(usize, usize),
+    Heading(Line),
+}
+
+impl Fader {
+    fn set(self, mixer: &mut Mixer, level: f32) {
+        match self {
+            Self::Cell(strip, bus) => mixer.set_level(strip, bus, level),
+            Self::Heading(Line::Strip(i)) => mixer.set_strip_level(i, level),
+            Self::Heading(Line::Bus(i)) => mixer.set_bus_level(i, level),
+        }
+    }
+}
+
+/// The windows a strip or bus can have.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Extra {
+    Properties,
+    Effects,
+}
+
+/// Where the page has drawn a slider.
+struct Track {
+    fader: Fader,
+    level: f32,
+    bounds: Bounds<Pixels>,
+    /// The rest is scrolled out of sight.
+    visible: Bounds<Pixels>,
+}
+
+type Tracks = Rc<RefCell<Vec<Track>>>;
+
+/// The bars that move with the sound, on the scale of the sliders. They lie over the page, so that it is not
+/// drawn again for each movement.
+pub struct Meters {
+    mixer: Entity<Mixer>,
+    tracks: Tracks,
+}
+
+impl Meters {
+    /// The bars to draw, and the part of the window each may cover.
+    fn bars(&self, cx: &App) -> Vec<(Bounds<Pixels>, Bounds<Pixels>)> {
+        let mixer = self.mixer.read(cx);
+        let mut bars = Vec::new();
+        for Track { fader, level, bounds, visible } in &*self.tracks.borrow() {
+            let sound = match *fader {
+                Fader::Cell(strip, bus) => mixer.cell_meter(strip, bus),
+                Fader::Heading(Line::Strip(i)) => mixer.strip_meter(i),
+                Fader::Heading(Line::Bus(i)) => mixer.bus_meter(i),
+            };
+            let end = bounds.size.width * part(sound);
+            let knob = bounds.size.width * part(*level);
+            // On both sides of the knob, not over it.
+            for (from, to) in [(px(0.), end.min(knob - KNOB / 2.)), (knob + KNOB / 2., end)] {
+                if to > from {
+                    let origin = bounds.origin + point(from, px(0.));
+                    bars.push((Bounds::new(origin, size(to - from, bounds.size.height)), *visible));
+                }
+            }
+        }
+        bars
+    }
+}
+
+impl Render for Meters {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        // Asked for only while painting: by then the page below has noted its sliders.
+        let paint = move |_, _, window: &mut Window, cx: &mut App| {
+            for (bar, visible) in this.read(cx).bars(cx) {
+                window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
+                    window.paint_quad(fill(bar, rgb(METER)));
+                });
+            }
+        };
+        canvas(|_, _, _| (), paint).absolute().size_full()
+    }
+}
+
+pub struct MixerPage {
+    mixer: Entity<Mixer>,
+    settings: Entity<Settings>,
+    devices: Option<Arc<dyn DeviceNames>>,
+    /// The formats of the Voicemeeter devices in Windows.
+    formats: HashMap<Line, Format>,
+    /// The open windows of the strips and buses; `None` while one is opening.
+    windows: HashMap<(Line, Extra), Option<AnyWindowHandle>>,
+    scroll: ScrollHandle,
+    name_focus: Vec<FocusHandle>,
+    cell_focus: Vec<FocusHandle>,
+    /// The faders of the cells, row by row.
+    levels: Vec<Entity<SliderState>>,
+    /// The faders of the headings, by `Line::index`.
+    overall: Vec<Entity<SliderState>>,
+    tracks: Tracks,
+}
+
+impl MixerPage {
+    pub fn new(
+        mixer: Entity<Mixer>,
+        settings: Entity<Settings>,
+        devices: Option<Arc<dyn DeviceNames>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_in(&mixer, window, Self::mixer_changed).detach();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        // A new size can move the cells; they are drawn first and the headings follow one frame later.
+        cx.observe_window_bounds(window, |_, window, cx| cx.on_next_frame(window, |_, _, cx| cx.notify())).detach();
+        let levels = (0..64).map(|i| slider(cx, Fader::Cell(i / 8, i % 8))).collect();
+        let overall = Line::all().map(|line| slider(cx, Fader::Heading(line))).collect();
+        Self {
+            mixer,
+            settings,
+            devices,
+            formats: HashMap::new(),
+            windows: HashMap::new(),
+            levels,
+            overall,
+            tracks: Tracks::default(),
+            scroll: ScrollHandle::new(),
+            cell_focus: (0..64).map(|_| cx.focus_handle().tab_stop(true).tab_index(0)).collect(),
+            name_focus: Line::all().map(|_| cx.focus_handle()).collect(),
+        }
+    }
+
+    pub fn meters(&self) -> Meters {
+        Meters { mixer: self.mixer.clone(), tracks: self.tracks.clone() }
+    }
+
+    fn mixer_changed(&mut self, mixer: Entity<Mixer>, window: &mut Window, cx: &mut Context<Self>) {
+        for error in mixer.update(cx, |mixer, _| mixer.take_errors()) {
+            window.push_notification(Notification::error(error), cx);
+        }
+        let state = mixer.read(cx);
+        let cells = (0..8).flat_map(|i| state.strip(i).levels);
+        let overall = (0..8).map(|i| state.strip(i).level).chain((0..8).map(|i| state.bus(i).level));
+        let levels: Vec<f32> = cells.chain(overall).collect();
+        for (fader, level) in self.levels.iter().chain(&self.overall).zip(levels) {
+            if fader.read(cx).value().end() != level {
+                fader.update(cx, |fader, cx| fader.set_value(level, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut Mixer)) {
+        self.mixer.update(cx, |mixer, cx| {
+            change(mixer);
+            cx.notify();
+        });
+    }
+
+    pub fn set_formats(&mut self, devices: &[VirtualDevice], cx: &mut Context<Self>) {
+        self.formats = devices.iter().filter_map(|device| Some((device.pin, device.format?))).collect();
+        cx.notify();
+    }
+
+    /// How far the cells are scrolled. The handle itself may be beyond the end until the next frame.
+    fn limit(&self, offset: Point<Pixels>) -> Point<Pixels> {
+        offset.max(&-self.scroll.max_offset()).min(&Point::default())
+    }
+
+    /// The cells scroll by themselves; this lets the wheel work over the headings too.
+    fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(window.line_height());
+        self.scroll.set_offset(self.limit(self.scroll.offset() + delta));
+        cx.notify();
+    }
+
+    pub fn open_properties(&mut self, line: Line, cx: &mut Context<Self>) {
+        let title = format!("{} · {}", self.word(line, cx), line.position());
+        let (mixer, settings, devices) = (self.mixer.clone(), self.settings.clone(), self.devices.clone());
+        self.open(line, Extra::Properties, title.clone(), px(400.), cx, move |window, cx| {
+            cx.new(|cx| Properties::new(line, title, mixer, settings, devices, window, cx))
+        });
+    }
+
+    pub fn open_effects(&mut self, line: Line, cx: &mut Context<Self>) {
+        let title = format!("{} · {} · Sound effects", self.word(line, cx), line.position());
+        self.open(line, Extra::Effects, title.clone(), effects::window_height(line), cx, move |_, cx| {
+            cx.new(|_| Effects { line, title })
+        });
+    }
+
+    /// Opens the window, or brings it to the front if it is already open.
+    fn open<V: Render>(
+        &mut self,
+        line: Line,
+        extra: Extra,
+        title: String,
+        height: Pixels,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) {
+        let key = (line, extra);
+        match self.windows.get(&key) {
+            Some(None) => return,
+            Some(Some(window)) if window.update(cx, |_, window, _| window.activate_window()).is_ok() => return,
+            _ => self.windows.insert(key, None),
+        };
+        let window = gpui_kit::open_window(properties::window_options(&title, height, cx), cx, build);
+        cx.spawn(async move |this, cx| {
+            let opened = window.await.inspect_err(|e| log::error!("the window \"{title}\" does not open: {e}"));
+            this.update(cx, |this, _| match opened {
+                Ok((window, _)) => this.windows.insert(key, Some(window)),
+                Err(_) => this.windows.remove(&key),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Strip 1" or the word the user chose instead.
+    fn word(&self, line: Line, cx: &App) -> String {
+        let words = &self.settings.read(cx).words;
+        match line {
+            Line::Strip(i) => format!("{} {}", words.strip, i + 1),
+            Line::Bus(i) => format!("{} {}", words.bus, i + 1),
+        }
+    }
+
+    /// The name set in Voicemeeter, or the position if there is none.
+    fn name(&self, line: Line, cx: &App) -> String {
+        let mixer = self.mixer.read(cx);
+        let name = match line {
+            Line::Strip(i) => mixer.strip(i).name,
+            Line::Bus(i) => mixer.bus(i).name,
+        };
+        if name.is_empty() { line.position().into() } else { name }
+    }
+
+    fn name_and_position(&self, line: Line, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let name = SharedString::from(self.name(line, cx));
+        let position = format!("{} · {}", self.word(line, cx), line.position());
+        div()
+            .v_flex()
+            .min_w_0()
+            .child(
+                div()
+                    .h_flex()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Button::new(("name", line.index()))
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .justify_start()
+                                .track_focus(&self.name_focus[line.index()])
+                                .accessibility_label(format!("{position}: {name}"))
+                                .tooltip(name.clone())
+                                // For the keyboard; the mouse can right-click anywhere on the heading.
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_properties(line, cx)))
+                                .child(div().w_full().min_w_0().truncate().font_semibold().child(name)),
+                        ),
+                    )
+                    .child(
+                        Button::new(("effects", line.index()))
+                            .ghost()
+                            .border_1()
+                            .border_color(cx.theme().muted_foreground.opacity(0.4))
+                            .xsmall()
+                            .flex_none()
+                            .label("Fx")
+                            .accessibility_label(format!("{}, sound effects", self.word(line, cx)))
+                            .tooltip("Sound effects")
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_effects(line, cx))),
+                    ),
+            )
+            .child(div().px_2().text_xs().text_color(cx.theme().muted_foreground).child(position))
+            .children(self.formats.get(&line).map(|format| {
+                let text = SharedString::from(format!("{} bit, {} Hz", format.bits, format.rate));
+                div()
+                    .id(("heading-format", line.index()))
+                    .role(Role::Label)
+                    .aria_label(text.clone())
+                    .test_support()
+                    .px_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text)
+            }))
+    }
+
+    /// The mute button, the overall fader and its level.
+    fn controls(&self, line: Line, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let mixer = self.mixer.read(cx);
+        let (mute, level) = match line {
+            Line::Strip(i) => (mixer.strip(i).mute, mixer.strip(i).level),
+            Line::Bus(i) => (mixer.bus(i).mute, mixer.bus(i).level),
+        };
+        let word = self.word(line, cx);
+        let button = speaker(("mute", line.index()), !mute, cx)
+            .toggled(mute)
+            .accessibility_label(format!("Mute {word}"))
+            .tooltip(if mute { "Unmute" } else { "Mute" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.change(cx, |mixer| match line {
+                    Line::Strip(i) => mixer.set_strip_mute(i, !mute),
+                    Line::Bus(i) => mixer.set_bus_mute(i, !mute),
+                });
+            }));
+        self.button_and_fader(button, Fader::Heading(line), format!("{word}, level"), level, !mute, cx)
+    }
+
+    fn strip_heading(&self, i: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let line = Line::Strip(i);
+        tile(self.mixer.read(cx).strip(i).mute, cx)
+            .flex()
+            .items_center()
+            .w(STRIP_WIDTH)
+            .h(CELL_HEIGHT)
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.open_properties(line, cx)))
+            .child(div().flex_1().min_w_0().child(self.name_and_position(line, cx)))
+            .child(div().flex_none().w(px(150.)).px_2().child(self.controls(line, cx)))
+    }
+
+    fn bus_heading(&self, i: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let line = Line::Bus(i);
+        let mixer = self.mixer.read(cx);
+        let bus = mixer.bus(i);
+        let missing = !mixer.device_available(i);
+        tile(bus.mute, cx)
+            .v_flex()
+            .pt_1()
+            .w(CELL_WIDTH)
+            .h(BUS_HEIGHT)
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.open_properties(line, cx)))
+            .gap_1()
+            .child(self.name_and_position(line, cx))
+            .child(div().px_2().child(self.controls(line, cx)))
+            .when(i < DEVICE_BUSES, |this| {
+                let device = if bus.device.is_empty() { "None".into() } else { bus.device };
+                this.child(div().px_2().text_xs().truncate().child(device))
+                    .when(missing, |this| this.child(unavailable(cx)))
+            })
+    }
+
+    /// Empty while off. A click on it, but not on its controls, switches it on and off.
+    fn cell(&self, strip: usize, bus: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let mixer = self.mixer.read(cx);
+        let cell = mixer.cell(strip, bus);
+        let index = strip * 8 + bus;
+        let label = format!("{} to {}", self.word(Line::Strip(strip), cx), self.word(Line::Bus(bus), cx));
+        let names = format!("{} → {}", self.name(Line::Strip(strip), cx), self.name(Line::Bus(bus), cx));
+        let set = move |to: Cell| {
+            cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, |mixer| mixer.set_cell(strip, bus, to)))
+        };
+        let tile = tile(cell == Cell::Muted, cx)
+            .id(("cell", index))
+            .role(Role::CheckBox)
+            .aria_label(if cell == Cell::Muted { format!("{label}, muted") } else { label.clone() })
+            .aria_toggled((cell == Cell::On).into())
+            .test_support()
+            .track_focus(&self.cell_focus[index])
+            .focus_visible(|style| style.border_color(cx.theme().ring))
+            .cursor_pointer()
+            .hover(|style| {
+                let light = if cell == Cell::Muted { MUTED_HOVER } else { TILE_HOVER };
+                style.bg(rgb(light)).border_color(cx.theme().muted_foreground)
+            })
+            .w(CELL_WIDTH)
+            .h(CELL_HEIGHT)
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px_2()
+            .on_click(set(if cell == Cell::Off { Cell::On } else { Cell::Off }));
+        if cell == Cell::Off {
+            return tile.tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx));
+        }
+        let on = cell == Cell::On;
+        let button = speaker(("send", index), on, cx)
+            .toggled(!on)
+            .accessibility_label(format!("Mute {label}"))
+            .tooltip(if on { "Mute" } else { "Unmute" })
+            .on_click(set(if on { Cell::Muted } else { Cell::On }));
+        let level = mixer.strip(strip).levels[bus];
+        tile.child(self.button_and_fader(button, Fader::Cell(strip, bus), format!("{label}, level"), level, on, cx))
+    }
+
+    fn button_and_fader(
+        &self,
+        button: Button,
+        fader: Fader,
+        label: String,
+        level: f32,
+        on: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let state = match fader {
+            Fader::Cell(strip, bus) => &self.levels[strip * 8 + bus],
+            Fader::Heading(line) => &self.overall[line.index()],
+        };
+        let slider = Slider::new(state)
+            .accessibility_label(label)
+            // Darker than the meters.
+            .bg(if on { rgb(GREEN).opacity(0.4) } else { rgb(MUTED_TRACK) })
+            .text_color(rgb(THUMB));
+        // Seen before the slider sees it: the second press of a double-click must not move the fader.
+        let press = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            if event.button == MouseButton::Left && event.click_count > 1 {
+                cx.stop_propagation();
+                this.change(cx, |mixer| fader.set(mixer, 0.0));
+            }
+        });
+        div()
+            .v_flex()
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    // A press on or beside the controls must not also count as a click on the cell.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(button)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pr_1()
+                            .capture_any_mouse_down(press)
+                            .child(Bigger(self.with_track(slider, fader, level, on).into_any_element())),
+                    ),
+            )
+            .child(div().h_flex().justify_end().text_xs().child(percent(level)))
+    }
+
+    /// Notes where the slider is drawn, for its meter.
+    fn with_track(&self, slider: Slider, fader: Fader, level: f32, on: bool) -> impl IntoElement + use<> {
+        let tracks = self.tracks.clone();
+        let note = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let visible = window.content_mask().bounds;
+                tracks.borrow_mut().push(Track { fader, level, bounds, visible });
+            },
+        );
+        let track = div()
+            .w_full()
+            .h_1p5()
+            .rounded_full()
+            .bg(rgb(if on { GREEN } else { MUTED_TRACK }).opacity(0.2))
+            .child(note.size_full());
+        // Seen while the mouse is over the slider.
+        let light = div().absolute().inset_0().rounded_full().group_hover("slider", |s| s.bg(white().opacity(0.15)));
+        div()
+            .group("slider")
+            .relative()
+            .w_full()
+            .child(light)
+            .child(div().absolute().inset_0().flex().items_center().child(track))
+            .child(slider)
+    }
+
+    fn grid(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let offset = self.limit(self.scroll.offset());
+        let focused = Line::all().find(|line| self.name_focus[line.index()].is_focused(window));
+        div()
+            .v_flex()
+            .size_full()
+            .child(
+                div().flex().flex_none().on_scroll(cx.listener(Self::scroll)).child(corner()).child(
+                    // Moves sideways with the cells below it.
+                    div().flex_1().min_w_0().overflow_hidden().child(
+                        div().flex().relative().left(offset.x).children((0..8).map(|i| self.bus_heading(i, cx))),
+                    ),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        // Moves up and down with the cells beside it.
+                        div().flex_none().h_full().overflow_hidden().on_scroll(cx.listener(Self::scroll)).child(
+                            div().v_flex().relative().top(offset.y).children((0..8).map(|i| self.strip_heading(i, cx))),
+                        ),
+                    )
+                    .child(div().relative().flex_1().min_w_0().h_full().scrollbar(&self.scroll, Both).child(
+                        div().id("cells").size_full().overflow_scroll().track_scroll(&self.scroll).child(
+                            div().v_flex().w(CELL_WIDTH * 8.).children(
+                                (0..8).map(|strip| div().flex().children((0..8).map(|bus| self.cell(strip, bus, cx)))),
+                            ),
+                        ),
+                    )),
+            )
+            // Tooltips need a mouse; this shows shortened names to keyboard users.
+            .children(focused.map(|line| {
+                div().flex_none().p_2().text_sm().border_t_1().border_color(cx.theme().border).child(format!(
+                    "{} · {}: {}",
+                    self.word(line, cx),
+                    line.position(),
+                    self.name(line, cx)
+                ))
+            }))
+    }
+}
+
+/// The columns are the mixes.
+fn corner() -> impl IntoElement {
+    div().flex_none().h_flex().justify_center().w(STRIP_WIDTH).h(BUS_HEIGHT).text_lg().font_semibold().child("Mixes")
+}
+
+/// One rectangle of the grid, tinted red when muted.
+fn tile(muted: bool, cx: &App) -> gpui_kit::Div {
+    let theme = cx.theme();
+    div().flex_none().border_2().border_color(theme.background).bg(if muted {
+        rgb(MUTED_TILE).into()
+    } else {
+        theme.secondary
+    })
+}
+
+/// Draws a slider larger. Its sizes are fixed, but relative to the size of text.
+struct Bigger(AnyElement);
+
+impl Element for Bigger {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let size = window.rem_size() * SLIDER_SCALE;
+        (window.with_rem_size(Some(size), |window| self.0.request_layout(window, cx)), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let size = window.rem_size() * SLIDER_SCALE;
+        window.with_rem_size(Some(size), |window| self.0.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let size = window.rem_size() * SLIDER_SCALE;
+        window.with_rem_size(Some(size), |window| self.0.paint(window, cx));
+    }
+}
+
+fn slider(cx: &mut Context<MixerPage>, fader: Fader) -> Entity<SliderState> {
+    let slider = cx.new(|_| SliderState::new().min(MIN_LEVEL).max(MAX_LEVEL).step(0.5));
+    cx.subscribe(&slider, move |this, _, event: &SliderEvent, cx| {
+        if let SliderEvent::Change(level) = event {
+            this.change(cx, |mixer| fader.set(mixer, level.end()));
+        }
+    })
+    .detach();
+    slider
+}
+
+/// A speaker while sound passes, a crossed-out one on red while it does not.
+fn speaker(id: (&'static str, usize), on: bool, cx: &App) -> Button {
+    let button = Button::new(id).small();
+    if on {
+        return button.ghost().icon(IconName::Volume2);
+    }
+    button.danger().bg(cx.theme().danger).text_color(white()).icon(Icon::new(IconName::VolumeX).text_color(white()))
+}
+
+/// Where a level is within the range, from 0 to 1.
+fn part(level: f32) -> f32 {
+    (level - MIN_LEVEL) / (MAX_LEVEL - MIN_LEVEL)
+}
+
+/// The whole range as 0 to 100 %, evenly spread over the decibels, so 0 dB is 83 %.
+fn percent(level: f32) -> String {
+    format!("{:.0}%", part(level) * 100.)
+}
+
+fn unavailable(cx: &App) -> impl IntoElement {
+    div().px_2().text_xs().text_color(cx.theme().danger).child("Unavailable")
+}
+
+/// What to show instead of the grid.
+fn message(connection: Connection) -> Option<String> {
+    Some(match connection {
+        Connection::Connected => return None,
+        Connection::NotInstalled => {
+            "Voicemeeter was not found on this computer. Install Voicemeeter Potato, then start this application again."
+                .into()
+        }
+        Connection::CannotConnect(code) => format!(
+            "Voicemeeter refused the connection ({code}). It accepts only 4 connected programs at a time. \
+             Close another one, then start this application again."
+        ),
+        Connection::Disconnected => {
+            "Voicemeeter is not running. The mixer appears here as soon as Voicemeeter Potato is started.".into()
+        }
+        Connection::Unsupported(edition) => {
+            let edition = match edition {
+                1 => "Voicemeeter Standard",
+                2 => "Voicemeeter Banana",
+                _ => "This edition of Voicemeeter",
+            };
+            format!("{edition} is not supported yet. Please start Voicemeeter Potato.")
+        }
+    })
+}
+
+impl Render for MixerPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tracks.borrow_mut().clear();
+        match message(self.mixer.read(cx).connection()) {
+            Some(text) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    div()
+                        .id("message")
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .test_support()
+                        .max_w(px(520.))
+                        .text_center()
+                        .child(text),
+                )
+                .into_any_element(),
+            None => self.grid(window, cx).into_any_element(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::{advance, open, open_with, shell};
+    use crate::device_names::{fake::Fake as FakeDevices, original_name};
+    use crate::remote::{Stage, fake::Fake};
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{MouseUpEvent, PlatformInput, ScrollDelta, TestAppContext};
+
+    #[gpui_kit::test]
+    fn cells_are_in_order_and_follow_voicemeeter(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        let window = open(cx, fake.clone(), 1900., 1000.);
+        let check = |cx: &mut TestAppContext, on: Option<(usize, usize)>| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let cell = |strip: usize, bus: usize| window.find(("cell", strip * 8 + bus));
+                for strip in 0..8 {
+                    for bus in 0..8 {
+                        let this = cell(strip, bus);
+                        assert_eq!(this.label(), Some(format!("Strip {} to Bus {}", strip + 1, bus + 1).as_str()));
+                        assert_eq!(this.checked(), Some(on == Some((strip, bus))));
+                        assert!(bus == 0 || this.bounds().left() >= cell(strip, bus - 1).bounds().right());
+                        assert!(strip == 0 || this.bounds().top() >= cell(strip - 1, bus).bounds().bottom());
+                    }
+                }
+            })
+            .unwrap();
+        };
+        check(cx, None);
+        fake.put("Strip[6].B2", 1.0);
+        advance(cx, 40);
+        check(cx, Some((6, 6)));
+    }
+
+    #[gpui_kit::test]
+    fn headings_stay_in_place_and_in_line_while_cells_scroll(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        fake.put_text("Strip[0].Label", &"A very long name ".repeat(20));
+        let window = open(cx, fake, 900., 600.);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let left = |w: &Window, id: (&'static str, usize)| w.find(id).bounds().left();
+            let top = |w: &Window, id: (&'static str, usize)| w.find(id).bounds().top();
+            let measure = |w: &Window| {
+                (
+                    left(w, ("name", 8)) - left(w, ("cell", 0usize)),
+                    top(w, ("name", 0usize)) - top(w, ("cell", 0usize)),
+                    left(w, ("name", 0usize)),
+                    top(w, ("name", 8)),
+                )
+            };
+            let (before, cell) = (measure(window), window.find(("cell", 0usize)).bounds().origin);
+            // One gesture scrolls in one direction.
+            for delta in [point(px(-90.), px(0.)), point(px(0.), px(-60.))] {
+                window.scroll(("cell", 2usize), ScrollDelta::Pixels(delta), cx);
+            }
+            window.render_frame(cx);
+            assert_eq!(window.find(("cell", 0usize)).bounds().origin, cell - point(px(90.), px(60.)));
+            assert_eq!(measure(window), before);
+            // The long name is shortened to the heading, and the whole of it is still read out.
+            assert!(window.find(("name", 0usize)).bounds().size.width < STRIP_WIDTH);
+            assert!(window.find(("name", 0usize)).label().unwrap().len() > 300);
+        })
+        .unwrap();
+    }
+
+    fn places(cx: &mut TestAppContext, window: AnyWindowHandle) -> [Point<Pixels>; 3] {
+        act(cx, window, |w, _| [("cell", 0usize), ("name", 0usize), ("name", 8)].map(|id| w.find(id).bounds().origin))
+    }
+
+    #[gpui_kit::test]
+    fn the_wheel_moves_headings_and_cells_together_or_not_at_all(cx: &mut TestAppContext) {
+        // Everything fits: nothing may move, wherever the mouse is.
+        let window = open(cx, Arc::new(Fake::potato()), 1900., 1000.);
+        let before = places(cx, window);
+        let over = [("cell", 2usize), ("name", 2), ("name", 10)];
+        for id in over {
+            for delta in [point(px(0.), px(-90.)), point(px(-90.), px(0.))] {
+                act(cx, window, |w, cx| w.scroll(id, ScrollDelta::Pixels(delta), cx));
+                assert_eq!(places(cx, window), before);
+            }
+        }
+        // Too small: the same distance for all, over a heading as well as over a cell.
+        let window = open(cx, Arc::new(Fake::potato()), 900., 600.);
+        for id in over {
+            let before = places(cx, window);
+            act(cx, window, |w, cx| w.scroll(id, ScrollDelta::Pixels(point(px(0.), px(-20.))), cx));
+            let after = places(cx, window);
+            let moved = point(px(0.), px(-20.));
+            assert_eq!(after, [before[0] + moved, before[1] + moved, before[2]], "{id:?}");
+        }
+        // Far beyond the end, and then a larger window.
+        act(cx, window, |w, cx| w.scroll(("cell", 18usize), ScrollDelta::Pixels(point(px(0.), px(-9000.))), cx));
+        let shift = |[cell, strip, _]: [Point<Pixels>; 3]| ((strip.y - cell.y) - (before[1].y - before[0].y)).abs();
+        let now = places(cx, window);
+        assert!(shift(now) < px(1.), "{now:?} {before:?}");
+        cx.simulate_window_resize(window, gpui_kit::size(px(900.), px(1000.)));
+        advance(cx, 100);
+        places(cx, window);
+        let now = places(cx, window);
+        assert!(shift(now) < px(1.), "{now:?} {before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn headings_show_the_format_and_follow_its_changes(cx: &mut TestAppContext) {
+        let devices = Arc::new(FakeDevices::new(original_name));
+        let window = open_with(cx, Arc::new(Fake::potato()), devices.clone(), Settings::default(), 1900., 1000.);
+        let shown = |cx: &mut TestAppContext, line: Line| {
+            advance(cx, 400);
+            act(cx, window, |w, _| {
+                w.try_find(("heading-format", line.index())).map(|format| format.label().unwrap().to_owned())
+            })
+        };
+        for line in Line::all() {
+            assert_eq!(shown(cx, line).as_deref(), Some("24 bit, 48000 Hz"));
+        }
+        let new = devices.formats("Bus(1)").unwrap().available[0];
+        devices.set_format("Bus(1)", &new).unwrap();
+        assert_eq!(shown(cx, Line::Bus(1)).as_deref(), Some("16 bit, 44100 Hz"));
+        assert_eq!(shown(cx, Line::Strip(1)).as_deref(), Some("24 bit, 48000 Hz"));
+        devices.devices.lock().unwrap().retain(|device| device.pin != Line::Bus(1));
+        devices.changed().store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(shown(cx, Line::Bus(1)), None);
+    }
+
+    #[gpui_kit::test]
+    fn sliders_show_the_sound_that_passes_them(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        fake.put("Strip[6].A1", 1.0);
+        fake.put("Strip[6].GainLayer[0]", -30.0);
+        fake.put("Bus[0].Gain", -30.0);
+        let window = open(cx, fake.clone(), 1900., 1000.);
+        let shell = shell(cx, window);
+        // The ends of the bars in dB: strip 7, bus A1 and the cell between them.
+        let shown = |cx: &mut TestAppContext| {
+            advance(cx, 40);
+            act(cx, window, |w, cx| {
+                let bars = shell.read(cx).meters.read(cx).bars(cx);
+                ["Strip 7, level", "Bus 1, level", "Strip 7 to Bus 1, level"].map(|slider| {
+                    let slider = w.find_by_label(slider).bounds();
+                    let on_it = bars.iter().filter(|(bar, _)| slider.contains(&bar.origin));
+                    let end = on_it.map(|(bar, _)| bar.right()).fold(slider.left(), Pixels::max);
+                    ((end - slider.left()) / slider.size.width * 72. - 60.).round()
+                })
+            })
+        };
+        assert_eq!(shown(cx), [-60., -60., -60.]);
+        // -18 dB on the last channel of the strip, -6 dB on one of the bus: beyond its knob.
+        fake.state().levels.extend([((Stage::Input, 25), 0.1259), ((Stage::Output, 7), 0.5012)]);
+        assert_eq!(shown(cx), [-18., -6., -48.]);
+        fake.put("Strip[6].Mute", 1.0);
+        fake.put("Bus[0].Mute", 1.0);
+        assert_eq!(shown(cx), [-60., -60., -60.]);
+        assert_eq!(fake.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn sound_moves_only_the_bars_and_only_while_visible(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        let window = open(cx, fake.clone(), 1900., 1000.);
+        let shell = shell(cx, window);
+        let (page, meters) = shell.read_with(cx, |shell, _| (shell.page.clone(), shell.meters.clone()));
+        let drawings = Rc::new(RefCell::new((0, 0)));
+        let count = drawings.clone();
+        cx.update(|cx| {
+            let both = count.clone();
+            cx.observe(&page, move |_, _| both.borrow_mut().0 += 1).detach();
+            cx.observe(&meters, move |_, _| count.borrow_mut().1 += 1).detach();
+        });
+        let play = |cx: &mut TestAppContext, level: f32| {
+            *drawings.borrow_mut() = (0, 0);
+            fake.state().levels.insert((Stage::Input, 0), level);
+            advance(cx, 20);
+            *drawings.borrow()
+        };
+        assert_eq!(play(cx, 0.1), (0, 1));
+        shell.update(cx, |shell, _| shell.visible = false);
+        assert_eq!(play(cx, 0.5), (0, 0));
+        shell.update(cx, |shell, _| shell.visible = true);
+        assert_eq!(play(cx, 0.5), (0, 1));
+    }
+
+    /// Lets `ms` pass for the fake as well as for the application.
+    fn run(cx: &mut TestAppContext, fake: &Fake, ms: u32) {
+        for _ in 0..ms / 20 {
+            fake.tick(20);
+            advance(cx, 20);
+        }
+    }
+
+    fn act<R>(cx: &mut TestAppContext, window: AnyWindowHandle, action: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        let result = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                action(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        result
+    }
+
+    #[gpui_kit::test]
+    fn a_cell_works_by_mouse_and_keyboard_and_changes_nothing_else(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        let window = open(cx, fake.clone(), 1900., 1000.);
+        const LEVEL: &str = "Strip 3 to Bus 6, level";
+
+        const CELL: (&str, usize) = ("cell", 2 * 8 + 5);
+        const SPEAKER: (&str, usize) = ("send", 2 * 8 + 5);
+        let press_space_on = |cx: &mut TestAppContext, id: (&'static str, usize)| {
+            act(cx, window, |w, cx| {
+                for _ in 0..300 {
+                    if w.find(id).focused() == Some(true) {
+                        return w.press("space", cx);
+                    }
+                    w.press("tab", cx);
+                }
+                panic!("the Tab key does not reach {id:?}");
+            });
+            run(cx, &fake, 100);
+        };
+        // An empty cell shows no controls. A click on it adds the route, a second one removes it.
+        for (write, controls) in [("Strip[2].B1=1", true), ("Strip[2].B1=0", false)] {
+            act(cx, window, |w, cx| {
+                assert_eq!(w.try_find(SPEAKER).is_some(), !controls);
+                w.click_at(CELL, point(px(4.), px(4.)), cx);
+            });
+            run(cx, &fake, 100);
+            assert_eq!(fake.take_writes(), [write]);
+            act(cx, window, |w, _| assert_eq!(w.try_find(SPEAKER).is_some(), controls));
+        }
+        // The same by keyboard, and the speaker mutes without removing the cell.
+        press_space_on(cx, CELL);
+        assert_eq!(fake.take_writes(), ["Strip[2].B1=1"]);
+        press_space_on(cx, SPEAKER);
+        assert_eq!(fake.take_writes(), ["Strip[2].B1=0"]);
+        act(cx, window, |w, cx| {
+            assert_eq!(w.find(CELL).label(), Some("Strip 3 to Bus 6, muted"));
+            assert_eq!(w.find(SPEAKER).checked(), Some(true));
+            w.click(SPEAKER, cx);
+        });
+        run(cx, &fake, 100);
+        assert_eq!(fake.take_writes(), ["Strip[2].B1=1"]);
+        press_space_on(cx, SPEAKER);
+        press_space_on(cx, SPEAKER);
+        assert_eq!(fake.take_writes(), ["Strip[2].B1=0", "Strip[2].B1=1"]);
+
+        act(cx, window, |w, cx| w.press("tab", cx));
+        act(cx, window, |w, cx| {
+            assert_eq!(w.find_by_label(LEVEL).focused(), Some(true));
+            w.press("left", cx);
+        });
+        run(cx, &fake, 100);
+        assert_eq!(fake.take_writes(), ["Strip[2].GainLayer[5]=-0.5"]);
+
+        act(cx, window, |w, cx| {
+            let bar = w.find_by_label(LEVEL).bounds();
+            let at = |x: f32| point(bar.left() + bar.size.width * x, bar.center().y);
+            w.drag(at(0.8), at(0.4), cx);
+        });
+        run(cx, &fake, 600);
+        let writes = fake.take_writes();
+        assert!(!writes.is_empty() && writes.iter().all(|w| w.starts_with("Strip[2].GainLayer[5]=")), "{writes:?}");
+        let level = fake.number("Strip[2].GainLayer[5]");
+        assert!((-34.0..-28.0).contains(&level), "{level}");
+        act(cx, window, |w, cx| {
+            assert_eq!(w.find_by_label(LEVEL).numeric_value(), Some(level as f64));
+            assert!(w.notifications(cx).is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_change_shows_an_error_and_returns_the_control(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        fake.put("Strip[0].A1", 1.0);
+        fake.state().refuse.insert("Strip[0].GainLayer[0]".into());
+        let window = open(cx, fake.clone(), 1900., 1000.);
+        act(cx, window, |w, cx| {
+            let bar = w.find_by_label("Strip 1 to Bus 1, level").bounds();
+            let left = point(bar.left() + px(4.), bar.center().y);
+            w.drag(left, left, cx);
+        });
+        run(cx, &fake, 100);
+        act(cx, window, |w, cx| {
+            assert_eq!(w.find_by_label("Strip 1 to Bus 1, level").numeric_value(), Some(0.0));
+            assert_eq!(w.notifications(cx).len(), 1);
+        });
+        assert_eq!(fake.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn headings_mute_and_move_only_their_own_strip_or_bus(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        let window = open(cx, fake.clone(), 1900., 1000.);
+        for (index, label, mute, level) in [
+            (2usize, "Strip 3, level", "Strip[2].Mute=1", "Strip[2].GainLayer["),
+            (8 + 4, "Bus 5, level", "Bus[4].Mute=1", "Bus[4]."),
+        ] {
+            act(cx, window, |w, cx| w.click(("mute", index), cx));
+            run(cx, &fake, 100);
+            assert_eq!(fake.take_writes(), [mute]);
+            act(cx, window, |w, cx| {
+                assert_eq!(w.find(("mute", index)).checked(), Some(true));
+                let bar = w.find_by_label(label).bounds();
+                let at = |x: f32| point(bar.left() + bar.size.width * x, bar.center().y);
+                w.drag(at(0.8), at(0.4), cx);
+            });
+            run(cx, &fake, 1000);
+            let writes = fake.take_writes();
+            assert!(!writes.is_empty() && writes.iter().all(|w| w.starts_with(level)), "{writes:?}");
+            act(cx, window, |w, cx| {
+                let shown = w.find_by_label(label).numeric_value().unwrap();
+                assert!((-34.0..-28.0).contains(&shown), "{shown}");
+                assert!(w.notifications(cx).is_empty());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_on_a_fader_resets_it(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        fake.put("Strip[2].B1", 1.0);
+        for bus in 0..8 {
+            fake.put(&format!("Strip[2].GainLayer[{bus}]"), -10.0);
+        }
+        fake.put("Strip[2].GainLayer[7]", -50.0);
+        fake.put("Bus[4].Gain", -10.0);
+        let window = open(cx, fake.clone(), 1900., 1000.);
+        let double_click = |cx: &mut TestAppContext, label: &str| {
+            for click_count in [1, 2] {
+                act(cx, window, |w, cx| {
+                    let bar = w.find_by_label(label).bounds();
+                    // Far left, where the first click alone silences everything.
+                    let position = point(bar.left() + px(2.), bar.center().y);
+                    let button = MouseButton::Left;
+                    let modifiers = Default::default();
+                    let down = MouseDownEvent { button, position, modifiers, click_count, first_mouse: false };
+                    w.dispatch_event(PlatformInput::MouseDown(down), cx);
+                    let up = MouseUpEvent { button, position, modifiers, click_count };
+                    w.dispatch_event(PlatformInput::MouseUp(up), cx);
+                });
+                run(cx, &fake, 100);
+            }
+            run(cx, &fake, 2000);
+        };
+        double_click(cx, "Strip 3 to Bus 6, level");
+        assert_eq!(fake.number("Strip[2].GainLayer[5]"), 0.0);
+        assert_eq!(fake.number("Strip[2].GainLayer[4]"), -10.0);
+        assert_eq!(fake.number("Strip[2].B1"), 1.0);
+        // The strip starts at 0 dB, so its first click moves it away and the second brings it back.
+        double_click(cx, "Strip 3, level");
+        assert_eq!(fake.number("Strip[2].GainLayer[5]"), 0.0);
+        assert_eq!(fake.number("Strip[2].GainLayer[4]"), -10.0);
+        assert_eq!(fake.number("Strip[2].GainLayer[7]"), -50.0);
+        double_click(cx, "Bus 5, level");
+        assert_eq!(fake.number("Bus[4].Gain"), 0.0);
+    }
+
+    #[test]
+    fn levels_are_shown_as_a_part_of_the_range() {
+        let shown = [-60.0, -24.0, -0.0, 12.0].map(percent);
+        assert_eq!(shown, ["0%", "50%", "83%", "100%"]);
+    }
+
+    #[test]
+    fn every_state_but_connected_has_its_own_message() {
+        let states = [
+            Connection::NotInstalled,
+            Connection::CannotConnect(-1),
+            Connection::Disconnected,
+            Connection::Unsupported(1),
+            Connection::Unsupported(2),
+        ];
+        let messages: std::collections::HashSet<_> = states.into_iter().map(|s| message(s).unwrap()).collect();
+        assert_eq!(messages.len(), states.len());
+        assert_eq!(message(Connection::Connected), None);
+    }
+}

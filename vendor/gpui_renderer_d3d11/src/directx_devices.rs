@@ -112,8 +112,14 @@ fn get_adapter(
     ID3D11DeviceContext,
     D3D_FEATURE_LEVEL,
 )> {
+    // Changed for Voicemeeter Router: this variable selects the software adapter (WARP).
+    let software = std::env::var_os("VOICEMEETER_ROUTER_SOFTWARE_DRAWING").is_some();
     for adapter_index in 0.. {
-        let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
+        let adapter: IDXGIAdapter1 = if software {
+            unsafe { dxgi_factory.EnumWarpAdapter()? }
+        } else {
+            unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? }
+        };
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let gpu_name = String::from_utf16_lossy(&desc.Description)
                 .trim_matches(char::from(0))
@@ -133,6 +139,9 @@ fn get_adapter(
         .log_err()
         {
             return Ok((adapter, device, context.unwrap(), feature_level));
+        }
+        if software {
+            anyhow::bail!("the software adapter does not work");
         }
     }
 

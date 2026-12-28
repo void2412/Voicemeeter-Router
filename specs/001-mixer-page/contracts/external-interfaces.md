@@ -9,10 +9,10 @@ These are all outside settings the application may read or change. Anything not 
 | Parameter | Read | Write | Written when |
 |---|---|---|---|
 | `Strip[i].A1` ... `A5`, `B1` ... `B3` | yes | 0 or 1 | Cell button |
-| `Strip[i].GainLayer[j]` | yes | -60 to +12 | Cell fader; strip's overall fader (all 8) |
+| `Strip[i].GainLayer[j]` | yes | -60 to +12 | Cell fader plus strip fader |
 | `Strip[i].Mute`, `Bus[i].Mute` | yes | 0 or 1 | Mute button |
-| `Bus[i].Gain` | yes | -60 to +12 | Bus fader, change of 6 dB or less |
-| `Bus[i].FadeTo` | no | `(dB, 300)` | Bus fader, change over 6 dB |
+| `Bus[i].Gain` | yes | -60 to +12 | Bus fader, change of 6 dB or less and no fade running |
+| `Bus[i].FadeTo` | no | `(dB, 300)` | Bus fader, change over 6 dB or while a fade runs |
 | `Strip[i].Label`, `Bus[i].Label` | yes | text | Renaming |
 | `Bus[0-4].device.name` | yes | no | |
 | `Bus[0-4].device.wdm` | no | device name; empty text for none | Output device list |
@@ -25,8 +25,10 @@ Functions used: `Login`, `Logout`, `GetVoicemeeterType`, `IsParametersDirty`, `G
 | Result | Meaning for the application |
 |---|---|
 | 0 or more | Success |
-| -2 | Voicemeeter is not running: show the disconnected message |
-| other negative | The change failed: show the error with the parameter's name, read again |
+| `Login` below 0 | Show the "cannot connect" message with the number |
+| `IsParametersDirty` below 0, or any reading function below 0 | Voicemeeter is not available: show the disconnected message, and check again at the next step |
+| `SetParameter...` -2 | As above |
+| `SetParameter...` other negative | The change failed: show the error with the parameter's name, read again |
 
 ## Windows device names
 
@@ -39,12 +41,16 @@ Functions used: `Login`, `Logout`, `GetVoicemeeterType`, `IsParametersDirty`, `G
 
 - A device is only considered if its driver path contains `vbvoicemeetervaio` and a pin number. All other
   devices are ignored, so a physical device can never be renamed.
-- Read: name, driver path, state. Written: name only, after a rename or "Apply to Windows".
+- Read: name, driver path, state. Written: name only, after renaming, clearing or "Apply to Windows".
+- Watched: added, removed, changed and renamed audio devices, through the documented `IMMNotificationClient`.
+- The driver path property is not documented by Microsoft. It is only read.
 - Pins 1-5 are missing without the VAIO Extension. That is not an error.
 
 ## What the interfaces offer to the rest of the application
 
 Each has one real version and one fake for tests.
 
-- `Remote`: check for changes, edition, read a number, read text, write a number, write text, list output devices.
-- `DeviceNames`: list Voicemeeter's virtual devices with pin, id and name; rename one by id.
+- `Remote`: check for changes, edition, read a number, read text, write a number, write text, sound level of a
+  channel, list output devices.
+- `DeviceNames`: list Voicemeeter's virtual devices with pin, id, name and default format; rename one by id; read the formats of
+  one by id and set its default format; report changed audio devices.

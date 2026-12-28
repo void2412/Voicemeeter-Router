@@ -135,6 +135,23 @@ nothing else changed.
 5. **Given** a kind without items, **When** it is chosen, **Then** the page says so and points to the "Add"
    button.
 
+### User Story 4 - Get here from a strip or bus (Priority: P2)
+
+As a user, I press "Fx" on a strip or bus on the Mixer page, see which effects fit there, and go from that window
+to the Sound Fx page to add more.
+
+**Why this priority**: The button already exists as a placeholder and is useless until it leads somewhere.
+
+**Independent Test**: Press "Fx" on A1, press "Add effects", and confirm that the main window shows the Sound Fx
+page.
+
+**Acceptance Scenarios**:
+
+1. **Given** the effects window of a strip or bus is open, **When** the user presses "Add effects", **Then** the main
+   window comes to the front and shows the Sound Fx page.
+2. **Given** the user has saved items, **When** the effects window of a strip or bus is open, **Then** it lists the
+   items that can be used there, and an item saved meanwhile appears without reopening the window.
+
 ### Edge Cases
 
 - A name is empty or only spaces: it cannot be saved. Spaces at the start and end are removed.
@@ -184,10 +201,23 @@ nothing else changed.
 - **FR-017**: Creating, changing or deleting items MUST NOT change anything in Voicemeeter or Windows as long as
   applying is not part of the application.
 
+**Effects window of a strip or bus**
+
+- **FR-018**: The "Add effects" button in the effects window of each strip and bus (spec 001, FR-008g) MUST be changed
+  from a placeholder into one that opens the Sound Fx page in the main window. The note that the page is not ready
+  MUST be removed.
+- **FR-019**: The effects window MUST list the user's items that can be used on that strip or bus, following FR-013.
+
+### Required Task
+
+`tasks.md` of this feature MUST contain a task for FR-018 and FR-019: update the placeholder button marked
+`TODO(SOUND_FX_PAGE)` in `src/effects.rs`, list the user's items there, and test both.
+
 ### Out of Scope
 
-- TODO(APPLY_SOUND_FX): choosing where to apply an item, and applying it. To be specified after the Mixer and
-  Audio Flow pages work. What is already decided:
+- TODO(APPLY_SOUND_FX): applying an item. To be specified after the Mixer and Audio Flow pages work. What is
+  already decided:
+  - Items are switched on and off in the effects window of the strip or bus (user, 2026-12-29).
   - Items can be applied to strips and buses.
   - An item can only be applied where Voicemeeter has that setting, as in the table above.
 - Hearing an item while editing it. This depends on applying.

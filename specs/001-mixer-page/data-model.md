@@ -8,7 +8,7 @@ Everything here except Settings is read from Voicemeeter or Windows and is never
 |---|---|---|
 | `strips` | 8 Strips | Order fixed: Hardware In 1-5, Virtual In 1-3 |
 | `buses` | 8 Buses | Order fixed: A1-A5, B1-B3 |
-| `outputs` | list of Output devices | Read again when the device list is opened and once a second while it is open |
+| `outputs` | list of Output devices | Read in the background at start, and 200 ms after Windows reports a changed audio device |
 
 ### Strip
 
@@ -17,8 +17,9 @@ Everything here except Settings is read from Voicemeeter or Windows and is never
 | `name` | `Strip[i].Label` | May be empty; then the position is shown |
 | `mute` | `Strip[i].Mute` | on or off |
 | `sends[8]` | `Strip[i].A1` ... `Strip[i].B3` | on or off each |
-| `levels[8]` | `Strip[i].GainLayer[j]` | -60 to +12 dB each |
-| overall level | not read | Highest of `levels` |
+| muted cells | not read | Sends that are off and shown as muted. Kept until the application closes; a send that is on is never muted |
+| `levels[8]` | `faders.cells[i]` in the settings | -60 to +12 dB each. `Strip[i].GainLayer[j]` is `level` + `levels[j]`, see plan, Levels |
+| `level` | `faders.strips[i]` in the settings | -60 to +12 dB. The strip's own fader |
 
 ### Bus
 
@@ -31,7 +32,9 @@ Everything here except Settings is read from Voicemeeter or Windows and is never
 
 ### Output device
 
-`name` and `kind` (WDM or ASIO). ASIO is offered on A1 only.
+`name` and `kind` (WDM, ASIO, MME or KS).
+
+**Offered** to the user: WDM on A1-A5, and ASIO on A1 only, except Voicemeeter's own ASIO devices.
 
 A bus's device is **available** if its name is in Voicemeeter's list under any kind, else **unavailable**.
 
@@ -41,13 +44,17 @@ A bus's device is **available** if its name is in Voicemeeter's list under any k
 |---|---|
 | `pin` | 1-8 for playback (strips) or recording (buses); found by driver pin, never by name |
 | `id` | Windows' id, used to open the device |
-| `name` | Current name in Windows |
+| `name` | Current name in Windows. Read together with `Mixer.outputs` |
 | `original name` | From the fixed table in the [contract](./contracts/external-interfaces.md) |
 
 **Pin to strip or bus**: playback 1-5 → Strip 1-5, 6-8 → Strip 6-8; recording 1-5 → A1-A5, 6-8 → B1-B3.
 
 **Wanted name**: the strip's or bus's name, or the original name if that is empty. If the wanted and current
-names differ, the heading offers to apply it, unless the user chose to rename in Voicemeeter only.
+names differ, the heading offers to apply it.
+
+**Writing to Windows**: only if the wanted and current names differ. While `windows_rename` is `"ask"`, the
+warning comes first, whether the user renames, clears or applies a name. With `"voicemeeter-only"`, Windows is
+never written and no difference is shown.
 
 ## Pending change
 
@@ -56,13 +63,24 @@ What the user asked for and Voicemeeter has not confirmed yet. At most one for e
 ```text
 (none) --user moves or clicks--> Moving --target written--> Waiting --reported value matches--> (none)
                                    ^                           |
-                                   +------user moves again-----+--500 ms or error code--> error shown, (none)
+                                   +------user moves again-----+--time limit or error code--> error shown, (none)
 ```
 
-- `target` is clamped to -60 to +12 dB when it is created.
-- **Moving**: each 20 ms step brings a per-bus level at most 4.8 dB closer. A bus level changing by more than
-  6 dB is sent once as `FadeTo`, and waiting then lasts for the fade plus 500 ms.
-- A level matches if it is within 0.1 dB.
+- `target` is what the user asked for. A level is clamped to -60 to +12 dB when the target is created.
+- The control shows `target` as long as the change is pending, and the reported value otherwise.
+- The size of a change is measured from the last value written for it, or from the reported value if nothing has
+  been written yet.
+- **Moving**, per-bus level: each 20 ms step brings it at most 4.8 dB closer.
+- **Moving**, bus level: a change of more than 6 dB is sent once as `FadeTo` with 300 ms. For those 300 ms,
+  every new target is also sent as `FadeTo`, whatever its size, and the 300 ms start again.
+
+| Written | Matches when | Time limit |
+|---|---|---|
+| Send, mute | Equal | 500 ms |
+| Level | Within 0.1 dB | 500 ms, after the end of a fade |
+| Name | Equal, or the beginning of the written name, because Voicemeeter may shorten it. An empty result only matches an empty name. A result that equals the old name only matches at the time limit, because it may be out of date | 500 ms |
+| Output device | Same device name, or empty for none | 5 seconds, because Voicemeeter must open the device |
+
 - Losing the connection removes all pending changes without writing them.
 
 ## Connection
@@ -70,11 +88,13 @@ What the user asked for and Voicemeeter has not confirmed yet. At most one for e
 | State | When | Page |
 |---|---|---|
 | Not installed | Voicemeeter's folder or DLL not found | Message; nothing is written |
-| Disconnected | The change check reports no server | Message; checked again every 20 ms |
+| Cannot connect | Login fails, for example because 4 programs are already connected | Message with the reason; nothing is written |
+| Disconnected | The change check returns a negative number, or reading a value fails | Message; checked again every 20 ms |
 | Unsupported | Connected, but Standard or Banana | Message naming the edition; nothing is written |
 | Connected | Potato | Grid |
 
-Any state can follow any other while the application runs, except that "Not installed" needs a restart.
+"Not installed" and "Cannot connect" are decided at start and need a restart of the application, because login may
+happen only once. The other states can follow each other at any time.
 
 ## Settings (stored)
 
