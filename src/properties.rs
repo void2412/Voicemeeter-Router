@@ -1,6 +1,6 @@
 //! The window with the properties of one strip or bus: its name and its Windows format.
 
-use crate::device_names::{DeviceNames, Format, Formats, VirtualDevice, original_name};
+use crate::device_names::{self, DeviceNames, Format, Formats, VirtualDevice, original_name, place};
 use crate::mixer::{Connection, Line, Mixer, is_name_accepted};
 use crate::settings::{Settings, WindowsRename};
 use gpui_kit::base::TestSupportExt as _;
@@ -26,7 +26,6 @@ pub struct Properties {
     settings: Entity<Settings>,
     devices: Option<Arc<dyn DeviceNames>>,
     name: Entity<InputState>,
-    in_windows: bool,
     /// The Voicemeeter device in Windows that belongs to the strip or bus.
     device: Option<VirtualDevice>,
     formats: Option<Formats>,
@@ -53,14 +52,6 @@ fn read(devices: &dyn DeviceNames, line: Line) -> Result<(VirtualDevice, Formats
     Ok((device, formats))
 }
 
-/// As in the log: "playback pin 6".
-fn place(line: Line) -> String {
-    match line {
-        Line::Strip(i) => format!("playback pin {}", i + 1),
-        Line::Bus(i) => format!("recording pin {}", i + 1),
-    }
-}
-
 impl Properties {
     pub fn new(
         line: Line,
@@ -79,7 +70,6 @@ impl Properties {
             }
         })
         .detach();
-        let in_windows = settings.read(cx).windows_rename != WindowsRename::VoicemeeterOnly;
         let choices = cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
 
         if let Some(devices) = devices.clone() {
@@ -90,20 +80,7 @@ impl Properties {
             .detach();
         }
         let result = devices.is_none().then(|| Err("The audio devices of Windows cannot be read.".into()));
-        Self {
-            line,
-            title,
-            mixer,
-            settings,
-            devices,
-            name,
-            in_windows,
-            device: None,
-            formats: None,
-            choices,
-            busy: false,
-            result,
-        }
+        Self { line, title, mixer, settings, devices, name, device: None, formats: None, choices, busy: false, result }
     }
 
     fn show(&mut self, found: Result<(VirtualDevice, Formats), String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -129,6 +106,18 @@ impl Properties {
         cx.notify();
     }
 
+    fn in_windows(&self, cx: &App) -> bool {
+        self.settings.read(cx).windows_rename != WindowsRename::VoicemeeterOnly
+    }
+
+    /// For all strips and buses. Names that already differ follow shortly after, see `Shell::outdated_names`.
+    fn set_in_windows(&mut self, on: bool, cx: &mut Context<Self>) {
+        let choice = if on { WindowsRename::Both } else { WindowsRename::VoicemeeterOnly };
+        let saved = self.settings.update(cx, |settings, _| settings.change(|s| s.windows_rename = choice));
+        self.result = saved.err().map(|reason| Err(format!("The choice cannot be saved: {reason}")));
+        cx.notify();
+    }
+
     fn rename(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -136,14 +125,12 @@ impl Properties {
         if self.mixer.read(cx).connection() != Connection::Connected {
             return self.finish(Err("Voicemeeter is not running.".into()), cx);
         }
-        let device = self.device.clone().filter(|_| self.in_windows);
-        if self.device.is_some() {
-            let choice = if self.in_windows { WindowsRename::Both } else { WindowsRename::VoicemeeterOnly };
-            if self.settings.read(cx).windows_rename != choice {
-                let saved = self.settings.update(cx, |settings, _| settings.change(|s| s.windows_rename = choice));
-                if let Err(reason) = saved {
-                    return self.finish(Err(format!("Nothing was renamed, the choice cannot be saved: {reason}")), cx);
-                }
+        let device = self.device.clone().filter(|_| self.in_windows(cx));
+        // The checkbox was shown and left as it is.
+        if device.is_some() && self.settings.read(cx).windows_rename == WindowsRename::Ask {
+            self.set_in_windows(true, cx);
+            if self.settings.read(cx).windows_rename == WindowsRename::Ask {
+                return;
             }
         }
         let asked = self.name.read(cx).value().trim().to_owned();
@@ -170,16 +157,7 @@ impl Properties {
                 let done = if device.name == name {
                     Ok(())
                 } else {
-                    cx.background_executor()
-                        .spawn(async move {
-                            devices
-                                .rename(&device.id, &name)
-                                .inspect_err(|e| {
-                                    log::error!("Windows {}: {:?} → {name:?} failed ({e})", place(line), device.name)
-                                })
-                                .inspect(|_| log::info!("Windows {}: {:?} → {name:?}", place(line), device.name))
-                        })
-                        .await
+                    cx.background_executor().spawn(async move { device_names::rename(&*devices, &device, &name) }).await
                 };
                 match done {
                     Ok(()) => {
@@ -255,12 +233,9 @@ impl Render for Properties {
             .child(note(format!("Leave it empty to use \"{}\".", self.line.position())))
             .children(self.device.as_ref().map(|_| {
                 Checkbox::new("in-windows")
-                    .label("Also rename its device in Windows")
-                    .checked(self.in_windows)
-                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        this.in_windows = *checked;
-                        cx.notify();
-                    }))
+                    .label("Keep all names in Windows the same as in Voicemeeter")
+                    .checked(self.in_windows(cx))
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| this.set_in_windows(*checked, cx)))
             }))
             .children(self.device.as_ref().map(|_| {
                 note("Programs that find their device by name may need it selected again afterwards.".into())

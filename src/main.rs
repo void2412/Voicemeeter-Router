@@ -4,9 +4,11 @@
 mod app;
 mod device_names;
 mod effects;
+mod instance;
 mod logfile;
 mod mixer;
 mod mixer_page;
+mod outputs;
 mod properties;
 mod remote;
 mod settings;
@@ -15,17 +17,24 @@ use app::{Problem, Shell};
 use device_names::{DeviceNames, Windows};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{App, AppContext as _, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
+use instance::CloseRequest;
 use remote::{Dll, Remote};
 use settings::Settings;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn main() {
+    // Before anything else, so that the one before has saved its settings and left Voicemeeter.
+    let instance = claim_instance();
     let folder = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(app::TITLE);
     if let Err(e) = logfile::start(&folder.join("voicemeeter-router.log")) {
         eprintln!("no log file: {e}");
     }
-    let settings = Settings::load(&folder.join("settings.toml"));
+    let (close_request, settings) = match instance {
+        Ok(request) => (Some(request), Settings::load(&folder.join("settings.toml"))),
+        Err(problem) => (None, Err(problem)),
+    };
 
     if settings.as_ref().is_ok_and(|settings| !settings.hardware_acceleration) {
         // Read by vendor/gpui_renderer_d3d11 when it opens the first window.
@@ -36,6 +45,9 @@ fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         app::set_look(cx);
+        if let Some(request) = close_request {
+            quit_when_replaced(request, cx);
+        }
 
         let options = window_options(cx);
         match settings {
@@ -58,6 +70,20 @@ fn main() {
             }
         }
     });
+}
+
+fn claim_instance() -> Result<CloseRequest, String> {
+    instance::claim("VoicemeeterRouter", Duration::from_secs(5))
+}
+
+fn quit_when_replaced(request: CloseRequest, cx: &App) {
+    let requested = cx.background_executor().spawn(async move { request.wait() });
+    cx.spawn(async move |cx| {
+        requested.await;
+        log::info!("closing, because the application was started again");
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
 }
 
 /// Closing the main window also closes the properties windows.

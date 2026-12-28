@@ -44,8 +44,9 @@ Terms are defined in [docs/terminology.md](../../docs/terminology.md).
 - Q: Which wording can be changed? → A: The general words, and the name of each strip and bus.
   Renaming a strip or bus also renames it in Voicemeeter and renames its Windows audio device.
 - Q: Which Windows devices are renamed? → A: Only Voicemeeter's own virtual devices, never physical ones.
-- Q: If Windows names are reset, is the user's name applied again automatically? → A: No, the user applies
-  it with one click.
+- Q: If Windows names are reset, is the user's name applied again automatically? → A: Yes. Voicemeeter's names
+  have priority: Windows follows them while the application is open, and catches up when it is opened
+  (changed by the user on 2026-12-29; first answer: no).
 
 ### Session 2026-12-29
 
@@ -58,9 +59,16 @@ Terms are defined in [docs/terminology.md](../../docs/terminology.md).
   no such state, so the application remembers it until it closes.
 - Q: How are levels shown? → A: As a percentage of the range from -60 to +12 dB, evenly spread over the decibels,
   so 0 dB is 83%. A double-click on a slider resets it to 0 dB.
-- Q: What does a right-click on a strip or bus do? → A: It opens a window with its name and the bit depth and
+- Q: What does a right-click on the name of a strip or bus do? → A: It opens a window with its name and the bit depth and
   sample rate of its Voicemeeter device in Windows. The choices are those of the Windows sound panel, read
   when the window opens and not repeatedly.
+- Q: How is the output device of A1-A5 chosen? → A: A right-click on the device's name, or on "None", opens a window
+  with the sections ASIO, WDM, KS and MME, as in Voicemeeter but with ASIO first. ASIO is greyed out for A2-A5. Only the names react to
+  a right-click, not the rest of the heading. Sections can be folded, and a search finds devices by name.
+- Q: How does a microphone on an ASIO device reach a strip? → A: The window of A1 has Voicemeeter's "Patch ASIO Inputs
+  to Strips" for strips 1-5, left and right.
+- Q: What if the application is started twice? → A: The new one closes the old one, so that two never control
+  Voicemeeter at the same time.
 - Q: Does a strip's slider move the sliders of its cells? → A: No. Each stays where the user put it. What is
   heard in a bus is the strip's level plus the cell's, as in Wave Link, limited to +12 dB.
 - Q: Where are bit depth and sample rate shown? → A: Also in every strip and bus heading. They are read at start
@@ -166,10 +174,12 @@ Voicemeeter's window and in the Windows sound settings.
 4. **Given** Windows refuses the new name, **When** the user renames a strip, **Then** the new name is
    kept in Voicemeeter and the user is told that the Windows name did not change, and why.
 5. **Given** a device's Windows name was reset, for example by a driver update, **When** the user opens the
-   application, **Then** the heading shows that the names differ and the user can apply the name again
-   with one click.
+   application, **Then** Windows gets the name from Voicemeeter again within 5 seconds.
 6. **Given** a renamed strip, **When** the user clears its name, **Then** the Voicemeeter position name
    is shown again and the Windows device gets its original name back.
+7. **Given** the application is open, **When** a strip or bus is renamed in Voicemeeter's own window, **Then** its
+   Windows device gets the same name within 5 seconds. **Given** it was closed, **Then** this happens after it is
+   opened.
 
 ---
 
@@ -239,13 +249,19 @@ on the whole page.
 - **FR-007**: Each cell that is on or muted MUST contain a fader for that strip's level in that bus, showing its value as
   a percentage of the range from -60 to +12 dB. Moving it MUST NOT change the strip's level in any other bus, or turn the send on or off.
 - **FR-008**: Each strip and bus heading MUST contain its name, a mute control and its overall level as
-  the same percentage. The headings of A1-A5 MUST also show the output device and let the user choose another one or
-  none. B1-B3 MUST NOT offer an output device.
+  the same percentage. The headings of A1-A5 MUST also show the output device. A right-click on it MUST open a window
+  that lists the devices Voicemeeter offers by kind (ASIO, WDM, KS, MME), marks the one in use, and lets the user choose
+  another one or none. ASIO devices MUST be greyed out for A2-A5. Voicemeeter's own ASIO devices MUST NOT be listed. B1-B3 MUST NOT offer an output device.
+- **FR-008i**: The sections of the device window MUST fold up and down. A search MUST show only devices with the entered
+  text in their name, in any case and also from folded sections.
+- **FR-008j**: While A1 plays on an ASIO device, its window MUST show, below that device, which ASIO input the left and right channel of
+  Hardware In 1-5 hear. Each click MUST go to the next one: 1, 2, none, as in Voicemeeter. An input Voicemeeter does not accept MUST end in
+  an error and the reported value.
 - **FR-008a**: A double-click on a fader MUST reset it to 0 dB.
 - **FR-008c**: The faders of strips, cells and buses MUST NOT move each other. A strip's level in a bus is the
   sum of the strip's and the cell's fader in dB. The positions MUST survive a restart, and restoring them MUST
   NOT change any level in Voicemeeter.
-- **FR-008b**: A right-click on a strip or bus heading MUST open a window in which the user can change its name
+- **FR-008b**: A right-click on the name of a strip or bus, but not on the rest of its heading, MUST open a window in which the user can change its name
   and the default format (bit depth and sample rate) of its Voicemeeter device in Windows. The window MUST offer
   only formats the device supports, MUST read them only when it opens, and MUST change the format only when the
   user applies it.
@@ -269,7 +285,14 @@ on the whole page.
 - **FR-011**: If a change fails, the application MUST show an error and then show Voicemeeter's actual
   state.
 - **FR-012**: The application MUST NOT change anything in Voicemeeter or Windows except as a direct
-  result of a user action. Opening or closing the application changes nothing.
+  result of a user action. Opening or closing the application changes nothing, except for Windows names that
+  have to follow Voicemeeter (FR-021) and the VAIO extensions (FR-012a).
+- **FR-012a**: While the application is open, the VAIO extension of Hardware In 1-5 and A1-A5 MUST be on, because
+  routing through their Windows devices needs it (user, 2026-12-29). One that is off when the application opens or
+  is switched off later MUST be switched on within 1 second, without extra polling. If Voicemeeter does not accept
+  this, for example without the license, the user MUST be told once and it MUST NOT be tried repeatedly.
+- **FR-012b**: Only one application MUST control Voicemeeter at a time. A newly started one MUST close the one before
+  it and wait for that before connecting. If that takes longer than 5 seconds, it MUST say so and not connect.
 - **FR-013**: Any level the application changes MUST stay between -60 dB and +12 dB, and a change of
   more than 6 dB MUST be applied as a fade. Turning a send on, unmuting
   or changing an output device MUST NOT raise any level.
@@ -291,9 +314,11 @@ on the whole page.
   in Voicemeeter only.
 - **FR-020**: If the Windows rename fails, the Voicemeeter name MUST be kept and the user MUST be told
   what failed and why.
-- **FR-021**: When a Windows device name no longer matches its strip's or bus's name, the heading MUST
-  show this and offer to apply the name again. It MUST NOT be applied without the user asking. If the
-  user chose to rename in Voicemeeter only, different names are intended and the heading shows nothing.
+- **FR-021**: Voicemeeter's names have priority. When the name of a Voicemeeter device in Windows is not the one of
+  its strip or bus, the application MUST rename it in Windows, whichever of the two changed and also if that happened
+  while the application was closed. It MUST wait until the name has stayed the same for a second. It MUST NOT do this
+  before the user has made the choice in FR-019, if the user chose Voicemeeter only, or while Voicemeeter is not
+  running. A refused name MUST be reported once and not tried repeatedly.
 - **FR-022**: Clearing a name MUST return the strip or bus to its Voicemeeter position name and restore
   the original name of its Windows device. If the user chose to rename in Voicemeeter only, the Windows
   device is left alone.
@@ -341,7 +366,7 @@ on the whole page.
 - **SC-004**: Changes made in Voicemeeter's own window appear on the page within 1 second.
 - **SC-005**: Using each control on the page once changes exactly the intended setting each time.
 - **SC-006**: Opening and closing the application without touching a control leaves Voicemeeter's
-  settings and all Windows device names unchanged.
+  settings unchanged, except for VAIO extensions that were off, and all Windows device names that already match them.
 - **SC-007**: After a general word is changed, no default word it replaced remains visible on the page,
   except where the text refers to Voicemeeter itself.
 - **SC-008**: After one rename, the same name is visible on the page, in Voicemeeter and in the Windows

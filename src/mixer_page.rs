@@ -3,6 +3,7 @@
 use crate::device_names::{DeviceNames, Format, VirtualDevice};
 use crate::effects::{self, Effects};
 use crate::mixer::{Cell, Connection, DEVICE_BUSES, Line, MAX_LEVEL, MIN_LEVEL, Mixer};
+use crate::outputs::Outputs;
 use crate::properties::{self, Properties};
 use crate::settings::Settings;
 use gpui_kit::assets::IconName;
@@ -27,7 +28,7 @@ use std::sync::Arc;
 const CELL_WIDTH: Pixels = px(168.);
 const CELL_HEIGHT: Pixels = px(76.);
 const STRIP_WIDTH: Pixels = px(310.);
-const BUS_HEIGHT: Pixels = px(168.);
+const BUS_HEIGHT: Pixels = px(176.);
 /// How much bigger the sliders are than the usual ones.
 const SLIDER_SCALE: f32 = 1.25;
 /// The width of the knob at that scale.
@@ -62,6 +63,7 @@ impl Fader {
 enum Extra {
     Properties,
     Effects,
+    Output,
 }
 
 /// Where the page has drawn a slider.
@@ -228,6 +230,15 @@ impl MixerPage {
         });
     }
 
+    pub fn open_outputs(&mut self, bus: usize, cx: &mut Context<Self>) {
+        let line = Line::Bus(bus);
+        let title = format!("{} · {} · Output device", self.word(line, cx), line.position());
+        let mixer = self.mixer.clone();
+        self.open(line, Extra::Output, title.clone(), px(720.), cx, move |window, cx| {
+            cx.new(|cx| Outputs::new(bus, title, mixer, window, cx))
+        });
+    }
+
     /// Opens the window, or brings it to the front if it is already open.
     fn open<V: Render>(
         &mut self,
@@ -278,6 +289,7 @@ impl MixerPage {
     fn name_and_position(&self, line: Line, cx: &Context<Self>) -> impl IntoElement + use<> {
         let name = SharedString::from(self.name(line, cx));
         let position = format!("{} · {}", self.word(line, cx), line.position());
+        let right_click = cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open_properties(line, cx));
         div()
             .v_flex()
             .min_w_0()
@@ -285,7 +297,7 @@ impl MixerPage {
                 div()
                     .h_flex()
                     .child(
-                        div().flex_1().min_w_0().child(
+                        div().flex_1().min_w_0().on_mouse_down(MouseButton::Right, right_click).child(
                             Button::new(("name", line.index()))
                                 .ghost()
                                 .small()
@@ -294,7 +306,7 @@ impl MixerPage {
                                 .track_focus(&self.name_focus[line.index()])
                                 .accessibility_label(format!("{position}: {name}"))
                                 .tooltip(name.clone())
-                                // For the keyboard; the mouse can right-click anywhere on the heading.
+                                // For the keyboard.
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_properties(line, cx)))
                                 .child(div().w_full().min_w_0().truncate().font_semibold().child(name)),
                         ),
@@ -355,7 +367,6 @@ impl MixerPage {
             .items_center()
             .w(STRIP_WIDTH)
             .h(CELL_HEIGHT)
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.open_properties(line, cx)))
             .child(div().flex_1().min_w_0().child(self.name_and_position(line, cx)))
             .child(div().flex_none().w(px(150.)).px_2().child(self.controls(line, cx)))
     }
@@ -370,13 +381,23 @@ impl MixerPage {
             .pt_1()
             .w(CELL_WIDTH)
             .h(BUS_HEIGHT)
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.open_properties(line, cx)))
             .gap_1()
             .child(self.name_and_position(line, cx))
             .child(div().px_2().child(self.controls(line, cx)))
             .when(i < DEVICE_BUSES, |this| {
-                let device = if bus.device.is_empty() { "None".into() } else { bus.device };
-                this.child(div().px_2().text_xs().truncate().child(device))
+                let device = SharedString::from(if bus.device.is_empty() { "None".into() } else { bus.device });
+                let right_click = cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open_outputs(i, cx));
+                let button = Button::new(("device", i))
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .justify_start()
+                    .accessibility_label(format!("{}, output device: {device}", self.word(line, cx)))
+                    .tooltip(device.clone())
+                    // For the keyboard.
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_outputs(i, cx)))
+                    .child(div().w_full().min_w_0().truncate().text_xs().child(device));
+                this.child(div().on_mouse_down(MouseButton::Right, right_click).child(button))
                     .when(missing, |this| this.child(unavailable(cx)))
             })
     }
@@ -700,7 +721,7 @@ impl Render for MixerPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{advance, open, open_with, shell};
+    use crate::app::tests::{advance, open, open_with, press_on, shell};
     use crate::device_names::{fake::Fake as FakeDevices, original_name};
     use crate::remote::{Stage, fake::Fake};
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -908,15 +929,7 @@ mod tests {
         const CELL: (&str, usize) = ("cell", 2 * 8 + 5);
         const SPEAKER: (&str, usize) = ("send", 2 * 8 + 5);
         let press_space_on = |cx: &mut TestAppContext, id: (&'static str, usize)| {
-            act(cx, window, |w, cx| {
-                for _ in 0..300 {
-                    if w.find(id).focused() == Some(true) {
-                        return w.press("space", cx);
-                    }
-                    w.press("tab", cx);
-                }
-                panic!("the Tab key does not reach {id:?}");
-            });
+            act(cx, window, |w, cx| press_on(w, id, "space", cx));
             run(cx, &fake, 100);
         };
         // An empty cell shows no controls. A click on it adds the route, a second one removes it.
@@ -988,32 +1001,50 @@ mod tests {
         assert_eq!(fake.take_writes(), [""; 0]);
     }
 
+    // Two tests, because reaching the controls with the Tab key takes time.
     #[gpui_kit::test]
-    fn headings_mute_and_move_only_their_own_strip_or_bus(cx: &mut TestAppContext) {
+    fn a_strip_heading_mutes_and_moves_only_its_strip(cx: &mut TestAppContext) {
+        use_heading(cx, 2, "Strip 3, level", "Strip[2].Mute=1", "Strip[2].GainLayer[");
+    }
+
+    #[gpui_kit::test]
+    fn a_bus_heading_mutes_and_moves_only_its_bus(cx: &mut TestAppContext) {
+        use_heading(cx, 8 + 4, "Bus 5, level", "Bus[4].Mute=1", "Bus[4].");
+    }
+
+    fn use_heading(cx: &mut TestAppContext, index: usize, label: &str, mute: &str, level: &str) {
         let fake = Arc::new(Fake::potato());
         let window = open(cx, fake.clone(), 1900., 1000.);
-        for (index, label, mute, level) in [
-            (2usize, "Strip 3, level", "Strip[2].Mute=1", "Strip[2].GainLayer["),
-            (8 + 4, "Bus 5, level", "Bus[4].Mute=1", "Bus[4]."),
-        ] {
-            act(cx, window, |w, cx| w.click(("mute", index), cx));
+        act(cx, window, |w, cx| w.click(("mute", index), cx));
+        run(cx, &fake, 100);
+        assert_eq!(fake.take_writes(), [mute]);
+        for value in ["0", "1"] {
+            act(cx, window, |w, cx| press_on(w, ("mute", index), "space", cx));
             run(cx, &fake, 100);
-            assert_eq!(fake.take_writes(), [mute]);
-            act(cx, window, |w, cx| {
-                assert_eq!(w.find(("mute", index)).checked(), Some(true));
-                let bar = w.find_by_label(label).bounds();
-                let at = |x: f32| point(bar.left() + bar.size.width * x, bar.center().y);
-                w.drag(at(0.8), at(0.4), cx);
-            });
-            run(cx, &fake, 1000);
-            let writes = fake.take_writes();
-            assert!(!writes.is_empty() && writes.iter().all(|w| w.starts_with(level)), "{writes:?}");
-            act(cx, window, |w, cx| {
-                let shown = w.find_by_label(label).numeric_value().unwrap();
-                assert!((-34.0..-28.0).contains(&shown), "{shown}");
-                assert!(w.notifications(cx).is_empty());
-            });
+            assert_eq!(fake.take_writes(), [mute.replace("=1", &format!("={value}"))]);
         }
+        act(cx, window, |w, cx| {
+            assert_eq!(w.find(("mute", index)).checked(), Some(true));
+            let bar = w.find_by_label(label).bounds();
+            let at = |x: f32| point(bar.left() + bar.size.width * x, bar.center().y);
+            w.drag(at(0.8), at(0.4), cx);
+        });
+        run(cx, &fake, 1000);
+        let writes = fake.take_writes();
+        assert!(!writes.is_empty() && writes.iter().all(|w| w.starts_with(level)), "{writes:?}");
+        act(cx, window, |w, cx| {
+            let shown = w.find_by_label(label).numeric_value().unwrap();
+            assert!((-34.0..-28.0).contains(&shown), "{shown}");
+            assert!(w.notifications(cx).is_empty());
+        });
+        act(cx, window, |w, cx| w.press("tab", cx));
+        act(cx, window, |w, cx| {
+            assert_eq!(w.find_by_label(label).focused(), Some(true));
+            w.press("right", cx);
+        });
+        run(cx, &fake, 1000);
+        let writes = fake.take_writes();
+        assert!(!writes.is_empty() && writes.iter().all(|w| w.starts_with(level)), "{writes:?}");
     }
 
     #[gpui_kit::test]
