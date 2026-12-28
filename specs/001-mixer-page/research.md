@@ -18,7 +18,7 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
 ## 2. Talking to Voicemeeter
 
 - **Decision**: Load `VoicemeeterRemote64.dll` from Voicemeeter's own folder, found through its uninstall entry
-  in the registry. Call it directly, on one thread.
+  in the registry. Call it directly, on one thread, except for the output device list (see 10).
 - **Rationale**: VB-Audio recommends the installed DLL. Its functions do not block, and the "did anything
   change" function must always be called from the same thread. About 10 functions are needed.
 - **Alternatives considered**: The `voicemeeter` crate, which adds a dependency for a few declarations. Copying
@@ -39,15 +39,17 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
 
 ## 5. Strip levels
 
-- **Decision**: Use the 8 per-bus levels (`GainLayer`) for everything. The overall level is the highest of them,
-  and moving it moves all 8 equally.
+- **Decision**: Use the 8 per-bus levels (`GainLayer`) for everything. Each is the sum of the strip's and the
+  cell's fader, whose positions belong to the application. Until 2026-12-29 the strip's fader was the highest of
+  the 8 and moved the cells' faders; the user asked for independent ones, as in Wave Link.
 - **Rationale**: The manual (page 101) says that in ABSOLUTE slider mode, the default and the user's current
   setting, moving a strip's main slider gives all 8 the same level. That would undo the separate levels that
   this page exists for. The manual (page 32) also says that the main slider shows the highest level, or the
   level of the selected bus. Reading the 8 levels avoids both effects.
 - **Alternatives considered**: Writing `Strip[i].Gain`: loses the balance in the default mode. Switching
   Voicemeeter to RELATIVE: changes a setting the user did not ask to change (FR-012).
-- **To test first**: That writing one per-bus level leaves the others alone.
+- **Tested** (T008, 2026-12-29): Lowering `Strip[2].GainLayer[4]` by 1 dB left the other 7 levels and `Gain` at 0.
+  The highest level did not change in this test, so `Gain` was expected to stay.
 
 ## 6. Fades
 
@@ -73,9 +75,9 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
   the documented `IPropertyStore`.
 - **Rationale**: Opening for writing succeeded without administrator rights, and Windows' permissions let
   ordinary users set values there. The user's own test showed that a changed name survives a restart.
-- **Doubt**: Microsoft's documentation says that applications can read but not change this name. Only a real
-  rename will settle it, so it is one of the first tasks.
-- **Alternatives considered**: `IPolicyConfig`, undocumented: kept as fallback. Writing to the registry
+- **Tested** (T009, 2026-12-29): A normal user can rename a device this way, although Microsoft's documentation
+  says that applications can only read this name. Windows reported the change through its device notifications.
+- **Alternatives considered**: `IPolicyConfig`, undocumented: not needed. Writing to the registry
   directly: Windows would not notice at once. VB-Audio's control panel: can only reset names.
 
 ## 9. Original names
@@ -94,6 +96,12 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
   Volt", so ASIO must be offered. Voicemeeter's own ASIO devices would feed it into itself.
 - **Note**: A device chosen elsewhere as MME or KS is still shown by name. An unplugged one is recognised
   because Voicemeeter names it but no longer lists it.
+- **Reading the list**: In the background, because it took 80 ms for 27 devices, on this thread or another. The
+  API document says that functions may be used from several threads unless noted, and this one has no note.
+- **When to read it again**: When Windows sends a device notification, as the user asked on 2026-12-29. Reading it
+  every 600 ms would keep about an eighth of one processor core busy for nothing. The same notifications report
+  changed device names. An ASIO driver that is installed without any Windows audio device sends none; it
+  appears after a restart of the application.
 
 ## 11. Settings and log
 
@@ -109,3 +117,32 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
 - [Voicemeeter Potato manual 3.1.3.4](https://vb-audio.com/Voicemeeter/VoicemeeterPotato_UserManual.pdf)
 - [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit](https://github.com/longbridge/gpui-kit)
 - [Microsoft: device properties](https://github.com/MicrosoftDocs/win32/blob/docs/desktop-src/CoreAudio/device-properties.md)
+
+## Formats in Windows
+
+- **Decision**: Ask the driver with `IAudioClient::IsFormatSupported` in exclusive mode for 16, 24 and 32 bits at
+  the 13 usual rates. Set a format with `IPolicyConfig::SetDeviceFormat`, then read it back.
+- **Result, 2026-12-29**: All 16 devices offer 16 and 24 bits from 11025 to 192000 Hz. Reading takes about 7 ms
+  per device and is done once, when a properties window opens. `IPolicyConfig::GetDeviceFormat` agrees with the
+  documented device property on all 16 devices. The user changed
+  the device of strip 1 from 48000 to 192000 Hz from the application; Windows reports the new format.
+
+## Sound levels
+
+- **Decision**: Read `VBVMR_GetLevel` in every 20 ms step: strips before their fader (type 0), buses at the
+  output (type 3). A cell shows the strip's level plus its `GainLayer`, because Voicemeeter measures no cells.
+- **Result, 2026-12-29**: 166 values take 0.04 ms. A strip at -31.6 dB with a `GainLayer` of 1.5 dB left its bus at
+  -30.1 dB.
+- **Drawing**: The bars are a layer of their own over the page, so a movement does not draw the page again. With
+  sound playing this lowered the load from 13.5% to 4.8% of one core (32 logical processors). Nothing is read
+  or drawn for the meters while the window is minimized.
+- **Open**: All buses were at 0 dB, so it is not known yet whether type 3 is measured after the bus fader.
+
+## Hardware acceleration
+
+- **Finding**: GPUI always draws with Direct3D 11 on the first graphics card and has no setting for anything else.
+- **Decision**: `vendor/gpui_renderer_d3d11` is the published 0.3.0 package (Apache-2.0) with one change in
+  `directx_devices.rs`: if `VOICEMEETER_ROUTER_SOFTWARE_DRAWING` is set, it uses WARP, the software adapter of Windows.
+  `main.rs` sets it from `hardware_acceleration` in the settings.
+- **Result, 2026-12-29**: with the graphics card 4.8% of one core, without it 30 to 70%.
+- **Cost**: The copy must be renewed whenever gpui-kit is updated to another version of the package.

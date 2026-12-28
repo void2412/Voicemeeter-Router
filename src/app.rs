@@ -1,0 +1,423 @@
+//! The window: title bar, sidebar, and the two loops that keep the page up to date.
+
+use crate::device_names::DeviceNames;
+use crate::mixer::Mixer;
+use crate::mixer_page::{Meters, MixerPage};
+use crate::remote::{ConnectError, Remote};
+use crate::settings::Settings;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollbarMode;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, Theme, ThemeMode, TitleBar,
+    WindowExt as _,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{App, Context, Entity, StyleRefinement, Window, div, px, rgb};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+pub const TITLE: &str = "Voicemeeter Router";
+const STEP: Duration = Duration::from_millis(20);
+const SLOW: Duration = Duration::from_millis(50);
+/// Windows reports one change several times; wait for the rest before reading.
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// Dark, with the greys and the red of Wave Link's mixer.
+pub fn set_look(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        theme.background = rgb(0x1b1b1b).into();
+        theme.title_bar = rgb(0x1b1b1b).into();
+        theme.secondary = rgb(0x262626).into();
+        theme.danger = rgb(0xc93d34).into();
+        // Buttons under the mouse. The usual colours cannot be told from the tiles.
+        theme.accent = rgb(0x7a7a7a).into();
+        theme.button_danger_hover = rgb(0xf0655b).into();
+        // Hidden scrollbars would hide that there are more buses.
+        theme.scrollbar_mode = ScrollbarMode::Always;
+    });
+}
+
+pub struct Shell {
+    mixer: Entity<Mixer>,
+    settings: Entity<Settings>,
+    pub page: Entity<MixerPage>,
+    pub meters: Entity<Meters>,
+    /// Not minimized.
+    pub visible: bool,
+    /// Whether this run draws with the graphics card.
+    accelerated: bool,
+}
+
+impl Shell {
+    pub fn new(
+        remote: Result<Arc<dyn Remote>, ConnectError>,
+        devices: Option<Arc<dyn DeviceNames>>,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mixer = cx.new(|_| {
+            let mut mixer = Mixer::new(remote.clone());
+            mixer.restore_faders(settings.faders.clone());
+            mixer
+        });
+        let settings = cx.new(|_| settings);
+        let page = cx.new(|cx| MixerPage::new(mixer.clone(), settings.clone(), devices.clone(), window, cx));
+
+        cx.spawn(async move |this, cx| {
+            let mut last = Instant::now();
+            loop {
+                cx.background_executor().timer(STEP).await;
+                let gap = last.elapsed();
+                last = Instant::now();
+                if gap > SLOW {
+                    log::warn!("{} ms between two steps", gap.as_millis());
+                }
+                if this.update(cx, |this, cx| this.step(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if let (Ok(remote), Some(devices)) = (remote, devices) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(STEP).await;
+                    if !devices.changed().load(Ordering::Acquire) {
+                        continue;
+                    }
+                    cx.background_executor().timer(SETTLE).await;
+                    // Cleared before reading, so a change during the reading causes another one.
+                    devices.changed().store(false, Ordering::Release);
+                    let (remote, names) = (remote.clone(), devices.clone());
+                    let read = async move { (remote.outputs(), names.list()) };
+                    let (outputs, list) = cx.background_executor().spawn(read).await;
+                    let shown = this.update(cx, |this, cx| {
+                        match list {
+                            Ok(list) => this.page.update(cx, |page, cx| page.set_formats(&list, cx)),
+                            Err(e) => log::error!("the formats of the Windows devices cannot be read: {e}"),
+                        }
+                        this.mixer.update(cx, |mixer, cx| {
+                            mixer.set_outputs(outputs);
+                            cx.notify();
+                        })
+                    });
+                    if shown.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.observe_window_visibility(window, |this, visibility, _, _| this.visible = visibility.is_visible()).detach();
+        let meters = cx.new(|cx| page.read(cx).meters());
+        let accelerated = settings.read(cx).hardware_acceleration;
+        Self { mixer, settings, page, meters, visible: window.is_visible(), accelerated }
+    }
+
+    fn step(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let (heard, moved) = self.mixer.update(cx, |mixer, cx| {
+            if mixer.step(now) {
+                cx.notify();
+            }
+            (self.visible && mixer.listen(), mixer.faders_to_save(now))
+        });
+        if heard {
+            self.meters.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(faders) = moved
+            && let Err(e) = self.settings.update(cx, |settings, _| settings.change(|s| s.faders = faders))
+        {
+            log::error!("the positions of the faders cannot be saved: {e}");
+        }
+    }
+}
+
+impl Shell {
+    /// Takes effect at the next start, because the drawing cannot be moved while windows are open.
+    fn acceleration(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let wanted = self.settings.read(cx).hardware_acceleration;
+        div()
+            .v_flex()
+            .gap_1()
+            .text_xs()
+            .child("Hardware acceleration")
+            .child(
+                Switch::new("hardware-acceleration")
+                    .small()
+                    .checked(wanted)
+                    .label(if wanted { "On" } else { "Off" })
+                    .accessibility_label("Hardware acceleration")
+                    .tooltip("Draw with the graphics card instead of the processor")
+                    .on_click(cx.listener(|this, on: &bool, window, cx| {
+                        let on = *on;
+                        let saved = this.settings.update(cx, |s, _| s.change(|s| s.hardware_acceleration = on));
+                        if let Err(e) = saved {
+                            log::error!("the settings cannot be saved: {e}");
+                            window.push_notification(Notification::error(e), cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(wanted != self.accelerated, |this| {
+                this.child(div().text_color(cx.theme().muted_foreground).child("Close and reopen the app to apply."))
+            })
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = |name: &'static str, ready: bool| {
+            Button::new(name).ghost().w_full().justify_start().label(name).selected(ready).disabled(!ready)
+        };
+        div()
+            .v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(TitleBar::new().child(TITLE))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_none()
+                            .w(px(130.))
+                            .p_2()
+                            .gap_1()
+                            .border_r_1()
+                            .border_color(cx.theme().border)
+                            .child(page("Mixer", true))
+                            .child(page("Audio Flow", false))
+                            .child(page("Audio Map", false))
+                            .child(page("Sound Fx", false))
+                            .child(div().flex_1())
+                            .child(self.acceleration(cx)),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            // Not drawn again when only the meters move.
+                            .child(self.page.clone().cached(StyleRefinement::default().size_full()))
+                            .child(self.meters.clone()),
+                    ),
+            )
+    }
+}
+
+/// Shown instead of everything else when the settings file is wrong.
+pub struct Problem(pub String);
+
+impl Render for Problem {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(TitleBar::new().child(TITLE))
+            .child(
+                div()
+                    .v_flex()
+                    .p_8()
+                    .gap_4()
+                    .child("The settings file has a problem. Correct it or delete it, then start again.")
+                    .child(div().font_family("Consolas").text_sm().child(self.0.clone())),
+            )
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::device_names::fake::Fake as FakeDevices;
+    use crate::remote::fake::Fake;
+    use crate::remote::{Kind, Output, Stage};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, TestAppContext, base::Root, size};
+
+    /// Opens the whole application on a fake Voicemeeter and lets it read once.
+    pub fn open(cx: &mut TestAppContext, remote: Arc<Fake>, width: f32, height: f32) -> AnyWindowHandle {
+        let settings = Settings::default();
+        open_with(cx, remote, Arc::new(FakeDevices::new(|_| String::new())), settings, width, height)
+    }
+
+    pub fn open_with(
+        cx: &mut TestAppContext,
+        remote: Arc<Fake>,
+        devices: Arc<FakeDevices>,
+        settings: Settings,
+        width: f32,
+        height: f32,
+    ) -> AnyWindowHandle {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(width), px(height)), |window, cx| {
+            let shell = cx.new(|cx| Shell::new(Ok(remote), Some(devices), settings, window, cx));
+            Root::new(shell, window, cx)
+        });
+        advance(cx, 300);
+        window.into()
+    }
+
+    pub fn shell(cx: &mut TestAppContext, window: AnyWindowHandle) -> Entity<Shell> {
+        let root = window.downcast::<Root>().unwrap();
+        root.read_with(cx, |root, _| root.view().clone().downcast().unwrap()).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn acceleration_is_saved_and_asks_for_a_restart(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("vmr-acceleration-{}.toml", std::process::id()));
+        let settings = Settings::load(&path).unwrap();
+        let devices = Arc::new(FakeDevices::new(|_| String::new()));
+        let window = open_with(cx, Arc::new(Fake::potato()), devices, settings, 1500., 900.);
+        let shell = shell(cx, window);
+        for on in [false, true] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("hardware-acceleration", cx);
+            })
+            .unwrap();
+            advance(cx, 20);
+            assert_eq!(Settings::load(&path).unwrap().hardware_acceleration, on);
+            assert!(shell.read_with(cx, |shell, _| shell.accelerated), "it must not change while running");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    pub fn advance(cx: &mut TestAppContext, ms: u64) {
+        for _ in 0..ms / 20 {
+            cx.executor().advance_clock(STEP);
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_grid_gives_way_to_a_message_and_returns(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        let window = open(cx, fake.clone(), 1500., 900.);
+        let shows_grid = |cx: &mut TestAppContext| {
+            advance(cx, 40);
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let grid = window.try_find(("cell", 0usize)).is_some();
+                assert_ne!(grid, window.try_find("message").is_some());
+                grid
+            })
+            .unwrap()
+        };
+        assert!(shows_grid(cx));
+        fake.state().online = false;
+        assert!(!shows_grid(cx));
+        fake.state().online = true;
+        assert!(shows_grid(cx));
+        assert_eq!(fake.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn output_devices_are_read_again_only_after_a_notification(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fake = Arc::new(Fake::potato());
+        fake.put_text("Bus[0].device.name", "Speakers");
+        fake.state().outputs = vec![Output { name: "Speakers".into(), kind: Kind::Wdm }];
+        let devices = Arc::new(FakeDevices::new(|_| String::new()));
+        let settings = Settings::default();
+        let window =
+            cx.add_window(|window, cx| Shell::new(Ok(fake.clone()), Some(devices.clone()), settings, window, cx));
+        let shell = window.root(cx).unwrap();
+        let available = |cx: &mut TestAppContext| shell.read_with(cx, |s, cx| s.mixer.read(cx).device_available(0));
+        advance(cx, 300);
+        assert!(available(cx));
+        fake.state().outputs.clear();
+        advance(cx, 2000);
+        assert!(available(cx), "read again without a notification");
+        devices.changed().store(true, Ordering::Release);
+        advance(cx, 300);
+        assert!(!available(cx));
+    }
+
+    /// To judge the look without touching Voicemeeter:
+    /// `cargo test preview -- --ignored`, closes by itself after 15 seconds.
+    #[test]
+    #[ignore = "opens a window"]
+    fn preview() {
+        let fake = Arc::new(Fake::potato());
+        for (i, name) in ["Mic", "Reader", "", "", "", "Main PC", "Comms", "Games"].into_iter().enumerate() {
+            fake.put_text(&format!("Strip[{i}].Label"), name);
+        }
+        for send in ["0].B1", "0].B2", "1].A1", "5].A1", "5].B2", "6].A1", "6].B2", "7].A1", "7].B2"] {
+            fake.put(&format!("Strip[{send}"), 1.0);
+        }
+        fake.put("Strip[1].Mute", 1.0);
+        fake.put("Bus[6].Mute", 1.0);
+        let clock = fake.clone();
+        std::thread::spawn(move || {
+            for step in 0..u32::MAX {
+                std::thread::sleep(STEP);
+                clock.tick(20);
+                let loud = |speed: f32| 0.3 * (step as f32 * speed).sin().abs();
+                let inputs = [(0, 0.05), (2, 0.09), (10, 0.13), (18, 0.07), (26, 0.03)];
+                let levels = inputs.map(|(channel, speed)| ((Stage::Input, channel), loud(speed)));
+                clock.state().levels.extend(levels);
+                clock.state().levels.extend([((Stage::Output, 0), loud(0.13)), ((Stage::Output, 48), loud(0.07))]);
+            }
+        });
+        gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
+            gpui_kit::init(cx);
+            set_look(cx);
+            let options = crate::window_options(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let settings = Settings::default();
+                cx.new(|cx| {
+                    let devices = Arc::new(FakeDevices::new(crate::device_names::original_name));
+                    let shell = Shell::new(Ok(fake), Some(devices), settings, window, cx);
+                    shell.mixer.update(cx, |mixer, _| {
+                        mixer.step(Instant::now());
+                        mixer.set_cell(6, 0, crate::mixer::Cell::Muted);
+                        mixer.set_cell(0, 6, crate::mixer::Cell::Muted);
+                    });
+                    if std::env::var_os("PREVIEW_EFFECTS").is_some() {
+                        shell.page.update(cx, |page, cx| page.open_effects(crate::mixer::Line::Strip(0), cx));
+                    }
+                    if std::env::var_os("PREVIEW_PROPERTIES").is_some() {
+                        shell.page.update(cx, |page, cx| page.open_properties(crate::mixer::Line::Strip(6), cx));
+                    }
+                    shell
+                })
+            })
+            .detach();
+            // "x,y": shows what is under the mouse there.
+            if let Ok(place) = std::env::var("PREVIEW_HOVER") {
+                let (x, y) = place.split_once(',').unwrap();
+                let position = gpui_kit::point(px(x.parse().unwrap()), px(y.parse().unwrap()));
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(500)).await;
+                        cx.update(|cx| {
+                            let event = gpui_kit::MouseMoveEvent { position, ..Default::default() };
+                            let event = gpui_kit::PlatformInput::MouseMove(event);
+                            cx.windows()[0].update(cx, |_, window, cx| window.dispatch_event(event, cx)).ok();
+                        });
+                    }
+                })
+                .detach();
+            }
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(15)).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+}

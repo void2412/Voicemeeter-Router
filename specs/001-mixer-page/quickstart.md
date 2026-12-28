@@ -15,12 +15,15 @@ cargo clippy -- -D warnings
 Must be covered by tests, using the fakes:
 
 - Levels are clamped to -60 and +12 dB, for cells, strips and buses
-- No single per-bus step is over 6 dB; a bus change over 6 dB uses `FadeTo`
-- Moving a strip's overall level keeps the balance between its buses
+- No single per-bus step is over 6 dB; a bus change over 6 dB, or during a running fade, uses `FadeTo`
+- The faders of strips and cells do not move each other, and always add up to what Voicemeeter reports
 - Turning on a send, unmuting and choosing a device never write a level
 - A failed or unconfirmed write shows an error and returns to the reported value
-- Nothing is written when disconnected, on another edition, or at start and exit
+- A control shows the user's target while its change is pending, also during a fade
+- Nothing is written when disconnected, when the connection is refused, on another edition, or at start and exit
+- An output device of any kind is available while Voicemeeter lists it, and unavailable when it does not
 - Only Voicemeeter's virtual devices can be renamed, and the right pin is used after an earlier rename
+- The warning comes before the first Windows rename, whichever action causes it
 - Each kind of wrong settings entry is named
 - Every control on the page can be reached and used with the keyboard
 
@@ -32,22 +35,29 @@ cargo run --release
 
 ## Smoke test with Voicemeeter
 
-Save the current setup first: Voicemeeter menu → Save Settings. Use a strip and bus that are not in use.
+Before any step that changes something, save the current setup: Voicemeeter menu → Save Settings. Do step 19
+afterwards, even if only some steps were run. Use a strip and bus that are not in use.
 
 | # | Do | Expect | Spec |
 |---|---|---|---|
 | 1 | Start the application and close it again | Nothing changed in Voicemeeter or Windows | SC-006 |
-| 2 | Compare the grid with Voicemeeter | Names, mutes, levels, devices and 64 sends match | SC-001 |
-| 3 | Click a cell | Only that send changes | US2 |
+| 2 | Compare the grid with Voicemeeter | Names, mutes, levels, devices and 64 sends match. The user can say within 5 seconds where a strip goes | SC-001, SC-002 |
+| 3 | Click an empty cell, mute it with its speaker icon, unmute it, click beside the controls | It appears, turns red, turns normal, becomes empty. Only that send changes | US2 |
 | 4 | Move a cell's fader | Only that strip's level in that bus changes. In Voicemeeter, right-click the A1-B3 buttons to see it | FR-007 |
-| 5 | Give two cells different levels, then move the strip's overall fader | The difference stays | FR-008 |
+| 4a | Double-click a fader that is not at 83% | It glides to 83%, and Voicemeeter shows 0 dB | FR-008a |
+| 4b | Right-click a strip whose device is not in use, choose another format, click Apply, then set it back | The Windows sound panel shows the same list and the new format | FR-008b |
+| 5 | Give two cells different levels, move the strip's fader, then restart the application | The cells' faders stay, the sound follows. After the restart all faders are where they were | FR-008c |
 | 6 | Change routing, a level and a mute in Voicemeeter | The page follows within 1 second | SC-004 |
-| 7 | Press Home, then End, on a bus fader | The level glides and does not jump | FR-013 |
+| 7 | Press Home on a bus fader, then drag it quickly to about 0 dB, changing direction on the way | The level glides and does not jump | FR-013 |
 | 8 | Pick another device for an unused A bus, then none | Voicemeeter shows the same | US3 |
-| 9 | Rename a virtual strip and choose "both" | New name on the page, in Voicemeeter and in Windows sound settings within 5 seconds, no administrator prompt | SC-008 |
+| 9 | Right-click a virtual strip, rename it with "Also rename its device in Windows" checked | New name on the page, in Voicemeeter and in Windows sound settings within 5 seconds, no administrator prompt | SC-008 |
 | 10 | Clear that name | Position on the page, original name in Windows | FR-022 |
 | 11 | Rename a device in Windows | The heading offers "Apply to Windows", and nothing changes until it is clicked | FR-021 |
 | 12 | Quit Voicemeeter, then start it | Message, then the grid returns by itself | FR-014 |
 | 13 | Change "Strip" to "Channel" and restart | The word is kept everywhere on the page | US5 |
-| 14 | Make the window small | Cells scroll, headings stay | Edge cases |
-| 15 | Read the log | One line for each change made above | FR-015 |
+| 14 | Make the window small, turn the wheel over cells and over headings, then make it large again | Headings and cells always stay in line; nothing moves when everything fits | Edge cases |
+| 15 | Mute and unmute a strip and a bus | Only that mute changes; no level changes | US3 |
+| 16 | Choose a USB device for an unused A bus, unplug it, plug it in again | "Unavailable" appears within 1 second of Windows removing it, and goes away again | FR-010 |
+| 17 | Drag a cell's fader up and down for 10 seconds, staying below 0 dB | Movement looks smooth, and the log has no "between two steps" warning for that time | Plan, performance |
+| 18 | Read the log | One line for each change made above | FR-015 |
+| 19 | Voicemeeter menu → Load Settings, and put back any Windows device names that were changed | Everything is as before | |

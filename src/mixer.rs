@@ -1,0 +1,1121 @@
+//! What Voicemeeter reports, and every rule for changing it. Knows neither windows nor DLLs.
+//! Fields and limits: data-model.md.
+
+use crate::remote::{Code, ConnectError, Output, POTATO, Remote, Stage};
+use crate::settings::Faders;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const STRIPS: [&str; 8] = [
+    "Hardware In 1",
+    "Hardware In 2",
+    "Hardware In 3",
+    "Hardware In 4",
+    "Hardware In 5",
+    "Virtual In 1",
+    "Virtual In 2",
+    "Virtual In 3",
+];
+pub const BUSES: [&str; 8] = ["A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3"];
+/// A1-A5 play on a device; B1-B3 do not.
+pub const DEVICE_BUSES: usize = 5;
+
+pub const MIN_LEVEL: f32 = -60.0;
+pub const MAX_LEVEL: f32 = 12.0;
+/// The most a per-bus level moves in one step: the whole range in 300 ms.
+const MAX_STEP: f32 = 4.8;
+const CONFIRM: Duration = Duration::from_millis(500);
+/// Larger changes of a bus are faded by Voicemeeter.
+const MAX_JUMP: f32 = 6.0;
+/// How far a meter falls in one step, 40 dB in a second.
+const METER_FALL: f32 = 0.8;
+const FADE: Duration = Duration::from_millis(300);
+
+/// A strip or bus, counted from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Line {
+    Strip(usize),
+    Bus(usize),
+}
+
+impl Line {
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..8).map(Self::Strip).chain((0..8).map(Self::Bus))
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Strip(i) => i,
+            Self::Bus(i) => 8 + i,
+        }
+    }
+
+    pub fn position(self) -> &'static str {
+        match self {
+            Self::Strip(i) => STRIPS[i],
+            Self::Bus(i) => BUSES[i],
+        }
+    }
+
+    /// Voicemeeter's name for it, such as `Strip[0]`.
+    fn parameter(self) -> String {
+        match self {
+            Self::Strip(i) => format!("Strip[{i}]"),
+            Self::Bus(i) => format!("Bus[{i}]"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connection {
+    NotInstalled,
+    CannotConnect(Code),
+    Disconnected,
+    Unsupported(i32),
+    Connected,
+}
+
+/// Voicemeeter only knows on and off. "Muted" is an off cell that the user wants to keep in view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Off,
+    On,
+    Muted,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Strip {
+    pub name: String,
+    pub mute: bool,
+    pub sends: [bool; 8],
+    /// The strip's own fader.
+    pub level: f32,
+    /// The faders of its cells. Voicemeeter has the sum of both.
+    pub levels: [f32; 8],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bus {
+    pub name: String,
+    pub mute: bool,
+    pub level: f32,
+    /// Empty if none is chosen, and always for B1-B3.
+    pub device: String,
+}
+
+pub struct Mixer {
+    remote: Option<Arc<dyn Remote>>,
+    connection: Connection,
+    /// The last reported values, by Voicemeeter's own parameter names.
+    numbers: HashMap<String, f32>,
+    texts: HashMap<String, String>,
+    outputs: Vec<Output>,
+    /// What the user asked for and Voicemeeter has not confirmed yet, by parameter name.
+    pending: BTreeMap<String, Change>,
+    /// New names Voicemeeter has not reported yet, by parameter name.
+    names: BTreeMap<String, NewName>,
+    errors: Vec<String>,
+    /// Off cells shown as muted, as (strip, bus).
+    // shortcut: forgotten when the application closes, store them in the settings if that annoys users
+    muted: HashSet<(usize, usize)>,
+    /// What Voicemeeter has for a strip in a bus is the sum of the strip's and the cell's fader.
+    faders: Faders,
+    /// The user moved one of `faders` since the last step.
+    moved: bool,
+    save_at: Option<Instant>,
+    /// How loud each strip is before its fader, and each bus, by `Line::index`, in dB.
+    heard: [f32; 16],
+}
+
+struct Change {
+    target: f32,
+    written: Option<Written>,
+}
+
+struct NewName {
+    target: String,
+    old: String,
+    written: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct Written {
+    value: f32,
+    /// When Voicemeeter should have it: now, or at the end of a fade.
+    due: Instant,
+}
+
+/// Voicemeeter may shorten a name.
+pub fn is_name_accepted(asked: &str, reported: &str) -> bool {
+    asked == reported || (!reported.is_empty() && asked.starts_with(reported))
+}
+
+/// Every level passes through here before it is written.
+fn clamp(level: f32) -> f32 {
+    level.clamp(MIN_LEVEL, MAX_LEVEL)
+}
+
+fn is_level(parameter: &str) -> bool {
+    parameter.contains("Gain")
+}
+
+/// The channels of a strip or bus in Voicemeeter Potato, as listed in VoicemeeterRemote.h.
+fn channels(line: Line) -> (Stage, std::ops::Range<usize>) {
+    match line {
+        Line::Strip(i @ 0..5) => (Stage::Input, i * 2..i * 2 + 2),
+        Line::Strip(i) => (Stage::Input, i * 8 - 30..i * 8 - 22),
+        Line::Bus(i) => (Stage::Output, i * 8..i * 8 + 8),
+    }
+}
+
+/// The level a strip gets in a bus. Either fader at its lowest end silences it.
+fn sum(strip: f32, cell: f32) -> f32 {
+    if strip <= MIN_LEVEL || cell <= MIN_LEVEL { MIN_LEVEL } else { clamp(strip + cell) }
+}
+
+/// The next value on the way to `target`, and whether Voicemeeter must fade to it.
+fn next(parameter: &str, from: f32, target: f32, fading: bool) -> (f32, bool) {
+    if parameter.ends_with(".Gain") {
+        return (clamp(target), fading || (target - from).abs() > MAX_JUMP);
+    }
+    // The last step lands on the target itself, not on a rounded sum.
+    if !is_level(parameter) || (target - from).abs() <= MAX_STEP + 0.001 {
+        return (target, false);
+    }
+    (clamp(from + MAX_STEP.copysign(target - from)), false)
+}
+
+impl Mixer {
+    pub fn new(remote: Result<Arc<dyn Remote>, ConnectError>) -> Self {
+        let (remote, connection) = match remote {
+            Ok(remote) => (Some(remote), Connection::Disconnected),
+            Err(ConnectError::NotInstalled) => (None, Connection::NotInstalled),
+            Err(ConnectError::Refused(code)) => (None, Connection::CannotConnect(code)),
+        };
+        Self {
+            remote,
+            connection,
+            numbers: HashMap::new(),
+            texts: HashMap::new(),
+            outputs: Vec::new(),
+            pending: BTreeMap::new(),
+            names: BTreeMap::new(),
+            errors: Vec::new(),
+            muted: HashSet::new(),
+            faders: Faders::default(),
+            moved: false,
+            save_at: None,
+            heard: [MIN_LEVEL; 16],
+        }
+    }
+
+    /// Call every 20 ms. Returns whether there is something new to show.
+    pub fn step(&mut self, now: Instant) -> bool {
+        let Some(remote) = self.remote.clone() else { return false };
+        let before = self.connection;
+        let mut read = true;
+        self.connection = match remote.dirty() {
+            Ok(false) if before != Connection::Disconnected && self.names.is_empty() => {
+                read = false;
+                before
+            }
+            Ok(_) => self.read(&*remote).unwrap_or(Connection::Disconnected),
+            Err(_) => Connection::Disconnected,
+        };
+        let finished = self.connection == Connection::Connected
+            && (self.work_on_pending(&*remote, now) | self.work_on_names(&*remote, now));
+        if self.connection != Connection::Connected {
+            self.pending.clear();
+            self.names.clear();
+            self.heard = [MIN_LEVEL; 16];
+        } else {
+            if read || finished {
+                (0..8).for_each(|strip| self.follow(strip));
+            }
+            let mut muted = std::mem::take(&mut self.muted);
+            muted.retain(|(strip, bus)| !self.strip(*strip).sends[*bus]);
+            self.muted = muted;
+        }
+        self.connection != before || finished || (read && self.connection == Connection::Connected)
+    }
+
+    /// Writes what is due and removes what is confirmed or has failed. Returns whether it removed any.
+    fn work_on_pending(&mut self, remote: &dyn Remote, now: Instant) -> bool {
+        let count = self.pending.len();
+        let mut failed = Vec::new();
+        for (parameter, mut change) in std::mem::take(&mut self.pending) {
+            let reported = self.numbers[&parameter];
+            if let Some(Written { value, due }) = change.written
+                && value == change.target
+            {
+                let tolerance = if is_level(&parameter) { 0.1 } else { 0.0 };
+                if now >= due && (reported - value).abs() <= tolerance {
+                    continue;
+                }
+                if now > due + CONFIRM {
+                    failed.push(format!("Voicemeeter did not confirm the change of {parameter}."));
+                    continue;
+                }
+            } else {
+                let from = change.written.map_or(reported, |written| written.value);
+                let fading = change.written.is_some_and(|written| now < written.due);
+                let (value, fade) = next(&parameter, from, change.target, fading);
+                match write(remote, &parameter, from, value, fade) {
+                    Ok(()) => change.written = Some(Written { value, due: if fade { now + FADE } else { now } }),
+                    Err(-2) => {
+                        self.connection = Connection::Disconnected;
+                        return true;
+                    }
+                    Err(code) => {
+                        failed.push(format!("Voicemeeter refused the change of {parameter} ({code})."));
+                        continue;
+                    }
+                }
+            }
+            self.pending.insert(parameter, change);
+        }
+        self.report(failed, remote);
+        self.pending.len() != count
+    }
+
+    fn report(&mut self, mut failed: Vec<String>, remote: &dyn Remote) {
+        if !failed.is_empty() {
+            // Show what Voicemeeter really has, not what was read before the failure.
+            self.connection = self.read(remote).unwrap_or(Connection::Disconnected);
+            failed.iter().for_each(|error| log::error!("{error}"));
+            self.errors.append(&mut failed);
+        }
+    }
+
+    /// The same for names, which are read again in every step while one is pending.
+    fn work_on_names(&mut self, remote: &dyn Remote, now: Instant) -> bool {
+        let count = self.names.len();
+        let mut failed = Vec::new();
+        for (parameter, mut name) in std::mem::take(&mut self.names) {
+            if let Some(at) = name.written {
+                let reported = &self.texts[&parameter];
+                let late = now > at + CONFIRM;
+                // The old name may be the beginning of the new one, or just not replaced yet.
+                if is_name_accepted(&name.target, reported) && (*reported != name.old || late) {
+                    continue;
+                }
+                if late {
+                    failed.push(format!("Voicemeeter did not confirm the change of {parameter}."));
+                    continue;
+                }
+            } else {
+                match remote.set_text(&parameter, &name.target) {
+                    Ok(()) => {
+                        log::info!("{parameter}: {:?} → {:?}", name.old, name.target);
+                        name.written = Some(now);
+                    }
+                    Err(-2) => {
+                        self.connection = Connection::Disconnected;
+                        return true;
+                    }
+                    Err(code) => {
+                        failed.push(format!("Voicemeeter refused the change of {parameter} ({code})."));
+                        continue;
+                    }
+                }
+            }
+            self.names.insert(parameter, name);
+        }
+        self.report(failed, remote);
+        self.names.len() != count
+    }
+
+    /// The name set in Voicemeeter; empty if there is none.
+    pub fn name(&self, line: Line) -> String {
+        self.text(&format!("{}.Label", line.parameter()))
+    }
+
+    pub fn set_name(&mut self, line: Line, name: &str) {
+        let parameter = format!("{}.Label", line.parameter());
+        if self.connection == Connection::Connected && self.text(&parameter) != name {
+            let old = self.texts[&parameter].clone();
+            self.names.insert(parameter, NewName { target: name.into(), old, written: None });
+        }
+    }
+
+    pub fn is_name_pending(&self, line: Line) -> bool {
+        self.names.contains_key(&format!("{}.Label", line.parameter()))
+    }
+
+    pub fn cell(&self, strip: usize, bus: usize) -> Cell {
+        if self.strip(strip).sends[bus] {
+            Cell::On
+        } else if self.muted.contains(&(strip, bus)) {
+            Cell::Muted
+        } else {
+            Cell::Off
+        }
+    }
+
+    pub fn set_cell(&mut self, strip: usize, bus: usize, cell: Cell) {
+        if cell == Cell::Muted && self.connection == Connection::Connected {
+            self.muted.insert((strip, bus));
+        } else {
+            self.muted.remove(&(strip, bus));
+        }
+        self.set_send(strip, bus, cell == Cell::On);
+    }
+
+    fn set_send(&mut self, strip: usize, bus: usize, on: bool) {
+        self.ask(format!("Strip[{strip}].{}", BUSES[bus]), on as u8 as f32);
+    }
+
+    /// Sets a strip's level in one bus.
+    pub fn set_level(&mut self, strip: usize, bus: usize, level: f32) {
+        if self.connection == Connection::Connected && !level.is_nan() {
+            self.faders.cells[strip][bus] = clamp(level);
+            self.moved = true;
+            self.ask_sum(strip, bus);
+        }
+    }
+
+    /// How loud a strip, a bus or a strip in a bus is right now, in dB. Silent if muted or not sent.
+    pub fn strip_meter(&self, strip: usize) -> f32 {
+        let muted = self.strip(strip).mute;
+        if muted { MIN_LEVEL } else { sum(self.faders.strips[strip], self.heard[strip]) }
+    }
+
+    pub fn bus_meter(&self, bus: usize) -> f32 {
+        if self.bus(bus).mute { MIN_LEVEL } else { self.heard[Line::Bus(bus).index()] }
+    }
+
+    /// Voicemeeter does not measure this, but it is what the strip has plus the level it gets there.
+    pub fn cell_meter(&self, strip: usize, bus: usize) -> f32 {
+        let is_on = |name: &str| self.number(&format!("Strip[{strip}].{name}")) != 0.0;
+        if is_on("Mute") || !is_on(BUSES[bus]) {
+            return MIN_LEVEL;
+        }
+        sum(self.number(&format!("Strip[{strip}].GainLayer[{bus}]")), self.heard[strip])
+    }
+
+    /// Call every 20 ms while the meters can be seen. Returns whether one of them moved.
+    /// They rise at once and fall slowly, or they would only flicker.
+    pub fn listen(&mut self) -> bool {
+        let Some(remote) = self.remote.clone() else { return false };
+        if self.connection != Connection::Connected {
+            return false;
+        }
+        let before = self.heard;
+        for line in Line::all() {
+            let (stage, channels) = channels(line);
+            let loudest = channels.filter_map(|channel| remote.level(stage, channel).ok()).fold(0.0, f32::max);
+            let heard = &mut self.heard[line.index()];
+            *heard = clamp(20.0 * loudest.log10()).max(clamp(*heard - METER_FALL));
+        }
+        self.heard != before
+    }
+
+    /// Moves the strip's own fader. The faders of its cells stay where they are.
+    pub fn set_strip_level(&mut self, strip: usize, level: f32) {
+        if self.connection == Connection::Connected && !level.is_nan() {
+            self.faders.strips[strip] = clamp(level);
+            self.moved = true;
+            (0..8).for_each(|bus| self.ask_sum(strip, bus));
+        }
+    }
+
+    fn ask_sum(&mut self, strip: usize, bus: usize) {
+        let level = sum(self.faders.strips[strip], self.faders.cells[strip][bus]);
+        self.ask(format!("Strip[{strip}].GainLayer[{bus}]"), level);
+    }
+
+    /// Voicemeeter decides: if it reports a level the faders do not add up to, the cell's fader moves.
+    /// The strip's moves only if the cells could not reach the level otherwise.
+    fn follow(&mut self, strip: usize) {
+        let parameters: [String; 8] = std::array::from_fn(|bus| format!("Strip[{strip}].GainLayer[{bus}]"));
+        if parameters.iter().any(|parameter| self.pending.contains_key(parameter)) {
+            return;
+        }
+        let levels = parameters.map(|parameter| clamp(self.number(&parameter)));
+        let differs = |fader: f32, cell: f32, level: f32| (sum(fader, cell) - level).abs() > 0.1;
+        let fader = &mut self.faders.strips[strip];
+        let cells = &mut self.faders.cells[strip];
+        if !cells.iter().zip(levels).any(|(cell, level)| differs(*fader, *cell, level)) {
+            return;
+        }
+        let audible = levels.into_iter().filter(|level| *level > MIN_LEVEL);
+        let (lowest, highest) = audible.fold((MAX_LEVEL, MIN_LEVEL), |(l, h), level| (l.min(level), h.max(level)));
+        // A little above the lowest end, which would mean silence.
+        let quietest = MIN_LEVEL + 0.5;
+        *fader = fader.min(lowest - quietest).max(highest - MAX_LEVEL).max(quietest);
+        for (cell, level) in cells.iter_mut().zip(levels) {
+            if differs(*fader, *cell, level) {
+                *cell = if level <= MIN_LEVEL { MIN_LEVEL } else { clamp(level - *fader) };
+            }
+        }
+    }
+
+    /// Call before the first step.
+    pub fn restore_faders(&mut self, faders: Faders) {
+        self.faders = faders;
+    }
+
+    /// The faders to store, once, a second after the user last moved one.
+    // shortcut: closing the application within that second loses the positions, never the sound
+    pub fn faders_to_save(&mut self, now: Instant) -> Option<Faders> {
+        if std::mem::take(&mut self.moved) {
+            self.save_at = Some(now + Duration::from_secs(1));
+        }
+        self.save_at.take_if(|at| *at <= now).map(|_| self.faders.clone())
+    }
+
+    pub fn set_strip_mute(&mut self, strip: usize, mute: bool) {
+        self.ask(format!("Strip[{strip}].Mute"), mute as u8 as f32);
+    }
+
+    pub fn set_bus_mute(&mut self, bus: usize, mute: bool) {
+        self.ask(format!("Bus[{bus}].Mute"), mute as u8 as f32);
+    }
+
+    pub fn set_bus_level(&mut self, bus: usize, level: f32) {
+        self.ask(format!("Bus[{bus}].Gain"), clamp(level));
+    }
+
+    fn ask(&mut self, parameter: String, target: f32) {
+        if self.connection != Connection::Connected || target.is_nan() || self.number(&parameter) == target {
+            return;
+        }
+        self.pending.entry(parameter).or_insert(Change { target, written: None }).target = target;
+    }
+
+    /// Messages about failed changes since the last call.
+    pub fn take_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.errors)
+    }
+
+    /// Reads everything again; that takes a quarter of a millisecond.
+    fn read(&mut self, remote: &dyn Remote) -> Result<Connection, Code> {
+        let edition = remote.edition()?;
+        if edition != POTATO {
+            return Ok(Connection::Unsupported(edition));
+        }
+        for i in 0..8 {
+            let mut numbers = vec![format!("Strip[{i}].Mute"), format!("Bus[{i}].Mute"), format!("Bus[{i}].Gain")];
+            for (j, bus) in BUSES.iter().enumerate() {
+                numbers.push(format!("Strip[{i}].{bus}"));
+                numbers.push(format!("Strip[{i}].GainLayer[{j}]"));
+            }
+            for parameter in numbers {
+                let value = remote.get(&parameter)?;
+                self.numbers.insert(parameter, value);
+            }
+            let mut texts = vec![format!("Strip[{i}].Label"), format!("Bus[{i}].Label")];
+            if i < DEVICE_BUSES {
+                texts.push(format!("Bus[{i}].device.name"));
+            }
+            for parameter in texts {
+                let value = remote.get_text(&parameter)?;
+                self.texts.insert(parameter, value);
+            }
+        }
+        Ok(Connection::Connected)
+    }
+
+    pub fn connection(&self) -> Connection {
+        self.connection
+    }
+
+    pub fn strip(&self, i: usize) -> Strip {
+        Strip {
+            name: self.text(&format!("Strip[{i}].Label")),
+            mute: self.number(&format!("Strip[{i}].Mute")) != 0.0,
+            sends: BUSES.map(|bus| self.number(&format!("Strip[{i}].{bus}")) != 0.0),
+            level: self.faders.strips[i],
+            levels: self.faders.cells[i],
+        }
+    }
+
+    pub fn bus(&self, i: usize) -> Bus {
+        Bus {
+            name: self.text(&format!("Bus[{i}].Label")),
+            mute: self.number(&format!("Bus[{i}].Mute")) != 0.0,
+            level: self.number(&format!("Bus[{i}].Gain")),
+            device: self.text(&format!("Bus[{i}].device.name")),
+        }
+    }
+
+    /// The value to show: what the user asked for, until Voicemeeter confirms or refuses it.
+    fn number(&self, parameter: &str) -> f32 {
+        let asked = self.pending.get(parameter).map(|change| change.target);
+        asked.or_else(|| self.numbers.get(parameter).copied()).unwrap_or_default()
+    }
+
+    fn text(&self, parameter: &str) -> String {
+        let asked = self.names.get(parameter).map(|name| &name.target);
+        asked.or_else(|| self.texts.get(parameter)).cloned().unwrap_or_default()
+    }
+
+    pub fn set_outputs(&mut self, outputs: Vec<Output>) {
+        self.outputs = outputs;
+    }
+
+    /// Whether the bus's device is still there. No device counts as available.
+    pub fn device_available(&self, bus: usize) -> bool {
+        let device = self.bus(bus).device;
+        device.is_empty() || self.outputs.iter().any(|o| o.name == device)
+    }
+}
+
+/// The only place that writes to Voicemeeter.
+fn write(remote: &dyn Remote, parameter: &str, old: f32, new: f32, fade: bool) -> Result<(), Code> {
+    if fade {
+        let fade_to = parameter.replace(".Gain", ".FadeTo");
+        remote.set_text(&fade_to, &format!("({new:.1}, {})", FADE.as_millis()))?;
+        log::info!("{fade_to}: {old} → {new}");
+        return Ok(());
+    }
+    remote.set(parameter, new)?;
+    log::info!("{parameter}: {old} → {new}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::Kind;
+    use crate::remote::fake::Fake;
+
+    fn mixer() -> (Arc<Fake>, Mixer) {
+        let fake = Arc::new(Fake::potato());
+        let mut mixer = Mixer::new(Ok(fake.clone()));
+        mixer.step(Instant::now());
+        (fake, mixer)
+    }
+
+    #[test]
+    fn every_value_is_read_into_the_right_place() {
+        let fake = Arc::new(Fake::potato());
+        for i in 0..8 {
+            fake.put_text(&format!("Strip[{i}].Label"), &format!("strip {i}"));
+            fake.put_text(&format!("Bus[{i}].Label"), &format!("bus {i}"));
+            fake.put(&format!("Strip[{i}].Mute"), (i % 2) as f32);
+            fake.put(&format!("Bus[{i}].Mute"), (i % 3 == 0) as u8 as f32);
+            fake.put(&format!("Bus[{i}].Gain"), -(i as f32));
+            for (j, bus) in BUSES.iter().enumerate() {
+                fake.put(&format!("Strip[{i}].{bus}"), ((i + j) % 3 == 0) as u8 as f32);
+                fake.put(&format!("Strip[{i}].GainLayer[{j}]"), -((i * 7 + j) as f32));
+            }
+            if i < DEVICE_BUSES {
+                fake.put_text(&format!("Bus[{i}].device.name"), &format!("device {i}"));
+            }
+        }
+        let mut mixer = Mixer::new(Ok(fake.clone()));
+        assert!(mixer.step(Instant::now()));
+        assert_eq!(mixer.connection(), Connection::Connected);
+        for i in 0..8 {
+            let strip = mixer.strip(i);
+            assert_eq!((strip.name.as_str(), strip.mute), (format!("strip {i}").as_str(), i % 2 == 1));
+            assert_eq!(strip.sends, std::array::from_fn(|j| (i + j) % 3 == 0));
+            assert_eq!(strip.levels, std::array::from_fn(|j| -((i * 7 + j) as f32)));
+            assert_eq!(strip.level, 0.0);
+            let device = if i < DEVICE_BUSES { format!("device {i}") } else { String::new() };
+            let bus = Bus { name: format!("bus {i}"), mute: i % 3 == 0, level: -(i as f32), device };
+            assert_eq!(mixer.bus(i), bus);
+        }
+        assert_eq!(fake.take_writes(), [""; 0]);
+    }
+
+    #[test]
+    fn positions_follow_voicemeeter() {
+        assert_eq!(
+            (STRIPS[0], STRIPS[4], STRIPS[5], STRIPS[7]),
+            ("Hardware In 1", "Hardware In 5", "Virtual In 1", "Virtual In 3")
+        );
+        assert_eq!((BUSES[0], BUSES[4], BUSES[5], BUSES[7]), ("A1", "A5", "B1", "B3"));
+        let (_, mixer) = mixer();
+        assert_eq!((mixer.strip(0).name.as_str(), mixer.bus(7).name.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn only_changes_cause_a_new_reading() {
+        let (fake, mut mixer) = mixer();
+        assert!(!mixer.step(Instant::now()));
+        fake.put("Strip[2].B1", 1.0);
+        assert!(mixer.step(Instant::now()));
+        assert!(mixer.strip(2).sends[5]);
+    }
+
+    #[test]
+    fn a_device_of_any_kind_is_available_while_listed() {
+        let (fake, mut mixer) = mixer();
+        for kind in [Kind::Wdm, Kind::Asio, Kind::Mme, Kind::Ks] {
+            fake.put_text("Bus[1].device.name", "Speakers");
+            mixer.step(Instant::now());
+            mixer.set_outputs(vec![Output { name: "Speakers".into(), kind }]);
+            assert!(mixer.device_available(1), "{kind:?}");
+            mixer.set_outputs(vec![Output { name: "Other".into(), kind }]);
+            assert!(!mixer.device_available(1), "{kind:?}");
+        }
+        // No device is not a missing device.
+        assert!(mixer.device_available(2));
+    }
+
+    #[test]
+    fn no_connection_at_start_stays_that_way() {
+        for (error, expected) in [
+            (ConnectError::NotInstalled, Connection::NotInstalled),
+            (ConnectError::Refused(-1), Connection::CannotConnect(-1)),
+        ] {
+            let mut mixer = Mixer::new(Err(error));
+            assert!(!mixer.step(Instant::now()));
+            assert_eq!(mixer.connection(), expected);
+        }
+    }
+
+    #[test]
+    fn every_change_of_connection_is_followed_without_writing() {
+        type Change = fn(&Fake);
+        let states: [(Change, Connection); 4] = [
+            (|f| f.state().online = false, Connection::Disconnected),
+            (|f| f.state().edition = 2, Connection::Unsupported(2)),
+            (
+                |f| {
+                    f.state().unreadable.insert("Bus[7].Gain".into());
+                },
+                Connection::Disconnected,
+            ),
+            (|_| (), Connection::Connected),
+        ];
+        let (fake, mut mixer) = mixer();
+        for (from, _) in &states {
+            for (to, expected) in &states {
+                for change in [from, to] {
+                    {
+                        let mut s = fake.state();
+                        (s.online, s.edition, s.dirty) = (true, POTATO, true);
+                        s.unreadable.clear();
+                    }
+                    change(&fake);
+                    mixer.step(Instant::now());
+                }
+                assert_eq!(mixer.connection(), *expected);
+            }
+        }
+        drop(mixer);
+        assert_eq!(fake.take_writes(), [""; 0]);
+    }
+
+    /// A connected mixer whose clock moves 20 ms per step.
+    struct Rig {
+        fake: Arc<Fake>,
+        mixer: Mixer,
+        now: Instant,
+    }
+
+    impl Rig {
+        fn new(prepare: impl FnOnce(&Fake)) -> Self {
+            let fake = Arc::new(Fake::potato());
+            prepare(&fake);
+            let mut rig = Self { mixer: Mixer::new(Ok(fake.clone())), fake, now: Instant::now() };
+            rig.steps(1);
+            assert_eq!(rig.mixer.connection(), Connection::Connected);
+            rig
+        }
+
+        fn steps(&mut self, count: usize) {
+            for _ in 0..count {
+                self.now += Duration::from_millis(20);
+                self.fake.tick(20);
+                self.mixer.step(self.now);
+            }
+        }
+    }
+
+    const NOTHING: [&str; 0] = [];
+
+    #[test]
+    fn a_send_writes_only_itself_and_shows_the_target_at_once() {
+        let mut rig = Rig::new(|f| f.put("Strip[2].GainLayer[5]", -7.0));
+        let before = (0..8).map(|i| rig.mixer.strip(i)).collect::<Vec<_>>();
+        rig.mixer.set_send(2, 5, true);
+        assert!(rig.mixer.strip(2).sends[5]);
+        rig.steps(10);
+        assert_eq!(rig.fake.take_writes(), ["Strip[2].B1=1"]);
+        for (i, mut expected) in before.into_iter().enumerate() {
+            expected.sends[5] |= i == 2;
+            assert_eq!(rig.mixer.strip(i), expected);
+        }
+        rig.mixer.set_send(2, 5, false);
+        rig.steps(10);
+        assert_eq!(rig.fake.take_writes(), ["Strip[2].B1=0"]);
+        assert_eq!(rig.mixer.take_errors(), NOTHING);
+    }
+
+    #[test]
+    fn a_level_writes_only_itself_and_stays_in_range() {
+        for (asked, expected) in
+            [(3.0, 3.0), (12.0, 12.0), (40.0, 12.0), (f32::INFINITY, 12.0), (-60.0, -60.0), (-90.0, -60.0)]
+        {
+            let mut rig = Rig::new(|_| ());
+            rig.mixer.set_level(4, 7, asked);
+            assert_eq!(rig.mixer.strip(4).levels[7], expected);
+            rig.steps(60);
+            assert_eq!(rig.fake.number("Strip[4].GainLayer[7]"), expected);
+            let writes = rig.fake.take_writes();
+            assert!(writes.iter().all(|w| w.starts_with("Strip[4].GainLayer[7]=")), "{writes:?}");
+            assert_eq!(rig.mixer.take_errors(), NOTHING);
+        }
+        let mut rig = Rig::new(|_| ());
+        rig.mixer.set_level(4, 7, f32::NAN);
+        rig.steps(5);
+        assert_eq!(rig.fake.take_writes(), NOTHING);
+    }
+
+    fn levels_written(rig: &Rig) -> Vec<f32> {
+        rig.fake.take_writes().iter().map(|w| w.split_once('=').unwrap().1.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_large_change_moves_in_small_steps() {
+        for (from, to) in [(-60.0, 12.0), (12.0, -60.0)] {
+            let mut rig = Rig::new(|f| f.put("Strip[0].GainLayer[0]", from));
+            rig.mixer.set_level(0, 0, to);
+            rig.steps(40);
+            let mut last = from;
+            let written = levels_written(&rig);
+            assert_eq!(written.len(), 15);
+            for level in written {
+                assert!((level - last).abs() <= MAX_STEP + 0.001, "{last} to {level}");
+                assert!((to - level).abs() < (to - last).abs());
+                last = level;
+            }
+            assert_eq!(last, to);
+        }
+    }
+
+    #[test]
+    fn a_new_target_on_the_way_continues_from_the_last_written_level() {
+        let mut rig = Rig::new(|_| ());
+        rig.mixer.set_level(0, 0, -60.0);
+        rig.steps(3);
+        rig.mixer.set_level(0, 0, 10.0);
+        rig.steps(40);
+        let written = levels_written(&rig);
+        assert!(written.windows(2).all(|w| (w[1] - w[0]).abs() <= MAX_STEP + 0.001), "{written:?}");
+        assert_eq!(written.last(), Some(&10.0));
+        assert_eq!(rig.mixer.take_errors(), NOTHING);
+    }
+
+    #[test]
+    fn a_change_made_elsewhere_right_after_a_click_wins() {
+        let mut rig = Rig::new(|_| ());
+        rig.mixer.set_send(1, 0, true);
+        rig.steps(2);
+        rig.fake.put("Strip[1].A1", 0.0);
+        rig.steps(40);
+        assert!(!rig.mixer.strip(1).sends[0]);
+        assert_eq!(rig.fake.take_writes(), ["Strip[1].A1=1"]);
+    }
+
+    #[test]
+    fn a_failed_write_ends_in_an_error_and_the_reported_value() {
+        type Break = fn(&Fake);
+        let breaks: [(Break, usize); 2] = [
+            (
+                |f| {
+                    f.state().refuse.insert("Strip[0].A1".to_string());
+                },
+                1,
+            ),
+            (
+                |f| {
+                    f.state().ignore.insert("Strip[0].A1".to_string());
+                },
+                27,
+            ),
+        ];
+        for (break_it, steps) in breaks {
+            let mut rig = Rig::new(break_it);
+            rig.mixer.set_send(0, 0, true);
+            rig.steps(steps);
+            let errors = rig.mixer.take_errors();
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("Strip[0].A1"), "{errors:?}");
+            assert!(!rig.mixer.strip(0).sends[0]);
+            assert_eq!(rig.mixer.take_errors(), NOTHING);
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_write_is_given_half_a_second() {
+        let mut rig = Rig::new(|f| {
+            f.state().ignore.insert("Strip[0].A1".to_string());
+        });
+        rig.mixer.set_send(0, 0, true);
+        rig.steps(25);
+        assert!(rig.mixer.strip(0).sends[0]);
+        assert_eq!(rig.mixer.take_errors(), NOTHING);
+        rig.steps(2);
+        assert!(!rig.mixer.strip(0).sends[0]);
+        assert_eq!(rig.mixer.take_errors().len(), 1);
+    }
+
+    #[test]
+    fn losing_the_connection_drops_everything_pending() {
+        let mut rig = Rig::new(|_| ());
+        rig.mixer.set_level(0, 0, -60.0);
+        rig.mixer.set_send(0, 0, true);
+        rig.fake.state().online = false;
+        rig.steps(1);
+        assert_eq!(rig.mixer.connection(), Connection::Disconnected);
+        // Not even accepted while there is nobody to send it to.
+        rig.mixer.set_send(0, 1, true);
+        rig.fake.state().online = true;
+        rig.steps(40);
+        assert_eq!(rig.mixer.connection(), Connection::Connected);
+        assert_eq!(rig.fake.take_writes(), NOTHING);
+        assert_eq!(rig.mixer.take_errors(), NOTHING);
+    }
+
+    #[test]
+    fn asking_for_the_current_value_writes_nothing() {
+        let mut rig = Rig::new(|_| ());
+        rig.mixer.set_send(0, 0, false);
+        rig.mixer.set_level(0, 0, 0.0);
+        rig.steps(5);
+        assert_eq!(rig.fake.take_writes(), NOTHING);
+    }
+
+    #[test]
+    fn mutes_write_only_themselves() {
+        let mut rig = Rig::new(|_| ());
+        rig.mixer.set_strip_mute(3, true);
+        rig.mixer.set_bus_mute(6, true);
+        assert!(rig.mixer.strip(3).mute && rig.mixer.bus(6).mute);
+        rig.steps(10);
+        assert_eq!(rig.fake.take_writes(), ["Bus[6].Mute=1", "Strip[3].Mute=1"]);
+        rig.mixer.set_strip_mute(3, false);
+        rig.mixer.set_bus_mute(6, false);
+        rig.steps(10);
+        assert_eq!(rig.fake.take_writes(), ["Bus[6].Mute=0", "Strip[3].Mute=0"]);
+        assert_eq!(rig.mixer.take_errors(), NOTHING);
+    }
+
+    #[test]
+    fn meters_rise_at_once_fall_slowly_and_stop() {
+        let mut rig = Rig::new(|_| {});
+        rig.steps(5);
+        assert!(!rig.mixer.listen(), "silence is nothing new to show");
+        // Beyond 0 dB, and a value that is no number at all.
+        for (value, expected) in [(1.0, 0.0), (100.0, 12.0), (f32::NAN, 11.2)] {
+            rig.fake.state().levels.insert((Stage::Output, 63), value);
+            assert!(rig.mixer.listen());
+            assert!((rig.mixer.bus_meter(7) - expected).abs() < 0.01);
+        }
+        rig.fake.state().levels.clear();
+        let steps = (0..500).take_while(|_| rig.mixer.listen()).count();
+        assert!((85..95).contains(&steps), "{steps}");
+        assert_eq!(rig.mixer.bus_meter(7), MIN_LEVEL);
+        assert_eq!(rig.fake.take_writes(), NOTHING);
+    }
+
+    #[test]
+    fn every_channel_belongs_to_one_strip_or_bus() {
+        for (lines, stage, count) in [(0..8, Stage::Input, 34), (8..16, Stage::Output, 64)] {
+            let lines: Vec<Line> = Line::all().skip(lines.start).take(8).collect();
+            let all: Vec<usize> = lines
+                .into_iter()
+                .flat_map(|line| {
+                    assert_eq!(channels(line).0, stage);
+                    channels(line).1
+                })
+                .collect();
+            assert_eq!(all, (0..count).collect::<Vec<_>>());
+        }
+    }
+
+    fn layers(rig: &Rig, strip: usize) -> [f32; 8] {
+        std::array::from_fn(|bus| rig.fake.number(&format!("Strip[{strip}].GainLayer[{bus}]")))
+    }
+
+    #[test]
+    fn strip_and_cell_faders_do_not_move_each_other() {
+        let mut rig = Rig::new(|f| f.put("Strip[1].GainLayer[7]", -20.0));
+        let cells = rig.mixer.strip(1).levels;
+        assert_eq!((rig.mixer.strip(1).level, cells[7]), (0.0, -20.0));
+        // Up beyond the top, down to silence and back: the cells stay, Voicemeeter gets the sums.
+        for (level, first, last) in
+            [(5.0, 5.0, -15.0), (50.0, 12.0, -8.0), (-55.0, -55.0, -60.0), (-60.0, -60.0, -60.0)]
+        {
+            rig.mixer.set_strip_level(1, level);
+            rig.steps(40);
+            assert_eq!(rig.mixer.strip(1).level, clamp(level));
+            assert_eq!(rig.mixer.strip(1).levels, cells);
+            assert_eq!((layers(&rig, 1)[0], layers(&rig, 1)[7]), (first, last));
+        }
+        rig.mixer.set_strip_level(1, -10.0);
+        rig.steps(40);
+        assert_eq!(layers(&rig, 1), cells.map(|cell| cell - 10.0));
+        // And the other way round.
+        rig.mixer.set_level(1, 2, 6.0);
+        rig.steps(40);
+        assert_eq!(rig.mixer.strip(1).level, -10.0);
+        assert_eq!(layers(&rig, 1)[2], -4.0);
+        assert_eq!(layers(&rig, 1)[3], -10.0);
+        rig.mixer.set_level(1, 2, -60.0);
+        rig.steps(40);
+        assert_eq!(layers(&rig, 1)[2], -60.0);
+        assert!(rig.fake.take_writes().iter().all(|w| w.starts_with("Strip[1].GainLayer[")));
+        assert_eq!(rig.mixer.take_errors(), NOTHING);
+    }
+
+    #[test]
+    fn faders_follow_changes_made_in_voicemeeter() {
+        let mut rig = Rig::new(|_| {});
+        rig.mixer.set_strip_level(1, -30.0);
+        rig.steps(40);
+        rig.fake.take_writes();
+        for (level, strip, cell) in
+            [(-40.0, -30.0, -10.0), (-60.0, -30.0, -60.0), (12.0, 0.0, 12.0), (-59.0, 0.0, -59.0)]
+        {
+            rig.fake.put("Strip[1].GainLayer[4]", level);
+            rig.steps(2);
+            let shown = rig.mixer.strip(1);
+            assert_eq!((shown.level, shown.levels[4]), (strip, cell));
+            // Whatever the faders show adds up to what Voicemeeter has.
+            assert_eq!(shown.levels.map(|cell| sum(shown.level, cell)), layers(&rig, 1));
+        }
+        for (strip, level) in [(12.0, -58.0), (-60.0, -55.0)] {
+            rig.mixer.set_strip_level(1, strip);
+            rig.steps(40);
+            rig.fake.put("Strip[1].GainLayer[4]", level);
+            rig.steps(2);
+            let shown = rig.mixer.strip(1);
+            assert_eq!(shown.levels.map(|cell| sum(shown.level, cell)), layers(&rig, 1));
+        }
+    }
+
+    #[test]
+    fn faders_are_stored_once_and_restored_without_writing() {
+        let mut rig = Rig::new(|f| f.put("Strip[1].GainLayer[7]", -20.0));
+        let now = Instant::now() + Duration::from_secs(60);
+        assert_eq!(rig.mixer.faders_to_save(now), None);
+        rig.mixer.set_strip_level(1, -60.0);
+        rig.steps(40);
+        assert_eq!(rig.mixer.faders_to_save(now), None, "the user may still be moving it");
+        let faders = rig.mixer.faders_to_save(now + Duration::from_secs(1)).unwrap();
+        assert_eq!(rig.mixer.faders_to_save(now + Duration::from_secs(9)), None);
+        rig.fake.take_writes();
+        rig.mixer = Mixer::new(Ok(rig.fake.clone()));
+        rig.mixer.restore_faders(faders);
+        rig.steps(5);
+        assert_eq!(rig.fake.take_writes(), NOTHING);
+        // Voicemeeter has -60 dB everywhere, but the balance is still known.
+        let shown = rig.mixer.strip(1);
+        assert_eq!((shown.level, shown.levels[0], shown.levels[7]), (-60.0, 0.0, -20.0));
+        // Settings that do not match Voicemeeter lose.
+        rig.fake.put("Strip[1].GainLayer[0]", -3.0);
+        rig.mixer = Mixer::new(Ok(rig.fake.clone()));
+        rig.mixer.restore_faders(Faders::default());
+        rig.steps(5);
+        assert_eq!(rig.mixer.strip(1).levels[..2], [-3.0, -60.0]);
+        assert_eq!(rig.fake.take_writes(), NOTHING);
+    }
+
+    #[test]
+    fn a_bus_fades_when_it_moves_more_than_6_db() {
+        let mut rig = Rig::new(|_| ());
+        let cells = rig.mixer.strip(0).levels;
+        rig.mixer.set_bus_level(2, -6.0);
+        rig.steps(10);
+        assert_eq!(rig.fake.take_writes(), ["Bus[2].Gain=-6"]);
+        rig.mixer.set_bus_level(2, -12.5);
+        rig.steps(5);
+        assert_eq!(rig.mixer.bus(2).level, -12.5);
+        assert!(rig.fake.number("Bus[2].Gain") > -12.0, "still on the way");
+        // Even a small new target may not cut the running fade short.
+        rig.mixer.set_bus_level(2, -12.0);
+        rig.steps(40);
+        assert_eq!(rig.fake.take_writes(), ["Bus[2].FadeTo=(-12.5, 300)", "Bus[2].FadeTo=(-12.0, 300)"]);
+        assert!((rig.mixer.bus(2).level + 12.0).abs() < 0.1);
+        rig.mixer.set_bus_level(2, 99.0);
+        rig.steps(40);
+        assert_eq!(rig.fake.take_writes(), ["Bus[2].FadeTo=(12.0, 300)"]);
+        assert_eq!(rig.mixer.strip(0).levels, cells);
+        assert_eq!(rig.mixer.take_errors(), NOTHING);
+    }
+
+    #[test]
+    fn a_muted_cell_is_off_but_remembered() {
+        let mut rig = Rig::new(|f| f.put("Strip[0].A1", 1.0));
+        assert_eq!((rig.mixer.cell(0, 0), rig.mixer.cell(0, 1)), (Cell::On, Cell::Off));
+        rig.mixer.set_cell(0, 0, Cell::Muted);
+        assert_eq!(rig.mixer.cell(0, 0), Cell::Muted);
+        rig.steps(40);
+        assert_eq!((rig.mixer.cell(0, 0), rig.mixer.cell(0, 1)), (Cell::Muted, Cell::Off));
+        assert_eq!(rig.fake.take_writes(), ["Strip[0].A1=0"]);
+
+        // Removing a muted cell needs no write, because it is already off.
+        rig.mixer.set_cell(0, 0, Cell::Off);
+        rig.steps(5);
+        assert_eq!(rig.mixer.cell(0, 0), Cell::Off);
+        assert_eq!(rig.fake.take_writes(), NOTHING);
+    }
+
+    #[test]
+    fn a_muted_cell_that_is_on_in_voicemeeter_is_shown_as_on() {
+        let mut rig = Rig::new(|f| f.put("Strip[0].A1", 1.0));
+        rig.mixer.set_cell(0, 0, Cell::Muted);
+        rig.steps(5);
+        rig.fake.put("Strip[0].A1", 1.0);
+        rig.steps(1);
+        assert_eq!(rig.mixer.cell(0, 0), Cell::On);
+        rig.fake.put("Strip[0].A1", 0.0);
+        rig.steps(1);
+        assert_eq!(rig.mixer.cell(0, 0), Cell::Off);
+        // The same if Voicemeeter refuses to mute it.
+        rig.fake.put("Strip[0].A1", 1.0);
+        rig.fake.state().refuse.insert("Strip[0].A1".into());
+        rig.steps(1);
+        rig.mixer.set_cell(0, 0, Cell::Muted);
+        rig.steps(2);
+        assert_eq!(rig.mixer.cell(0, 0), Cell::On);
+        assert_eq!(rig.mixer.take_errors().len(), 1);
+    }
+
+    #[test]
+    fn a_name_is_confirmed_also_if_it_was_shortened() {
+        for (old, asked, longest, expected) in [
+            ("", "Game", 99, "Game"),
+            ("Game", "Gamer", 99, "Gamer"),
+            ("Game", "Gamer", 4, "Game"),
+            ("Old", "", 99, ""),
+            ("Old", "A long name", 6, "A long"),
+        ] {
+            let mut rig = Rig::new(|f| f.put_text("Strip[6].Label", old));
+            rig.fake.state().longest_name = longest;
+            rig.mixer.set_name(Line::Strip(6), asked);
+            assert_eq!(rig.mixer.name(Line::Strip(6)), asked);
+            rig.steps(1);
+            assert!(rig.mixer.is_name_pending(Line::Strip(6)), "the old name is not a confirmation");
+            rig.steps(30);
+            assert!(!rig.mixer.is_name_pending(Line::Strip(6)));
+            assert_eq!(rig.mixer.name(Line::Strip(6)), expected);
+            assert_eq!(rig.fake.take_writes(), [format!("Strip[6].Label={asked}")]);
+            assert_eq!(rig.mixer.take_errors(), NOTHING);
+        }
+    }
+
+    #[test]
+    fn a_name_that_does_not_arrive_is_an_error() {
+        for refuse in [true, false] {
+            let mut rig = Rig::new(|f| f.put_text("Bus[1].Label", "Old"));
+            {
+                let mut state = rig.fake.state();
+                let set = if refuse { &mut state.refuse } else { &mut state.ignore };
+                set.insert("Bus[1].Label".into());
+            }
+            rig.mixer.set_name(Line::Bus(1), "New");
+            rig.steps(30);
+            assert!(!rig.mixer.is_name_pending(Line::Bus(1)));
+            assert_eq!(rig.mixer.name(Line::Bus(1)), "Old");
+            assert_eq!(rig.mixer.take_errors().len(), 1);
+        }
+    }
+}

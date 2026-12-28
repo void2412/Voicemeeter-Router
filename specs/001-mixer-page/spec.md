@@ -1,10 +1,10 @@
 # Feature Specification: Mixer Page
 
-**Feature Branch**: `001-mixer-page` (not created; no branch hook is configured)
+**Feature Branch**: `001-mixer-page`
 
 **Created**: 2026-12-28
 
-**Status**: Draft, clarified 2026-12-28
+**Status**: Clarified 2026-12-28, amended 2026-12-29 after planning and analysis
 
 **Input**: User description: "mixer page will be like the picture, other page will be provided once
 available", with a hand-drawn sketch: [mixer-page-sketch.jpg](./mixer-page-sketch.jpg)
@@ -46,6 +46,30 @@ Terms are defined in [docs/terminology.md](../../docs/terminology.md).
 - Q: Which Windows devices are renamed? → A: Only Voicemeeter's own virtual devices, never physical ones.
 - Q: If Windows names are reset, is the user's name applied again automatically? → A: No, the user applies
   it with one click.
+
+### Session 2026-12-29
+
+- Q: How should the controls look? → A: Like Wave Link's mixer: green sliders with a speaker icon as the
+  button beside each. The crossed-out speaker means off in a cell and muted in a heading.
+- Q: Which headings have a slider? → A: Strips and buses. A cell's slider is the strip's level in that bus,
+  not the bus's own level.
+- Q: What does a cell look like? → A: Empty while its strip is not sent to its bus. A click on the cell turns the
+  send on or off. The speaker icon mutes: the send is off, but the cell stays visible in red. Voicemeeter has
+  no such state, so the application remembers it until it closes.
+- Q: How are levels shown? → A: As a percentage of the range from -60 to +12 dB, evenly spread over the decibels,
+  so 0 dB is 83%. A double-click on a slider resets it to 0 dB.
+- Q: What does a right-click on a strip or bus do? → A: It opens a window with its name and the bit depth and
+  sample rate of its Voicemeeter device in Windows. The choices are those of the Windows sound panel, read
+  when the window opens and not repeatedly.
+- Q: Does a strip's slider move the sliders of its cells? → A: No. Each stays where the user put it. What is
+  heard in a bus is the strip's level plus the cell's, as in Wave Link, limited to +12 dB.
+- Q: Where are bit depth and sample rate shown? → A: Also in every strip and bus heading. They are read at start
+  and again when Windows reports a change, not repeatedly.
+- Q: What does the mouse wheel move? → A: Headings and cells together, wherever the mouse is on the page. If
+  everything fits, nothing moves.
+- Q: How is sound shown? → A: Inside every slider a bright bar moves with the sound that passes, like the meters
+  in Voicemeeter, on the same scale as the slider.
+- Q: What is in the top left corner? → A: The word "Mixes", on the background of the application.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -93,7 +117,7 @@ level change in Voicemeeter.
    is shown and the cell shows Voicemeeter's actual state.
 4. **Given** strip 1 is sent to A1 and B1, **When** the user lowers the fader in the strip 1 / A1 cell,
    **Then** strip 1 gets quieter in A1 and stays the same in B1.
-5. **Given** a cell is off, **When** the user moves its fader, **Then** the level is stored for that
+5. **Given** a cell is muted, **When** the user moves its fader, **Then** the level is stored for that
    cell and the send stays off.
 
 ---
@@ -172,6 +196,8 @@ on the whole page.
   disconnected message, nothing can be changed, and the grid returns by itself when Voicemeeter
   starts.
 - Voicemeeter Banana or Standard is running: the page says that edition is not supported yet.
+- Voicemeeter refuses the connection, for example because it accepts only 4 connected programs: the page
+  says so in place of the grid.
 - The window is too narrow for 8 buses: the bus columns scroll sideways and the strip names stay
   visible. Too short for 8 strips: the rows scroll and the bus names stay visible.
 - A name is too long for its row or column: it is visibly shortened, the full name can still be read,
@@ -207,17 +233,39 @@ on the whole page.
 - **FR-005**: Each strip and bus MUST show the name set in Voicemeeter, or its Voicemeeter position if
   no name is set. The position (Hardware In 1-5, Virtual In 1-3, A1-A5, B1-B3) MUST always be shown.
 - **FR-006**: Each cell MUST show whether its strip is sent to its bus, and MUST let the user turn that
-  send on and off. The on and off states MUST NOT be distinguished by colour alone.
-- **FR-007**: Each cell MUST contain a fader for that strip's level in that bus, showing its value in
-  dB. Moving it MUST NOT change the strip's level in any other bus, or turn the send on or off.
-- **FR-008**: Each strip and bus heading MUST contain its name, a mute control and its overall level in
-  dB. The headings of A1-A5 MUST also show the output device and let the user choose another one or
+  send on and off by clicking the cell. A cell that is off is empty. A cell MUST also have a mute button, which
+  turns the send off and keeps the cell visible as muted, until it is unmuted, removed, or turned on in
+  Voicemeeter. The states MUST NOT be distinguished by colour alone.
+- **FR-007**: Each cell that is on or muted MUST contain a fader for that strip's level in that bus, showing its value as
+  a percentage of the range from -60 to +12 dB. Moving it MUST NOT change the strip's level in any other bus, or turn the send on or off.
+- **FR-008**: Each strip and bus heading MUST contain its name, a mute control and its overall level as
+  the same percentage. The headings of A1-A5 MUST also show the output device and let the user choose another one or
   none. B1-B3 MUST NOT offer an output device.
+- **FR-008a**: A double-click on a fader MUST reset it to 0 dB.
+- **FR-008c**: The faders of strips, cells and buses MUST NOT move each other. A strip's level in a bus is the
+  sum of the strip's and the cell's fader in dB. The positions MUST survive a restart, and restoring them MUST
+  NOT change any level in Voicemeeter.
+- **FR-008b**: A right-click on a strip or bus heading MUST open a window in which the user can change its name
+  and the default format (bit depth and sample rate) of its Voicemeeter device in Windows. The window MUST offer
+  only formats the device supports, MUST read them only when it opens, and MUST change the format only when the
+  user applies it.
+- **FR-008d**: Each strip and bus heading MUST show the bit depth and sample rate of its Voicemeeter device in
+  Windows, and follow a change within 1 second.
+- **FR-008e**: Each strip, bus and cell that is on MUST show how loud it is, after its fader, at least 20 times a
+  second. Muted ones show nothing.
+- **FR-008f**: A switch at the bottom of the sidebar MUST choose whether the graphics card draws the window. It is on
+  by default, is remembered, and applies from the next start; until then the page says so.
+- **FR-008g**: Each strip and bus MUST have a small "Fx" button. It opens a window that lists, in plain words, the
+  effects Voicemeeter has for that strip or bus, following [spec 003](../003-sound-fx-page/spec.md#proposed-kinds).
+  The window has an "Add effects" button for the Sound Fx page. Until that page exists, the button cannot be
+  pressed and the window says why. The window changes nothing in Voicemeeter.
+- **FR-008h**: Mute buttons, Fx buttons, sliders and cells MUST visibly change while the mouse is over them.
 - **FR-009**: Every control on the page MUST be usable with the keyboard as well as the mouse.
 
 **Staying correct and safe**
 
-- **FR-010**: Changes made outside the application MUST appear on the page within 1 second.
+- **FR-010**: Changes made outside the application MUST appear on the page within 1 second. A control the
+  user is moving at that moment shows them once the user's own change has ended.
 - **FR-011**: If a change fails, the application MUST show an error and then show Voicemeeter's actual
   state.
 - **FR-012**: The application MUST NOT change anything in Voicemeeter or Windows except as a direct
@@ -225,8 +273,8 @@ on the whole page.
 - **FR-013**: Any level the application changes MUST stay between -60 dB and +12 dB, and a change of
   more than 6 dB MUST be applied as a fade. Turning a send on, unmuting
   or changing an output device MUST NOT raise any level.
-- **FR-014**: When Voicemeeter is not running or the edition is not supported, the page MUST say so in
-  place of the grid and MUST NOT allow changes.
+- **FR-014**: When Voicemeeter is not installed, is not running, refuses the connection or is an edition
+  that is not supported, the page MUST say which in place of the grid and MUST NOT allow changes.
 - **FR-015**: Every change MUST be logged with Voicemeeter's own name for the setting and its old and
   new value.
 
@@ -235,17 +283,20 @@ on the whole page.
 - **FR-016**: The user MUST be able to rename each strip and bus on the page. The new name MUST be
   stored in Voicemeeter, which remains the only place the application reads names from.
 - **FR-017**: Renaming a strip or bus MUST also rename the Voicemeeter virtual device in Windows that
-  belongs to it, if there is one.
+  belongs to it, if there is one, unless the user chose to rename in Voicemeeter only (FR-019).
 - **FR-018**: The application MUST NOT rename any Windows device that is not a Voicemeeter virtual
   device.
-- **FR-019**: Before the first Windows rename, the user MUST be told that programs which find devices by
-  name may need their device selected again, and MUST be able to rename in Voicemeeter only.
+- **FR-019**: Before the first Windows rename, whichever action causes it, the user MUST be told that
+  programs which find devices by name may need their device selected again, and MUST be able to rename
+  in Voicemeeter only.
 - **FR-020**: If the Windows rename fails, the Voicemeeter name MUST be kept and the user MUST be told
   what failed and why.
 - **FR-021**: When a Windows device name no longer matches its strip's or bus's name, the heading MUST
-  show this and offer to apply the name again. It MUST NOT be applied without the user asking.
+  show this and offer to apply the name again. It MUST NOT be applied without the user asking. If the
+  user chose to rename in Voicemeeter only, different names are intended and the heading shows nothing.
 - **FR-022**: Clearing a name MUST return the strip or bus to its Voicemeeter position name and restore
-  the original name of its Windows device.
+  the original name of its Windows device. If the user chose to rename in Voicemeeter only, the Windows
+  device is left alone.
 
 **General words**
 
@@ -258,9 +309,8 @@ on the whole page.
 
 - The content of the Audio Flow ([spec 002](../002-audio-flow-page/spec.md)), Sound Fx
   ([spec 003](../003-sound-fx-page/spec.md)) and Audio Map pages.
-- Level meters.
-- Voicemeeter's other strip and bus settings: equaliser, compressor, gate, effects, solo, mono,
-  panning.
+- Changing Voicemeeter's other strip and bus settings: equaliser, compressor, gate, effects, solo, mono,
+  panning. Effects are listed only.
 - Assigning applications to strips, and Windows per-application volume.
 - Presets.
 - Hiding, reordering or grouping strips and buses.
