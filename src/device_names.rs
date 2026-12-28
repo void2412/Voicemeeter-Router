@@ -34,6 +34,25 @@ pub struct VirtualDevice {
 }
 
 /// The name the driver gives its device. Playback devices belong to strips, recording devices to buses.
+/// As in the log: "playback pin 6".
+pub fn place(line: Line) -> String {
+    match line {
+        Line::Strip(i) => format!("playback pin {}", i + 1),
+        Line::Bus(i) => format!("recording pin {}", i + 1),
+    }
+}
+
+/// Renames a device and logs it.
+pub fn rename(devices: &dyn DeviceNames, device: &VirtualDevice, name: &str) -> std::result::Result<(), String> {
+    let (place, old) = (place(device.pin), &device.name);
+    let done = devices.rename(&device.id, name);
+    match &done {
+        Ok(()) => log::info!("Windows {place}: {old:?} → {name:?}"),
+        Err(e) => log::error!("Windows {place}: {old:?} → {name:?} failed ({e})"),
+    }
+    done
+}
+
 pub fn original_name(line: Line) -> String {
     match line {
         Line::Strip(5) => "Voicemeeter Input".into(),
@@ -145,7 +164,7 @@ impl DeviceNames for Windows {
     }
 
     fn rename(&self, id: &str, name: &str) -> std::result::Result<(), String> {
-        rename(id, name).map_err(|e| e.message())
+        write_name(id, name).map_err(|e| e.message())
     }
 
     fn formats(&self, id: &str) -> std::result::Result<Formats, String> {
@@ -202,7 +221,7 @@ fn must_be_voicemeeters(store: &IPropertyStore) -> Result<()> {
     }
 }
 
-fn rename(id: &str, name: &str) -> Result<()> {
+fn write_name(id: &str, name: &str) -> Result<()> {
     unsafe {
         let store = enumerator()?.GetDevice(&HSTRING::from(id))?.OpenPropertyStore(STGM_READWRITE)?;
         must_be_voicemeeters(&store)?;

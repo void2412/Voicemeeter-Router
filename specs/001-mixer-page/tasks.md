@@ -101,13 +101,13 @@ change made there appears within 1 second.
 
 ### Tests for User Story 3
 
-- [ ] T023 [US3] Write tests in `src/mixer.rs`: the faders of a strip and its cells do not move each other and add up to what Voicemeeter reports; a bus change of exactly 6 dB writes `Gain` and a larger one writes `FadeTo` once; every new target during a running fade is a `FadeTo`; an output device is confirmed within its own time limit; bus levels leave cells alone; unmuting and choosing a device write no level; the device list offers what `contracts/external-interfaces.md` allows for A1 and A2-A5, and nothing for B1-B3
+- [X] T023 [US3] Write tests in `src/mixer.rs`: the faders of a strip and its cells do not move each other and add up to what Voicemeeter reports; a bus change of exactly 6 dB writes `Gain` and a larger one writes `FadeTo` once; every new target during a running fade is a `FadeTo`; an output device is confirmed within its own time limit; bus levels leave cells alone; unmuting and choosing a device write no level; the device list offers what `contracts/external-interfaces.md` allows for A1 and A2-A5, and nothing for B1-B3
 
 ### Implementation for User Story 3
 
-- [ ] T024 [US3] Write `Strip.mute`, `Bus.mute`, the strip's overall level, `Bus.level` with `FadeTo` also while a fade runs, and `Bus.device` with the choices from `Mixer.outputs` in `src/mixer.rs`, as defined in `data-model.md`, including its time limits, and `plan.md` Levels (depends on T019, T023)
-- [ ] T025 [US3] Make headings work in `src/mixer_page.rs`: mute, overall fader, and on A1-A5 a device list with "None" and an "unavailable" mark (depends on T024)
-- [ ] T026 [US3] Write page tests in `src/mixer_page.rs`: each heading control by mouse and keyboard writes only what it should
+- [X] T024 [US3] Write `Strip.mute`, `Bus.mute`, the strip's overall level, `Bus.level` with `FadeTo` also while a fade runs, and `Bus.device` with the choices from `Mixer.outputs` in `src/mixer.rs`, as defined in `data-model.md`, including its time limits, and `plan.md` Levels (depends on T019, T023)
+- [X] T025 [US3] Make headings work in `src/mixer_page.rs`: mute, overall fader, and on A1-A5 the device with an "unavailable" mark and its window in `src/outputs.rs` (depends on T024)
+- [X] T026 [US3] Write page tests in `src/mixer_page.rs`: each heading control by mouse and keyboard writes only what it should
 - [ ] T027 [US3] **ASK FIRST** Run steps 5, 7, 8, 15, 16 and 19 of `specs/001-mixer-page/quickstart.md` on an unused strip and bus, with speakers turned down. Note how long the device change took; if it is near the 5 second limit, raise the limit in `data-model.md`
 
 **Checkpoint**: All everyday mixer controls work.
@@ -122,13 +122,13 @@ change made there appears within 1 second.
 
 ### Tests for User Story 4
 
-- [ ] T028 [US4] Write tests in `src/mixer.rs`: Windows is renamed only after Voicemeeter reports the name, and gets the reported name even if it was shortened; the right pin for all 16 positions, also after an earlier rename; clearing restores the original name; a refused Windows rename keeps the Voicemeeter name and gives the reason; a missing device is not an error; "Voicemeeter only" never writes to Windows, also not when clearing, and shows no difference; no Windows write while the choice is still "ask"; differing names offer but never apply a name by themselves; equal names give a warning
+- [ ] T028 [US4] Write tests in `src/mixer.rs`: Windows is renamed only after Voicemeeter reports the name, and gets the reported name even if it was shortened; the right pin for all 16 positions, also after an earlier rename; clearing restores the original name; a refused Windows rename keeps the Voicemeeter name and gives the reason; a missing device is not an error; "Voicemeeter only" never writes to Windows, also not when clearing, and renames nothing by itself; no Windows write while the choice is still "ask"; differing names follow Voicemeeter; equal names give a warning
 
 ### Implementation for User Story 4
 
 - [ ] T029 [US4] Write renaming in `src/mixer.rs`: the `Virtual device.original name` table, pin mapping and wanted name from `data-model.md` and `contracts/external-interfaces.md`, with each Windows rename logged (depends on T019, T028)
 - [ ] T030 [US4] In `src/app.rs`, read Windows device names in the background reading from T012 and run renames there, so the window never waits for Windows (depends on T029 and the result of T009)
-- [ ] T031 [US4] Write renaming in `src/mixer_page.rs`: edit the name in the heading, the warning before the first Windows rename (by renaming, clearing or "Apply to Windows") with the choice "both" or "Voicemeeter only" saved through `src/settings.rs`, the warning about equal names, "Apply to Windows", and errors (depends on T030)
+- [ ] T031 [US4] Write renaming in `src/mixer_page.rs`: edit the name in the heading, the warning before the first Windows rename (by renaming or clearing) with the choice "both" or "Voicemeeter only" saved through `src/settings.rs`, the warning about equal names, following Voicemeeter's names, and errors (depends on T030)
 - [ ] T032 [US4] Write page tests in `src/mixer_page.rs`: rename, clear and apply by mouse and keyboard; the warning comes before the first Windows rename for each of the three, and only once; cancelling it, or failing to save the choice, changes nothing
 - [ ] T033 [US4] **ASK FIRST** Run steps 9, 10, 11 and 19 of `specs/001-mixer-page/quickstart.md`
 

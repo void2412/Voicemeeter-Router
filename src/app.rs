@@ -1,10 +1,10 @@
 //! The window: title bar, sidebar, and the two loops that keep the page up to date.
 
-use crate::device_names::DeviceNames;
-use crate::mixer::Mixer;
+use crate::device_names::{self, DeviceNames, VirtualDevice, original_name};
+use crate::mixer::{Connection, Mixer};
 use crate::mixer_page::{Meters, MixerPage};
 use crate::remote::{ConnectError, Remote};
-use crate::settings::Settings;
+use crate::settings::{Settings, WindowsRename};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollbarMode;
@@ -24,6 +24,8 @@ const STEP: Duration = Duration::from_millis(20);
 const SLOW: Duration = Duration::from_millis(50);
 /// Windows reports one change several times; wait for the rest before reading.
 const SETTLE: Duration = Duration::from_millis(200);
+/// A name must stay the same for this long before Windows gets it.
+const SYNC: Duration = Duration::from_secs(1);
 
 /// Dark, with the greys and the red of Wave Link's mixer.
 pub fn set_look(cx: &mut App) {
@@ -46,6 +48,8 @@ pub struct Shell {
     settings: Entity<Settings>,
     pub page: Entity<MixerPage>,
     pub meters: Entity<Meters>,
+    /// Voicemeeter's devices, as Windows last listed them.
+    devices: Vec<VirtualDevice>,
     /// Not minimized.
     pub visible: bool,
     /// Whether this run draws with the graphics card.
@@ -84,6 +88,9 @@ impl Shell {
         })
         .detach();
 
+        if let Some(devices) = devices.clone() {
+            Self::keep_names_equal(devices, window, cx);
+        }
         if let (Ok(remote), Some(devices)) = (remote, devices) {
             cx.spawn(async move |this, cx| {
                 loop {
@@ -99,7 +106,10 @@ impl Shell {
                     let (outputs, list) = cx.background_executor().spawn(read).await;
                     let shown = this.update(cx, |this, cx| {
                         match list {
-                            Ok(list) => this.page.update(cx, |page, cx| page.set_formats(&list, cx)),
+                            Ok(list) => {
+                                this.page.update(cx, |page, cx| page.set_formats(&list, cx));
+                                this.devices = list;
+                            }
                             Err(e) => log::error!("the formats of the Windows devices cannot be read: {e}"),
                         }
                         this.mixer.update(cx, |mixer, cx| {
@@ -117,7 +127,50 @@ impl Shell {
         cx.observe_window_visibility(window, |this, visibility, _, _| this.visible = visibility.is_visible()).detach();
         let meters = cx.new(|cx| page.read(cx).meters());
         let accelerated = settings.read(cx).hardware_acceleration;
-        Self { mixer, settings, page, meters, visible: window.is_visible(), accelerated }
+        Self { mixer, settings, page, meters, devices: Vec::new(), visible: window.is_visible(), accelerated }
+    }
+
+    /// The devices whose name in Windows is not the one in Voicemeeter, with the name they should have.
+    fn outdated_names(&self, cx: &App) -> Vec<(VirtualDevice, String)> {
+        let mixer = self.mixer.read(cx);
+        if self.settings.read(cx).windows_rename != WindowsRename::Both || mixer.connection() != Connection::Connected {
+            return Vec::new();
+        }
+        let wanted = |device: &VirtualDevice| match mixer.name(device.pin).trim() {
+            "" => original_name(device.pin),
+            name => name.to_owned(),
+        };
+        let devices = self.devices.iter().filter(|device| !mixer.is_name_pending(device.pin));
+        devices.map(|device| (device.clone(), wanted(device))).filter(|(device, name)| device.name != *name).collect()
+    }
+
+    /// Windows follows Voicemeeter, also after both were changed while the application was closed.
+    fn keep_names_equal(devices: Arc<dyn DeviceNames>, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let (mut before, mut tried) = (Vec::new(), Vec::new());
+            loop {
+                cx.background_executor().timer(SYNC).await;
+                let Ok(outdated) = this.read_with(cx, |this, cx| this.outdated_names(cx)) else { break };
+                // Once is enough: Windows may refuse a name or store it differently.
+                tried.retain(|rename| outdated.contains(rename));
+                let due = |rename: &&(VirtualDevice, String)| before.contains(*rename) && !tried.contains(*rename);
+                let due: Vec<_> = outdated.iter().filter(due).cloned().collect();
+                tried.extend(due.iter().cloned());
+                before = outdated;
+                let devices = devices.clone();
+                let rename = move |(device, name): (VirtualDevice, String)| {
+                    let reason = device_names::rename(&*devices, &device, &name).err()?;
+                    Some(format!("Windows refused the name \"{name}\": {reason}"))
+                };
+                let work = async move { due.into_iter().filter_map(rename).collect::<Vec<_>>() };
+                let refused = cx.background_executor().spawn(work).await;
+                if !refused.is_empty() {
+                    let error = Notification::error(refused.join("\n"));
+                    this.update_in(cx, |_, window, cx| window.push_notification(error, cx)).ok();
+                }
+            }
+        })
+        .detach();
     }
 
     fn step(&mut self, cx: &mut Context<Self>) {
@@ -243,6 +296,7 @@ impl Render for Problem {
 pub mod tests {
     use super::*;
     use crate::device_names::fake::Fake as FakeDevices;
+    use crate::mixer::Line;
     use crate::remote::fake::Fake;
     use crate::remote::{Kind, Output, Stage};
     use gpui_kit::test::TestWindowExt as _;
@@ -296,6 +350,18 @@ pub mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Presses `key` on a control after reaching it with the Tab key.
+    pub fn press_on(window: &mut Window, id: impl Into<gpui_kit::ElementId>, key: &str, cx: &mut App) {
+        let id = id.into();
+        for _ in 0..300 {
+            if window.find(id.clone()).focused() == Some(true) {
+                return window.press(key, cx);
+            }
+            window.press("tab", cx);
+        }
+        panic!("the Tab key does not reach {id:?}");
+    }
+
     pub fn advance(cx: &mut TestAppContext, ms: u64) {
         for _ in 0..ms / 20 {
             cx.executor().advance_clock(STEP);
@@ -326,6 +392,62 @@ pub mod tests {
     }
 
     #[gpui_kit::test]
+    fn windows_follows_the_names_of_voicemeeter(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("vmr-names-{}.toml", std::process::id()));
+        let start = |cx: &mut TestAppContext, choice| {
+            let mut settings = Settings::load(&path).unwrap();
+            settings.change(|s| s.windows_rename = choice).unwrap();
+            let fake = Arc::new(Fake::potato());
+            // Both were renamed while the application was closed. The other devices have their original names.
+            fake.put_text("Strip[5].Label", "Main PC");
+            let devices = Arc::new(FakeDevices::new(|line| match line {
+                Line::Bus(4) => "Old".into(),
+                line => original_name(line),
+            }));
+            open_with(cx, fake.clone(), devices.clone(), settings, 1500., 900.);
+            (fake, devices)
+        };
+        let take = |devices: &FakeDevices| std::mem::take(&mut *devices.renames.lock().unwrap());
+        for choice in [WindowsRename::Ask, WindowsRename::VoicemeeterOnly] {
+            let (_, devices) = start(cx, choice);
+            advance(cx, 5000);
+            assert_eq!(take(&devices), [""; 0], "{choice:?}");
+        }
+
+        let (fake, devices) = start(cx, WindowsRename::Both);
+        advance(cx, 3000);
+        assert_eq!(take(&devices), ["Strip(5)=Main PC", "Bus(4)=Voicemeeter Out A5"]);
+        // A name that is still being changed is not passed on.
+        for name in ["G", "Ga", "Gam", "Game"] {
+            fake.put_text("Strip[6].Label", name);
+            advance(cx, 700);
+        }
+        advance(cx, 3000);
+        assert_eq!(take(&devices), ["Strip(6)=Game"]);
+        // Voicemeeter wins over Windows, each time.
+        for _ in 0..2 {
+            devices.rename("Strip(6)", "Other").unwrap();
+            advance(cx, 3000);
+            assert_eq!(take(&devices), ["Strip(6)=Other", "Strip(6)=Game"]);
+        }
+        // A refused name is not tried again and again.
+        *devices.refuse.lock().unwrap() = Some("no".into());
+        fake.put_text("Strip[6].Label", "Refused");
+        advance(cx, 3000);
+        *devices.refuse.lock().unwrap() = None;
+        advance(cx, 3000);
+        assert_eq!(take(&devices), [""; 0]);
+        // Without Voicemeeter, its names are unknown.
+        fake.state().online = false;
+        advance(cx, 100);
+        fake.put_text("Strip[6].Label", "Offline");
+        advance(cx, 3000);
+        assert_eq!(take(&devices), [""; 0]);
+        assert_eq!(fake.take_writes(), [""; 0]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn output_devices_are_read_again_only_after_a_notification(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let fake = Arc::new(Fake::potato());
@@ -352,6 +474,8 @@ pub mod tests {
     #[test]
     #[ignore = "opens a window"]
     fn preview() {
+        // It looks like the real application, so there must not be both.
+        let request = crate::claim_instance().unwrap();
         let fake = Arc::new(Fake::potato());
         for (i, name) in ["Mic", "Reader", "", "", "", "Main PC", "Comms", "Games"].into_iter().enumerate() {
             fake.put_text(&format!("Strip[{i}].Label"), name);
@@ -361,6 +485,23 @@ pub mod tests {
         }
         fake.put("Strip[1].Mute", 1.0);
         fake.put("Bus[6].Mute", 1.0);
+        for (bus, device) in ["Interface", "Speakers (Example)", "Unplugged"].into_iter().enumerate() {
+            fake.put_text(&format!("Bus[{bus}].device.name"), device);
+        }
+        fake.put("Bus[0].device.type", Kind::Asio as u8 as f32);
+        fake.put("Bus[1].device.type", Kind::Wdm as u8 as f32);
+        fake.put("patch.asio[0]", 1.0);
+        fake.put("patch.asio[1]", 1.0);
+        let device = |(kind, name): (Kind, &str)| Output { name: name.into(), kind };
+        fake.state().outputs = [
+            (Kind::Wdm, "Headphones (Example)"),
+            (Kind::Wdm, "Speakers (Example)"),
+            (Kind::Ks, "Speakers"),
+            (Kind::Mme, "Speakers (Example)"),
+            (Kind::Asio, "Interface"),
+        ]
+        .map(device)
+        .into();
         let clock = fake.clone();
         std::thread::spawn(move || {
             for step in 0..u32::MAX {
@@ -376,6 +517,7 @@ pub mod tests {
         gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
             gpui_kit::init(cx);
             set_look(cx);
+            crate::quit_when_replaced(request, cx);
             let options = crate::window_options(cx);
             gpui_kit::open_window(options, cx, |window, cx| {
                 let settings = Settings::default();
@@ -389,6 +531,9 @@ pub mod tests {
                     });
                     if std::env::var_os("PREVIEW_EFFECTS").is_some() {
                         shell.page.update(cx, |page, cx| page.open_effects(crate::mixer::Line::Strip(0), cx));
+                    }
+                    if std::env::var_os("PREVIEW_OUTPUTS").is_some() {
+                        shell.page.update(cx, |page, cx| page.open_outputs(0, cx));
                     }
                     if std::env::var_os("PREVIEW_PROPERTIES").is_some() {
                         shell.page.update(cx, |page, cx| page.open_properties(crate::mixer::Line::Strip(6), cx));

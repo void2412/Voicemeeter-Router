@@ -89,12 +89,14 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
 
 ## 10. Output devices for A1-A5
 
-- **Decision**: Offer the WDM devices that Voicemeeter lists, and ASIO devices on A1 only, except Voicemeeter's
-  own ASIO devices.
-- **Rationale**: The manual recommends WDM (page 16) and allows ASIO on A1 (page 102). The same device also
-  appears as MME and KS, which would only be confusing. The user's A1 is the ASIO device "Universal Audio
+- **Decision**: Offer the WDM, KS and MME devices that Voicemeeter lists, and ASIO devices on A1 only, except
+  Voicemeeter's own ASIO devices. The user asked for the same sections as in Voicemeeter on 2026-12-29; before, only
+  WDM and ASIO were planned.
+- **Rationale**: The manual allows ASIO only on A1 (page 102). The same device can appear in several sections, so the
+  kind must be known to mark the right one. `Bus[i].device.type` is not documented, but gave 5 for the user's ASIO
+  device, the number the device list uses for ASIO. The user's A1 is the ASIO device "Universal Audio
   Volt", so ASIO must be offered. Voicemeeter's own ASIO devices would feed it into itself.
-- **Note**: A device chosen elsewhere as MME or KS is still shown by name. An unplugged one is recognised
+- **Note**: An unplugged device is recognised
   because Voicemeeter names it but no longer lists it.
 - **Reading the list**: In the background, because it took 80 ms for 27 devices, on this thread or another. The
   API document says that functions may be used from several threads unless noted, and this one has no note.

@@ -1,7 +1,7 @@
 //! What Voicemeeter reports, and every rule for changing it. Knows neither windows nor DLLs.
 //! Fields and limits: data-model.md.
 
-use crate::remote::{Code, ConnectError, Output, POTATO, Remote, Stage};
+use crate::remote::{Code, ConnectError, Kind, Output, POTATO, Remote, Stage};
 use crate::settings::Faders;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -26,8 +26,13 @@ pub const MAX_LEVEL: f32 = 12.0;
 /// The most a per-bus level moves in one step: the whole range in 300 ms.
 const MAX_STEP: f32 = 4.8;
 const CONFIRM: Duration = Duration::from_millis(500);
+/// Voicemeeter must open the device first.
+const CONFIRM_DEVICE: Duration = Duration::from_secs(5);
 /// Larger changes of a bus are faded by Voicemeeter.
 const MAX_JUMP: f32 = 6.0;
+/// The ASIO inputs the user can choose from.
+// shortcut: Voicemeeter does not tell how many the device has; raise it for devices with more than two
+const ASIO_INPUTS: usize = 2;
 /// How far a meter falls in one step, 40 dB in a second.
 const METER_FALL: f32 = 0.8;
 const FADE: Duration = Duration::from_millis(300);
@@ -115,6 +120,8 @@ pub struct Mixer {
     pending: BTreeMap<String, Change>,
     /// New names Voicemeeter has not reported yet, by parameter name.
     names: BTreeMap<String, NewName>,
+    /// Newly chosen devices Voicemeeter has not reported yet, by bus.
+    devices: BTreeMap<usize, NewDevice>,
     errors: Vec<String>,
     /// Off cells shown as muted, as (strip, bus).
     // shortcut: forgotten when the application closes, store them in the settings if that annoys users
@@ -124,6 +131,8 @@ pub struct Mixer {
     /// The user moved one of `faders` since the last step.
     moved: bool,
     save_at: Option<Instant>,
+    /// VAIO extensions that were off and have been switched on since. Voicemeeter may refuse, so once is enough.
+    switched_on: HashSet<String>,
     /// How loud each strip is before its fader, and each bus, by `Line::index`, in dB.
     heard: [f32; 16],
 }
@@ -131,6 +140,12 @@ pub struct Mixer {
 struct Change {
     target: f32,
     written: Option<Written>,
+}
+
+struct NewDevice {
+    /// `None` for no device.
+    target: Option<Output>,
+    written: Option<Instant>,
 }
 
 struct NewName {
@@ -158,6 +173,10 @@ fn clamp(level: f32) -> f32 {
 
 fn is_level(parameter: &str) -> bool {
     parameter.contains("Gain")
+}
+
+fn vaio_extensions() -> impl Iterator<Item = String> {
+    Line::all().filter(|line| line.index() % 8 < DEVICE_BUSES).map(|line| format!("{}.VAIO", line.parameter()))
 }
 
 /// The channels of a strip or bus in Voicemeeter Potato, as listed in VoicemeeterRemote.h.
@@ -201,11 +220,13 @@ impl Mixer {
             outputs: Vec::new(),
             pending: BTreeMap::new(),
             names: BTreeMap::new(),
+            devices: BTreeMap::new(),
             errors: Vec::new(),
             muted: HashSet::new(),
             faders: Faders::default(),
             moved: false,
             save_at: None,
+            switched_on: HashSet::new(),
             heard: [MIN_LEVEL; 16],
         }
     }
@@ -216,18 +237,25 @@ impl Mixer {
         let before = self.connection;
         let mut read = true;
         self.connection = match remote.dirty() {
-            Ok(false) if before != Connection::Disconnected && self.names.is_empty() => {
+            Ok(false) if before != Connection::Disconnected && self.names.is_empty() && self.devices.is_empty() => {
                 read = false;
                 before
             }
             Ok(_) => self.read(&*remote).unwrap_or(Connection::Disconnected),
             Err(_) => Connection::Disconnected,
         };
+        if read && self.connection == Connection::Connected {
+            self.keep_vaio_on();
+        }
         let finished = self.connection == Connection::Connected
-            && (self.work_on_pending(&*remote, now) | self.work_on_names(&*remote, now));
+            && (self.work_on_pending(&*remote, now)
+                | self.work_on_names(&*remote, now)
+                | self.work_on_devices(&*remote, now));
         if self.connection != Connection::Connected {
             self.pending.clear();
             self.names.clear();
+            self.devices.clear();
+            self.switched_on.clear();
             self.heard = [MIN_LEVEL; 16];
         } else {
             if read || finished {
@@ -238,6 +266,17 @@ impl Mixer {
             self.muted = muted;
         }
         self.connection != before || finished || (read && self.connection == Connection::Connected)
+    }
+
+    /// Without its VAIO extension, a hardware strip or bus has no working device in Windows.
+    fn keep_vaio_on(&mut self) {
+        for parameter in vaio_extensions() {
+            if self.numbers[&parameter] != 0.0 {
+                self.switched_on.remove(&parameter);
+            } else if self.switched_on.insert(parameter.clone()) {
+                self.ask(parameter, 1.0);
+            }
+        }
     }
 
     /// Writes what is due and removes what is confirmed or has failed. Returns whether it removed any.
@@ -324,6 +363,93 @@ impl Mixer {
         }
         self.report(failed, remote);
         self.names.len() != count
+    }
+
+    /// The same for devices.
+    fn work_on_devices(&mut self, remote: &dyn Remote, now: Instant) -> bool {
+        let count = self.devices.len();
+        let mut failed = Vec::new();
+        for (bus, mut new) in std::mem::take(&mut self.devices) {
+            let (name, kind) = new.target.as_ref().map_or(("", Kind::Wdm), |device| (&device.name, device.kind));
+            if let Some(at) = new.written {
+                if self.reports_device(bus, new.target.as_ref()) {
+                    continue;
+                }
+                if now > at + CONFIRM_DEVICE {
+                    let name = if name.is_empty() { "None" } else { name };
+                    failed.push(format!("Voicemeeter did not switch {} to \"{name}\".", BUSES[bus]));
+                    continue;
+                }
+            } else {
+                let parameter = format!("Bus[{bus}].device.{}", kind.parameter());
+                match remote.set_text(&parameter, name) {
+                    Ok(()) => {
+                        log::info!("{parameter}: {:?} → {name:?}", self.texts[&format!("Bus[{bus}].device.name")]);
+                        new.written = Some(now);
+                    }
+                    Err(-2) => {
+                        self.connection = Connection::Disconnected;
+                        return true;
+                    }
+                    Err(code) => {
+                        failed.push(format!("Voicemeeter refused the change of {parameter} ({code})."));
+                        continue;
+                    }
+                }
+            }
+            self.devices.insert(bus, new);
+        }
+        self.report(failed, remote);
+        self.devices.len() != count
+    }
+
+    fn reports_device(&self, bus: usize, device: Option<&Output>) -> bool {
+        let name = &self.texts[&format!("Bus[{bus}].device.name")];
+        let Some(device) = device else { return name.is_empty() };
+        // 0 if Voicemeeter does not tell the kind.
+        let kind = self.numbers[&format!("Bus[{bus}].device.type")];
+        *name == device.name && (kind == 0.0 || kind == device.kind as u8 as f32)
+    }
+
+    /// Only A1 can use ASIO.
+    pub fn allows(bus: usize, kind: Kind) -> bool {
+        bus == 0 || (bus < DEVICE_BUSES && kind != Kind::Asio)
+    }
+
+    /// The devices of one kind. Voicemeeter's own ASIO devices would feed it into itself.
+    pub fn choices(&self, kind: Kind) -> Vec<Output> {
+        let own = |output: &Output| kind == Kind::Asio && output.name.starts_with("Voicemeeter");
+        self.outputs.iter().filter(|output| output.kind == kind && !own(output)).cloned().collect()
+    }
+
+    /// Whether a bus plays on this device, or is about to.
+    pub fn is_selected(&self, bus: usize, device: Option<&Output>) -> bool {
+        match self.devices.get(&bus) {
+            Some(new) => new.target.as_ref() == device,
+            None => self.connection == Connection::Connected && self.reports_device(bus, device),
+        }
+    }
+
+    /// `None` selects no device.
+    pub fn set_device(&mut self, bus: usize, device: Option<Output>) {
+        let offered = device.as_ref().is_none_or(|d| Self::allows(bus, d.kind) && self.choices(d.kind).contains(d));
+        let possible = self.connection == Connection::Connected && bus < DEVICE_BUSES && offered;
+        if possible && !self.is_selected(bus, device.as_ref()) {
+            self.devices.insert(bus, NewDevice { target: device, written: None });
+        }
+    }
+
+    /// The ASIO input, counted from 1, that a channel of Hardware In 1-5 hears; 0 for none.
+    /// Channels 0 and 1 are left and right of the first strip, and so on.
+    pub fn patch(&self, channel: usize) -> usize {
+        self.number(&format!("patch.asio[{channel}]")) as usize
+    }
+
+    /// Goes to the next input, and after the last one to none, like a click in Voicemeeter.
+    pub fn next_patch(&mut self, channel: usize) {
+        let input = self.patch(channel) + 1;
+        let input = if input > ASIO_INPUTS { 0 } else { input };
+        self.ask(format!("patch.asio[{channel}]"), input as f32);
     }
 
     /// The name set in Voicemeeter; empty if there is none.
@@ -514,6 +640,22 @@ impl Mixer {
                 self.texts.insert(parameter, value);
             }
         }
+        for bus in 0..DEVICE_BUSES {
+            // Not in the documentation of the Remote API, so it may be missing one day.
+            let parameter = format!("Bus[{bus}].device.type");
+            let value = remote.get(&parameter).unwrap_or(0.0);
+            self.numbers.insert(parameter, value);
+        }
+        for channel in 0..2 * DEVICE_BUSES {
+            let parameter = format!("patch.asio[{channel}]");
+            let value = remote.get(&parameter)?;
+            self.numbers.insert(parameter, value);
+        }
+        for parameter in vaio_extensions() {
+            // An older Voicemeeter does not know it; then there is nothing to switch on.
+            let value = remote.get(&parameter).unwrap_or(1.0);
+            self.numbers.insert(parameter, value);
+        }
         Ok(Connection::Connected)
     }
 
@@ -536,7 +678,10 @@ impl Mixer {
             name: self.text(&format!("Bus[{i}].Label")),
             mute: self.number(&format!("Bus[{i}].Mute")) != 0.0,
             level: self.number(&format!("Bus[{i}].Gain")),
-            device: self.text(&format!("Bus[{i}].device.name")),
+            device: match self.devices.get(&i) {
+                Some(new) => new.target.as_ref().map(|device| device.name.clone()).unwrap_or_default(),
+                None => self.text(&format!("Bus[{i}].device.name")),
+            },
         }
     }
 
@@ -578,7 +723,6 @@ fn write(remote: &dyn Remote, parameter: &str, old: f32, new: f32, fade: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::Kind;
     use crate::remote::fake::Fake;
 
     fn mixer() -> (Arc<Fake>, Mixer) {
@@ -702,6 +846,126 @@ mod tests {
     }
 
     /// A connected mixer whose clock moves 20 ms per step.
+    #[test]
+    fn a_device_is_chosen_by_name_and_kind() {
+        let device = |kind, name: &str| Some(Output { name: name.into(), kind });
+        let (wdm, ks) = (device(Kind::Wdm, "Speakers"), device(Kind::Ks, "Speakers"));
+        let (asio, own) = (device(Kind::Asio, "Interface"), device(Kind::Asio, "Voicemeeter VAIO3 Virtual ASIO"));
+        let mut rig = Rig::new(|_| ());
+        rig.mixer.set_outputs([&wdm, &ks, &asio, &own].into_iter().flatten().cloned().collect());
+        assert_eq!(rig.mixer.choices(Kind::Asio), [asio.clone().unwrap()]);
+
+        // The same name as another kind is another device.
+        for (new, write) in [(&wdm, "wdm=Speakers"), (&ks, "ks=Speakers"), (&None, "wdm=")] {
+            for _ in 0..2 {
+                rig.mixer.set_device(1, new.clone());
+                assert!(rig.mixer.is_selected(1, new.as_ref()));
+                rig.steps(5);
+            }
+            assert_eq!(rig.fake.take_writes(), [format!("Bus[1].device.{write}")]);
+            assert!(rig.mixer.devices.is_empty(), "not confirmed");
+            assert!(rig.mixer.is_selected(1, new.as_ref()));
+        }
+        // ASIO is for A1 only, B1 has no device, and what is not listed cannot be chosen.
+        rig.mixer.set_device(1, asio.clone());
+        rig.mixer.set_device(5, wdm.clone());
+        rig.mixer.set_device(0, own);
+        rig.mixer.set_device(0, device(Kind::Mme, "Speakers"));
+        rig.steps(5);
+        assert_eq!(rig.fake.take_writes(), [""; 0]);
+        rig.mixer.set_device(0, asio);
+        rig.steps(5);
+        assert_eq!(rig.fake.take_writes(), ["Bus[0].device.asio=Interface"]);
+        assert_eq!(rig.mixer.take_errors(), [""; 0]);
+    }
+
+    #[test]
+    fn asio_inputs_are_patched_one_channel_at_a_time() {
+        let mut rig = Rig::new(|f| {
+            f.put("patch.asio[0]", 1.0);
+            f.put("patch.asio[1]", 7.0);
+        });
+        assert_eq!((rig.mixer.patch(0), rig.mixer.patch(1), rig.mixer.patch(9)), (1, 7, 0));
+        for input in [1, 2, 0] {
+            rig.mixer.next_patch(9);
+            assert_eq!(rig.mixer.patch(9), input, "shown at once");
+            rig.steps(5);
+            assert_eq!(rig.fake.take_writes(), [format!("patch.asio[9]={input}")]);
+        }
+        // Chosen in Voicemeeter, and beyond what is offered here.
+        rig.mixer.next_patch(1);
+        rig.steps(5);
+        assert_eq!(rig.fake.take_writes(), ["patch.asio[1]=0"]);
+        rig.fake.state().ignore.insert("patch.asio[3]".into());
+        rig.mixer.next_patch(3);
+        rig.steps(50);
+        assert_eq!((rig.mixer.patch(3), rig.mixer.take_errors().len()), (0, 1));
+    }
+
+    #[test]
+    fn a_device_that_does_not_open_is_reported_and_not_shown() {
+        let speakers = Output { name: "Speakers".into(), kind: Kind::Wdm };
+        let mut rig = Rig::new(|f| f.put_text("Bus[2].device.name", "Old"));
+        rig.mixer.set_outputs(vec![speakers.clone()]);
+        rig.fake.state().ignore.insert("Bus[2].device.wdm".into());
+        rig.mixer.set_device(2, Some(speakers.clone()));
+        rig.steps(240);
+        assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Speakers", 0));
+        rig.steps(20);
+        assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Old", 1));
+        rig.fake.state().refuse.insert("Bus[2].device.wdm".into());
+        rig.mixer.set_device(2, Some(speakers.clone()));
+        rig.steps(2);
+        assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Old", 1));
+        assert_eq!(rig.fake.take_writes(), ["Bus[2].device.wdm=Speakers"]);
+        // Lost with the connection, not written later.
+        rig.mixer.set_device(2, Some(speakers));
+        rig.fake.state().online = false;
+        rig.steps(5);
+        rig.fake.state().online = true;
+        rig.steps(5);
+        assert_eq!(rig.fake.take_writes(), [""; 0]);
+    }
+
+    #[test]
+    fn vaio_extensions_stay_on() {
+        let mut rig = Rig::new(|f| {
+            f.put("Strip[4].VAIO", 0.0);
+            f.put("Bus[2].VAIO", 0.0);
+        });
+        rig.steps(50);
+        assert_eq!(rig.fake.take_writes(), ["Bus[2].VAIO=1", "Strip[4].VAIO=1"]);
+        for _ in 0..2 {
+            rig.fake.put("Bus[0].VAIO", 0.0);
+            rig.steps(50);
+            assert_eq!(rig.fake.take_writes(), ["Bus[0].VAIO=1"]);
+        }
+        assert_eq!(rig.mixer.take_errors(), [""; 0]);
+
+        // Without a license Voicemeeter may leave it off: one message, no endless attempts.
+        rig.fake.state().ignore.insert("Bus[1].VAIO".into());
+        rig.fake.put("Bus[1].VAIO", 0.0);
+        rig.steps(50);
+        rig.fake.put("Strip[0].Mute", 1.0);
+        rig.steps(50);
+        assert_eq!(rig.fake.take_writes(), ["Bus[1].VAIO=1"]);
+        assert_eq!(rig.mixer.take_errors().len(), 1);
+    }
+
+    #[test]
+    fn vaio_extensions_are_left_alone_where_they_do_not_exist() {
+        let mut rig = Rig::new(|f| {
+            f.state().unreadable.insert("Bus[2].VAIO".into());
+        });
+        rig.steps(50);
+        assert_eq!(rig.fake.take_writes(), [""; 0]);
+        let fake = Arc::new(Fake::potato());
+        fake.put("Bus[2].VAIO", 0.0);
+        fake.state().edition = 2;
+        Mixer::new(Ok(fake.clone())).step(Instant::now());
+        assert_eq!(fake.take_writes(), [""; 0]);
+    }
+
     struct Rig {
         fake: Arc<Fake>,
         mixer: Mixer,

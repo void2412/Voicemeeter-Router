@@ -20,10 +20,11 @@ Must be covered by tests, using the fakes:
 - Turning on a send, unmuting and choosing a device never write a level
 - A failed or unconfirmed write shows an error and returns to the reported value
 - A control shows the user's target while its change is pending, also during a fade
-- Nothing is written when disconnected, when the connection is refused, on another edition, or at start and exit
+- Nothing is written when disconnected, when the connection is refused, on another edition, or at start and exit,
+  except that VAIO extensions that are off are switched on, once each time
 - An output device of any kind is available while Voicemeeter lists it, and unavailable when it does not
 - Only Voicemeeter's virtual devices can be renamed, and the right pin is used after an earlier rename
-- The warning comes before the first Windows rename, whichever action causes it
+- Windows follows the names of Voicemeeter, but not before the user has chosen it
 - Each kind of wrong settings entry is named
 - Every control on the page can be reached and used with the keyboard
 
@@ -50,9 +51,11 @@ afterwards, even if only some steps were run. Use a strip and bus that are not i
 | 6 | Change routing, a level and a mute in Voicemeeter | The page follows within 1 second | SC-004 |
 | 7 | Press Home on a bus fader, then drag it quickly to about 0 dB, changing direction on the way | The level glides and does not jump | FR-013 |
 | 8 | Pick another device for an unused A bus, then none | Voicemeeter shows the same | US3 |
-| 9 | Right-click a virtual strip, rename it with "Also rename its device in Windows" checked | New name on the page, in Voicemeeter and in Windows sound settings within 5 seconds, no administrator prompt | SC-008 |
+| 8a | With an ASIO device on A1, patch one of its inputs to an unused strip, then set it back to "-" | Voicemeeter's System Settings show the same | FR-008j |
+| 8b | Start the application twice | The first one closes | FR-012b |
+| 9 | Right-click a virtual strip, rename it with "Keep all names in Windows the same as in Voicemeeter" checked | New name on the page, in Voicemeeter and in Windows sound settings within 5 seconds, no administrator prompt | SC-008 |
 | 10 | Clear that name | Position on the page, original name in Windows | FR-022 |
-| 11 | Rename a device in Windows | The heading offers "Apply to Windows", and nothing changes until it is clicked | FR-021 |
+| 11 | Rename a strip in Voicemeeter, then its device in Windows, then a strip in Voicemeeter while the application is closed | Windows has the name from Voicemeeter within 5 seconds, the last time after opening the application | FR-021 |
 | 12 | Quit Voicemeeter, then start it | Message, then the grid returns by itself | FR-014 |
 | 13 | Change "Strip" to "Channel" and restart | The word is kept everywhere on the page | US5 |
 | 14 | Make the window small, turn the wheel over cells and over headings, then make it large again | Headings and cells always stay in line; nothing moves when everything fits | Edge cases |

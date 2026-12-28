@@ -95,6 +95,8 @@ src/
 ├── mixer_page.rs        # Grid, headings, cells, sound level bars
 ├── properties.rs        # Window of a strip or bus: name and Windows format
 ├── effects.rs           # Window of a strip or bus: its sound effects
+├── outputs.rs           # Window of A1-A5: the output device, and the ASIO patch
+├── instance.rs          # A new application closes the one before it
 ├── words_dialog.rs      # Changing "Strip" and "Bus"
 ├── mixer.rs             # Values, clamping, fades, levels, names; no window or Windows code
 ├── remote.rs            # `Remote` interface, the DLL, and its fake
@@ -122,11 +124,13 @@ their own `*_page.rs` and reuse the rest.
    [data-model.md](./data-model.md#pending-change).
 4. A control shows what the user asked for until Voicemeeter confirms it or the time limit passes. So a slider
    does not jump back while it is held or while a fade runs.
-5. The output device list and Windows' device names are read in the background at start, and again when
+5. The ten VAIO extensions are read with everything else in step 1. One that is off goes through the same change as
+   a click by the user, so it is written, confirmed, logged and reported in the same way.
+6. The output device list and Windows' device names are read in the background at start, and again when
    Windows reports that an audio device or its name changed (`IMMNotificationClient`). Several reports within
    200 ms cause one reading; a report during a reading causes another one. Reading in the main loop would make
    the window stutter, because the device list took 80 ms in testing.
-6. If two 20 ms steps are more than 50 ms apart, a warning is logged. This is how the performance goal is
+7. If two 20 ms steps are more than 50 ms apart, a warning is logged. This is how the performance goal is
    checked.
 
 ### Levels
@@ -142,18 +146,22 @@ their own `*_page.rs` and reuse the rest.
   `FadeTo` with 300 ms for changes over 6 dB. If a bus fader moves again while its fade runs, a new `FadeTo`
   is sent, so the level carries on from where it is and never jumps.
 
+### One application at a time
+
+A named Windows mutex belongs to the running application. A new one sets a named event, on which the running one waits
+without polling, and takes over when Windows frees the mutex. That happens when the old process has ended, so after it
+has logged out of Voicemeeter and saved its settings.
+
 ### Names
 
 - Each virtual device is recognised by its fixed pin number in the driver, not by its name, so it is still
   found after a rename.
 - Renaming writes the Voicemeeter name first, waits until Voicemeeter reports it, then gives Windows the
   reported name. If Voicemeeter shortens a long name, both places still match.
-- Before the first Windows rename, whether by renaming, clearing or "Apply to Windows", the user is warned and
-  chooses between renaming in both places or only in Voicemeeter. The choice is stored and can be changed in
-  the same dialog as the general words. If it cannot be stored, the error is shown and nothing is renamed.
-- Where the two names differ, the heading offers "Apply to Windows", unless the user chose Voicemeeter only.
-  In that case Windows is never written, also not when a name is cleared. The user's existing strip names will
-  show this offer from the first start, because they have never been applied to Windows.
+- The properties window says that programs may need their device selected again, and has a checkbox for keeping the
+  names in Windows the same. It applies to all strips and buses and is stored at once.
+- `Shell::keep_names_equal` compares both names once a second and renames in Windows what has differed in two
+  comparisons in a row. This covers a rename in Voicemeeter, one in Windows, and the first seconds after the start.
 
 ### Page
 
@@ -179,6 +187,7 @@ tasks, and each has a fallback.
 | Violation | Why Needed | Simpler Alternative Rejected Because |
 |-----------|------------|-------------------------------------|
 | Principle I requires `FadeTo` for changes over 6 dB. Per-bus strip levels are faded by the application instead | The Remote API documents `FadeTo` only for a strip's or bus's main slider, not for `GainLayer` | Writing the level at once would be the sudden jump the principle forbids. Using the main slider's `FadeTo` would change the level in all 8 buses |
+| An undocumented Voicemeeter parameter, `Bus[i].device.type`, is read | It is the only way to tell which of several devices with the same name is in use. It is only read | Without it, the same name would be marked in every section, which is also what happens if it is missing |
 | An undocumented Windows device property is read to find the device of each strip and bus | It is the only value found that names the driver's pin and stays the same after a rename. If it is missing, nothing is renamed | Names change with this very feature. Windows' device ids differ on every computer and after a driver reinstall. The order of a list is not guaranteed |
 | An undocumented Windows interface (`IPolicyConfig`) sets the default format of a Voicemeeter device | Windows has no documented way to set it, and the user asked for it. It is used only for this, only for Voicemeeter's own devices, only after "Apply", and stays inside `device_names.rs`. The format is read back afterwards | Opening the Windows sound panel instead: it cannot be opened at one device's format reliably, and the user asked for the list in the application |
 | Fallback only: an undocumented Windows interface for renaming | Microsoft's documentation says applications cannot change device names, although Windows allowed opening them for writing | The documented way is tried first. The fallback is used only if that test fails |

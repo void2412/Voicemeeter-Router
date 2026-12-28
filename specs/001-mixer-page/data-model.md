@@ -28,13 +28,18 @@ Everything here except Settings is read from Voicemeeter or Windows and is never
 | `name` | `Bus[i].Label` | May be empty; then the position is shown |
 | `mute` | `Bus[i].Mute` | on or off |
 | `level` | `Bus[i].Gain` | -60 to +12 dB |
-| `device` | `Bus[i].device.name` | A1-A5 only. Empty means none |
+| `device` | `Bus[i].device.name`, `Bus[i].device.type` | A1-A5 only. An empty name means none |
+
+### ASIO patch
+
+`patch.asio[0-9]`: the ASIO input, from 1, for left and right of Hardware In 1-5; 0 for none. The user can choose 1
+and 2; a higher one chosen in Voicemeeter is shown. Voicemeeter does not report how many inputs the device has.
 
 ### Output device
 
 `name` and `kind` (WDM, ASIO, MME or KS).
 
-**Offered** to the user: WDM on A1-A5, and ASIO on A1 only, except Voicemeeter's own ASIO devices.
+**Offered** to the user: WDM, KS and MME on A1-A5, and ASIO on A1 only, except Voicemeeter's own ASIO devices.
 
 A bus's device is **available** if its name is in Voicemeeter's list under any kind, else **unavailable**.
 
@@ -50,11 +55,11 @@ A bus's device is **available** if its name is in Voicemeeter's list under any k
 **Pin to strip or bus**: playback 1-5 → Strip 1-5, 6-8 → Strip 6-8; recording 1-5 → A1-A5, 6-8 → B1-B3.
 
 **Wanted name**: the strip's or bus's name, or the original name if that is empty. If the wanted and current
-names differ, the heading offers to apply it.
+names differ for a second, Windows gets the wanted one.
 
-**Writing to Windows**: only if the wanted and current names differ. While `windows_rename` is `"ask"`, the
-warning comes first, whether the user renames, clears or applies a name. With `"voicemeeter-only"`, Windows is
-never written and no difference is shown.
+**Writing to Windows**: only if the wanted and current names differ, only with `windows_rename` = `"both"`, and only
+while Voicemeeter is connected. `"ask"` becomes `"both"` when the user renames with the checkbox left on. Each
+combination of old and wanted name is tried once.
 
 ## Pending change
 
@@ -76,10 +81,10 @@ What the user asked for and Voicemeeter has not confirmed yet. At most one for e
 
 | Written | Matches when | Time limit |
 |---|---|---|
-| Send, mute | Equal | 500 ms |
+| Send, mute, ASIO patch | Equal | 500 ms |
 | Level | Within 0.1 dB | 500 ms, after the end of a fade |
 | Name | Equal, or the beginning of the written name, because Voicemeeter may shorten it. An empty result only matches an empty name. A result that equals the old name only matches at the time limit, because it may be out of date | 500 ms |
-| Output device | Same device name, or empty for none | 5 seconds, because Voicemeeter must open the device |
+| Output device | Same device name and kind, or an empty name for none | 5 seconds, because Voicemeeter must open the device |
 
 - Losing the connection removes all pending changes without writing them.
 

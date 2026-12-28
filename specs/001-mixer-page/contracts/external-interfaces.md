@@ -15,7 +15,10 @@ These are all outside settings the application may read or change. Anything not 
 | `Bus[i].FadeTo` | no | `(dB, 300)` | Bus fader, change over 6 dB or while a fade runs |
 | `Strip[i].Label`, `Bus[i].Label` | yes | text | Renaming |
 | `Bus[0-4].device.name` | yes | no | |
-| `Bus[0-4].device.wdm` | no | device name; empty text for none | Output device list |
+| `Bus[0-4].device.type` | yes | no | Not documented. 1 MME, 3 WDM, 4 KS, 5 ASIO, as in the device list. If it cannot be read, only the name counts |
+| `patch.asio[0-9]` | yes | 0 to 2 | ASIO patch in the window of A1 |
+| `Strip[0-4].VAIO`, `Bus[0-4].VAIO` | yes | 1 | By itself, when Voicemeeter reports 0. If it cannot be read, it counts as on |
+| `Bus[0-4].device.wdm`, `.ks`, `.mme` | no | device name; empty text for none | Output device list |
 | `Bus[0].device.asio` | no | device name | Output device list, A1 only |
 
 Functions used: `Login`, `Logout`, `GetVoicemeeterType`, `IsParametersDirty`, `GetParameterFloat`,
@@ -41,7 +44,7 @@ Functions used: `Login`, `Logout`, `GetVoicemeeterType`, `IsParametersDirty`, `G
 
 - A device is only considered if its driver path contains `vbvoicemeetervaio` and a pin number. All other
   devices are ignored, so a physical device can never be renamed.
-- Read: name, driver path, state. Written: name only, after renaming, clearing or "Apply to Windows".
+- Read: name, driver path, state. Written: name only, to match the name in Voicemeeter.
 - Watched: added, removed, changed and renamed audio devices, through the documented `IMMNotificationClient`.
 - The driver path property is not documented by Microsoft. It is only read.
 - Pins 1-5 are missing without the VAIO Extension. That is not an error.

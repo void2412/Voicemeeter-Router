@@ -15,10 +15,22 @@ pub const POTATO: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    Mme,
-    Wdm,
-    Ks,
-    Asio,
+    Mme = 1,
+    Wdm = 3,
+    Ks = 4,
+    Asio = 5,
+}
+
+impl Kind {
+    /// The end of the parameter that selects such a device, as in `Bus[0].device.wdm`.
+    pub fn parameter(self) -> &'static str {
+        match self {
+            Self::Mme => "mme",
+            Self::Wdm => "wdm",
+            Self::Ks => "ks",
+            Self::Asio => "asio",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,8 +274,12 @@ pub mod fake {
                 }
                 if i < 5 {
                     texts.insert(format!("Bus[{i}].device.name"), String::new());
+                    numbers.insert(format!("Bus[{i}].device.type"), 0.0);
+                    numbers.insert(format!("Strip[{i}].VAIO"), 1.0);
+                    numbers.insert(format!("Bus[{i}].VAIO"), 1.0);
                 }
             }
+            numbers.extend((0..10).map(|i| (format!("patch.asio[{i}]"), 0.0)));
             Self(Mutex::new(State {
                 numbers,
                 texts,
@@ -334,7 +350,10 @@ pub mod fake {
                                 (db.trim().parse().unwrap(), time.trim().parse().unwrap()),
                             );
                         }
-                        (device, "wdm" | "asio") => {
+                        (device, kind @ ("wdm" | "ks" | "mme" | "asio")) => {
+                            let kinds = [Kind::Mme, Kind::Wdm, Kind::Ks, Kind::Asio];
+                            let kind = kinds.into_iter().find(|k| k.parameter() == kind).unwrap();
+                            s.numbers.insert(format!("{device}.type"), kind as u8 as f32);
                             s.texts.insert(format!("{device}.name"), text);
                         }
                         _ => {
