@@ -1,0 +1,14 @@
+installed: []
+settings:
+  auto_execute_hooks: true
+hooks:
+  after_implement:
+  # Local hook (no installed extension). Constitution: Development Workflow, knowledge graph upkeep.
+  # Command has no dots on purpose: Spec Kit rewrites "." to "-" when building the invocation.
+  - extension: graphify
+    command: graphify --update
+    enabled: true
+    optional: false
+    prompt: Refresh the graphify knowledge graph with the implementation changes?
+    description: Incrementally update graphify-out/ after /speckit-implement
+    condition: null
