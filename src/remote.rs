@@ -439,7 +439,9 @@ pub mod fake {
             }
             s.writes.push(format!("{parameter}={shown}"));
             if parameter.starts_with("Command.") {
-                Self::command(&mut s, parameter, &value);
+                if !s.deaf {
+                    Self::command(&mut s, parameter, &value);
+                }
                 return Ok(());
             }
             if !s.deaf {

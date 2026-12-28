@@ -60,6 +60,7 @@ Each has one real version and one fake for tests.
   one by id and set its default format; open the driver's control panel; report changed audio devices.
 - The buffer of VAIO 1 to 8 is the number `VAIOLatency1` to `VAIOLatency8` in `HKCU\VB-Audio\VoiceMeeter`, in samples. It is
   written only while Voicemeeter is closed: `Command.Save`, `Command.Shutdown`, write, start `voicemeeter8x64.exe`,
-  `Command.Load`, `Command.Restart`, then `Command.Save` again to compare.
+  `Command.Load`, `Command.Restart`, then `Command.Save` again to compare. If no file appears within 2 seconds, `Logout`,
+  `Login` and once more, as for other ignored changes.
 - The control panel is `VBVoicemeeterVAIO_ControlPanel.exe` in Voicemeeter's folder, started with `-io0` to `-io7` for
   VAIO 1 to 8, as Voicemeeter itself does. It needs no administrator rights to open.

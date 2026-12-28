@@ -102,14 +102,19 @@ fn restore(settle: Duration, remote: &dyn Remote, backup: &Path, check: &Path) -
     ))
 }
 
-/// Voicemeeter writes the file a little later.
+/// Voicemeeter writes the file a little later, or never if another program has logged out, see `Remote::reconnect`.
 fn save(remote: &dyn Remote, file: &Path) -> Result<(), String> {
-    fs::remove_file(file).ok();
-    let failed = || format!("Voicemeeter does not save its settings to {}", file.display());
-    remote.set_text("Command.Save", &file.to_string_lossy()).map_err(|_| failed())?;
     let complete =
         || fs::read(file).is_ok_and(|text| text.trim_ascii_end().ends_with(b"</VBAudioVoicemeeterSettings>"));
-    until(Duration::from_secs(5), complete).then_some(()).ok_or_else(failed)
+    let try_for = |seconds| {
+        fs::remove_file(file).ok();
+        remote.set_text("Command.Save", &file.to_string_lossy()).is_ok()
+            && until(Duration::from_secs(seconds), complete)
+    };
+    if try_for(2) || (remote.reconnect().is_ok() && try_for(5)) {
+        return Ok(());
+    }
+    Err(format!("Voicemeeter does not save its settings to {}", file.display()))
 }
 
 fn until(patience: Duration, done: impl Fn() -> bool) -> bool {
@@ -227,6 +232,15 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_has_left_voicemeeter_does_not_prevent_it() {
+        let rig = Rig::new("deaf");
+        rig.fake.state().deaf = true;
+        assert_eq!(rig.change(), Ok(()));
+        assert_eq!((rig.devices.buffer(5), rig.fake.state().reconnects), (Ok(3072), 1));
+        assert_eq!(rig.state(), ("Mic".into(), 1.0));
+    }
+
+    #[test]
     fn nothing_is_closed_without_a_backup() {
         let rig = Rig::new("backup");
         rig.fake.state().refuse.insert("Command.Save".into());
@@ -258,6 +272,27 @@ mod tests {
     fn live_buffers() {
         println!("running {}, buffers {:?}", is_running(), (0..8).map(read).collect::<Vec<_>>());
         assert!((0..8).all(|vaio| read(vaio).is_ok()));
+    }
+
+    /// Another program logs in and out first, after which Voicemeeter ignores this one.
+    #[test]
+    #[ignore = "needs Voicemeeter; only saves its settings to a temporary file"]
+    fn live_save_after_another_program_has_left() {
+        let remote = crate::remote::Dll::connect().unwrap();
+        sleep(Duration::from_millis(500));
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["remote::live::live_read", "--exact", "--ignored"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&other.stdout).contains("1 passed"), "the other program did not run");
+        let file = std::env::temp_dir().join("vmr-live-save.xml");
+        fs::remove_file(&file).ok();
+        remote.set_text("Command.Save", &file.to_string_lossy()).unwrap();
+        let ignored = !until(Duration::from_secs(2), || file.exists());
+        let saved = save(&remote, &file);
+        println!("ignored at first: {ignored}, then: {saved:?}, {:?} bytes", fs::metadata(&file).map(|m| m.len()));
+        fs::remove_file(&file).ok();
+        assert_eq!(saved, Ok(()));
     }
 
     /// Sets the buffer of strip 5 and A5 to 6144 and back. Close the application first.
