@@ -57,4 +57,9 @@ Each has one real version and one fake for tests.
 - `Remote`: check for changes, edition, read a number, read text, write a number, write text, sound level of a
   channel, list output devices.
 - `DeviceNames`: list Voicemeeter's virtual devices with pin, id, name and default format; rename one by id; read the formats of
-  one by id and set its default format; report changed audio devices.
+  one by id and set its default format; open the driver's control panel; report changed audio devices.
+- The buffer of VAIO 1 to 8 is the number `VAIOLatency1` to `VAIOLatency8` in `HKCU\VB-Audio\VoiceMeeter`, in samples. It is
+  written only while Voicemeeter is closed: `Command.Save`, `Command.Shutdown`, write, start `voicemeeter8x64.exe`,
+  `Command.Load`, `Command.Restart`, then `Command.Save` again to compare.
+- The control panel is `VBVoicemeeterVAIO_ControlPanel.exe` in Voicemeeter's folder, started with `-io0` to `-io7` for
+  VAIO 1 to 8, as Voicemeeter itself does. It needs no administrator rights to open.

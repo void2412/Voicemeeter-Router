@@ -18,12 +18,27 @@ bus = "Bus"
 [faders]
 strips = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 cells = [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ...] # 8 strips of 8 buses
+
+# Buffers in samples, vaio-1 (strip 1 and A1) to vaio-8 (strip 8 and B3):
+# 768, 1024, 1536, 2048, 3072, 4096, 5120, 6144 or 7168.
+[buffers]
+vaio-6 = 7168
+
+# Formats the user chose for Voicemeeter's devices in Windows: strip-1 to strip-8, bus-1 (A1) to bus-8 (B3).
+[formats.strip-6]
+bits = 24
+rate = 48000
 ```
 
 - A missing file or entry means the default. The file is created when the user first changes something.
 - An unknown entry, a wrong type or a wrong value is an error. The application shows a window that names the
   file, the entry and the problem, does not use or overwrite the file, and does not open the page.
 - The file is replaced as a whole through a temporary file, so a crash cannot leave half a file.
+
+## `before-buffer-change.xml`
+
+Voicemeeter's own settings from before the last change of a buffer. If they do not come back by themselves, load the file
+in Voicemeeter. `after-buffer-change.xml` is only there when they did not.
 
 ## `voicemeeter-router.log`
 

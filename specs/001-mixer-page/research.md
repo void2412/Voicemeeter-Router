@@ -116,6 +116,23 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
   program has left, so it cannot be done earlier.
 - **Limit**: The new login includes a logout, so it has the same effect on other programs that are logged in.
 
+## 10b. VAIO buffer and sample rate
+
+- **Found** on 2026-12-29: Voicemeeter has one buffer ("latency") for each VAIO, shared by a strip and its bus. It keeps them
+  in `HKCU\VB-Audio\VoiceMeeter`, `VAIOLatency1` to `VAIOLatency8`. The Remote API has no parameter for them.
+- **Works** (VAIO 5 and 6): Change the value while Voicemeeter is closed and start it. The new buffer is in use after the next
+  start of the sound engine with that VAIO switched on. Administrator rights are not needed. Voicemeeter was back after
+  about 2 seconds.
+- **Does not work** (VAIO 5 and 6): Changing the value while Voicemeeter runs, followed by `Command.Restart`, by `Command.Load`
+  and `Command.Restart`, or by switching the VAIO extension off and on and `Command.Restart`.
+- **Side effect of a restart**: Voicemeeter can be set to load one settings file at every start (`VMP_UseStartupFile`). Then a
+  restart undoes everything changed since that file was saved: names, levels, VAIO extensions and the ASIO patch.
+  `Command.Save` before and `Command.Load` after brought back exactly the same settings.
+- **Not possible**: Voicemeeter and its panel give the value to the driver directly. That interface is not documented, and
+  Voicemeeter's licence forbids disassembling the programs to find it.
+- **Sample rate**: The driver has one internal rate for all 8 VAIOs. Its control panel changes it only as an administrator.
+  The rate of a single strip or bus is the format of its Windows device.
+
 ## 11. Settings and log
 
 - **Decision**: TOML in the user's application data folder. The log is a text file beside it, and is started

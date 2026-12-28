@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod buffers;
 mod device_names;
 mod effects;
 mod instance;
@@ -70,6 +71,7 @@ fn main() {
             }
         }
     });
+    buffers::wait_until_done();
 }
 
 fn claim_instance() -> Result<CloseRequest, String> {

@@ -93,7 +93,8 @@ src/
 ├── main.rs              # Start, window, logging
 ├── app.rs               # Title bar, sidebar, reading loops, connection messages
 ├── mixer_page.rs        # Grid, headings, cells, sound level bars
-├── properties.rs        # Window of a strip or bus: name and Windows format
+├── properties.rs        # Window of a strip or bus: name, Windows format and buffer
+├── buffers.rs           # Buffers of the virtual devices, with the restart of Voicemeeter they need
 ├── effects.rs           # Window of a strip or bus: its sound effects
 ├── outputs.rs           # Window of A1-A5: the output device, and the ASIO patch
 ├── instance.rs          # A new application closes the one before it
@@ -188,6 +189,7 @@ tasks, and each has a fallback.
 |-----------|------------|-------------------------------------|
 | Principle I requires `FadeTo` for changes over 6 dB. Per-bus strip levels are faded by the application instead | The Remote API documents `FadeTo` only for a strip's or bus's main slider, not for `GainLayer` | Writing the level at once would be the sudden jump the principle forbids. Using the main slider's `FadeTo` would change the level in all 8 buses |
 | An undocumented Voicemeeter parameter, `Bus[i].device.type`, is read | It is the only way to tell which of several devices with the same name is in use. It is only read | Without it, the same name would be marked in every section, which is also what happens if it is missing |
+| Principle III allows only the Remote API. The buffer of a virtual device is written to Voicemeeter's own registry values instead, and Voicemeeter is restarted | The user asked for it, and the Remote API has no parameter for it. It is written only while Voicemeeter is closed, only after "Apply", and only in `buffers.rs`. All settings are saved before and compared after | Leaving it to Voicemeeter's menu, which the user did not want. Sending it to the driver directly: not documented, and the licence forbids finding out how |
 | An undocumented Windows device property is read to find the device of each strip and bus | It is the only value found that names the driver's pin and stays the same after a rename. If it is missing, nothing is renamed | Names change with this very feature. Windows' device ids differ on every computer and after a driver reinstall. The order of a list is not guaranteed |
 | An undocumented Windows interface (`IPolicyConfig`) sets the default format of a Voicemeeter device | Windows has no documented way to set it, and the user asked for it. It is used only for this, only for Voicemeeter's own devices, only after "Apply", and stays inside `device_names.rs`. The format is read back afterwards | Opening the Windows sound panel instead: it cannot be opened at one device's format reliably, and the user asked for the list in the application |
 | Fallback only: an undocumented Windows interface for renaming | Microsoft's documentation says applications cannot change device names, although Windows allowed opening them for writing | The documented way is tried first. The fallback is used only if that test fails |

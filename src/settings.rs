@@ -1,7 +1,9 @@
 //! The settings file. Format: contracts/settings-and-log.md.
 
-use crate::mixer::{MAX_LEVEL, MIN_LEVEL};
+use crate::buffers::CHOICES;
+use crate::mixer::{Line, MAX_LEVEL, MIN_LEVEL};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,6 +50,27 @@ pub struct Faders {
     pub cells: [[f32; 8]; 8],
 }
 
+/// Bit depth and sample rate the user chose for a Voicemeeter device in Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedFormat {
+    pub bits: u16,
+    pub rate: u32,
+}
+
+/// The entry of a strip or bus in `Settings::formats`.
+fn entry(line: Line) -> String {
+    match line {
+        Line::Strip(i) => format!("strip-{}", i + 1),
+        Line::Bus(i) => format!("bus-{}", i + 1),
+    }
+}
+
+/// The entry of a virtual device in `Settings::buffers`.
+fn buffer_entry(vaio: usize) -> String {
+    format!("vaio-{}", vaio + 1)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -56,6 +79,10 @@ pub struct Settings {
     pub hardware_acceleration: bool,
     pub words: Words,
     pub faders: Faders,
+    /// Buffers of Voicemeeter's virtual devices in samples, as chosen in this application.
+    buffers: BTreeMap<String, u32>,
+    /// Only of strips and buses whose format was chosen in this application.
+    formats: BTreeMap<String, SavedFormat>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -67,6 +94,8 @@ impl Default for Settings {
             hardware_acceleration: true,
             words: Words::default(),
             faders: Faders::default(),
+            buffers: BTreeMap::new(),
+            formats: BTreeMap::new(),
             path: PathBuf::new(),
         }
     }
@@ -90,9 +119,39 @@ impl Settings {
                 return Err(format!("{}\n\n{entry}: {wrong} is not between -60 and 12", path.display()));
             }
         }
+        let known: Vec<_> = (0..8).flat_map(|i| [entry(Line::Strip(i)), entry(Line::Bus(i))]).collect();
+        if let Some(wrong) = settings.formats.keys().find(|name| !known.contains(name)) {
+            return Err(format!("{}\n\nformats.{wrong}: there is no such strip or bus", path.display()));
+        }
+        for (name, samples) in &settings.buffers {
+            if !(0..8).any(|vaio| *name == buffer_entry(vaio)) || !CHOICES.contains(samples) {
+                return Err(format!("{}\n\nbuffers.{name}: {samples} is not possible", path.display()));
+            }
+        }
         settings.words = settings.words.tidy();
         settings.path = path.to_owned();
         Ok(settings)
+    }
+
+    pub fn format(&self, line: Line) -> Option<SavedFormat> {
+        self.formats.get(&entry(line)).copied()
+    }
+
+    pub fn set_format(&mut self, line: Line, format: SavedFormat) {
+        self.formats.insert(entry(line), format);
+    }
+
+    pub fn buffer(&self, vaio: usize) -> Option<u32> {
+        self.buffers.get(&buffer_entry(vaio)).copied()
+    }
+
+    pub fn set_buffer(&mut self, vaio: usize, samples: u32) {
+        self.buffers.insert(buffer_entry(vaio), samples);
+    }
+
+    /// Where the application keeps its files.
+    pub fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new(""))
     }
 
     /// Applies `change` and stores it. If storing fails, nothing changes.
@@ -158,8 +217,13 @@ mod tests {
                 s.hardware_acceleration = false;
                 s.faders.strips[2] = -7.5;
                 s.faders.cells[7][3] = -28.100002;
+                s.set_format(Line::Bus(0), SavedFormat { bits: 24, rate: 96000 });
+                s.set_buffer(5, 3072);
             })
             .unwrap();
+        assert_eq!(settings.format(Line::Bus(0)), Some(SavedFormat { bits: 24, rate: 96000 }));
+        assert_eq!(settings.format(Line::Strip(0)), None);
+        assert_eq!((settings.buffer(5), settings.buffer(0)), (Some(3072), None));
         assert_eq!(settings.words, Words { strip: "Channel".into(), bus: "Bus".into() });
         assert_eq!(Settings::load(&folder.file()).unwrap(), settings);
     }
@@ -185,6 +249,10 @@ mod tests {
             ("[faders]\nstrips = [0, 0, 0, 13, 0, 0, 0, 0]", "faders.strips: 13"),
             ("[faders]\nstrips = [nan, 0, 0, 0, 0, 0, 0, 0]", "faders.strips: NaN"),
             ("[faders]\nstrips = [0]", "strips = [0]"),
+            ("[formats.bus-9]\nbits = 16\nrate = 48000", "formats.bus-9"),
+            ("[formats.bus-1]\nbits = 16", "formats.bus-1"),
+            ("[buffers]\nvaio-9 = 7168", "buffers.vaio-9"),
+            ("[buffers]\nvaio-1 = 7000", "buffers.vaio-1: 7000"),
         ] {
             fs::write(folder.file(), text).unwrap();
             let error = Settings::load(&folder.file()).unwrap_err();

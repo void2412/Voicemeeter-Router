@@ -218,7 +218,7 @@ impl MixerPage {
     pub fn open_properties(&mut self, line: Line, cx: &mut Context<Self>) {
         let title = format!("{} · {}", self.word(line, cx), line.position());
         let (mixer, settings, devices) = (self.mixer.clone(), self.settings.clone(), self.devices.clone());
-        self.open(line, Extra::Properties, title.clone(), px(400.), cx, move |window, cx| {
+        self.open(line, Extra::Properties, title.clone(), px(640.), cx, move |window, cx| {
             cx.new(|cx| Properties::new(line, title, mixer, settings, devices, window, cx))
         });
     }
@@ -695,7 +695,9 @@ fn message(connection: Connection) -> Option<String> {
 impl Render for MixerPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tracks.borrow_mut().clear();
-        match message(self.mixer.read(cx).connection()) {
+        let mixer = self.mixer.read(cx);
+        let restarting = "Voicemeeter is being restarted. The mixer returns in a few seconds.";
+        match if mixer.is_paused() { Some(restarting.into()) } else { message(mixer.connection()) } {
             Some(text) => div()
                 .size_full()
                 .flex()

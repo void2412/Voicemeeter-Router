@@ -47,6 +47,9 @@ afterwards, even if only some steps were run. Use a strip and bus that are not i
 | 4 | Move a cell's fader | Only that strip's level in that bus changes. In Voicemeeter, right-click the A1-B3 buttons to see it | FR-007 |
 | 4a | Double-click a fader that is not at 83% | It glides to 83%, and Voicemeeter shows 0 dB | FR-008a |
 | 4b | Right-click a strip whose device is not in use, choose another format, click Apply, then set it back | The Windows sound panel shows the same list and the new format | FR-008b |
+| 4c | After 4b, change the format of the same device in the Windows sound panel. Repeat with the application closed, then open it | Within about 3 seconds the format chosen in the application is back | FR-008k
+| 4d | Click "Show VAIO Control Panel" in the window of strip 1 and of B1 | It shows I/O 1 and I/O 6 | FR-008l
+| 4e | Note names, levels and the ASIO patch. Set the buffer of an unused strip to 6144, then back. Look in the VAIO Control Panel each time | It shows the chosen buffer, and everything noted is unchanged | FR-008m
 | 5 | Give two cells different levels, move the strip's fader, then restart the application | The cells' faders stay, the sound follows. After the restart all faders are where they were | FR-008c |
 | 6 | Change routing, a level and a mute in Voicemeeter | The page follows within 1 second | SC-004 |
 | 7 | Press Home on a bus fader, then drag it quickly to about 0 dB, changing direction on the way | The level glides and does not jump | FR-013 |
