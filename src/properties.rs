@@ -3,7 +3,7 @@
 use crate::buffers::{self, CHOICES, RECOMMENDED};
 use crate::device_names::{self, DeviceNames, Format, Formats, VirtualDevice, original_name};
 use crate::mixer::{Connection, Line, Mixer, is_name_accepted};
-use crate::settings::{SavedFormat, Settings, WindowsRename};
+use crate::settings::{SavedFormat, Settings, WindowsRename, Words};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -50,6 +50,13 @@ pub fn window_options(title: &str, height: Pixels, cx: &App) -> WindowOptions {
     }
 }
 
+/// Says which others have this name, if any.
+pub fn same_name(line: Line, name: &str, mixer: &Mixer, words: &Words) -> Option<String> {
+    let others = mixer.others_named(line, name);
+    let others: Vec<_> = others.iter().map(|other| format!("{} ({})", words.of(*other), other.position())).collect();
+    (!others.is_empty()).then(|| format!("Same name as {}.", others.join(" and ")))
+}
+
 /// Reads the device and its formats once. Asking for formats takes a few milliseconds per device.
 fn read(devices: &dyn DeviceNames, line: Line) -> Result<(VirtualDevice, Formats), String> {
     let device = devices.list()?.into_iter().find(|device| device.pin == line);
@@ -70,10 +77,11 @@ impl Properties {
     ) -> Self {
         let name = mixer.read(cx).name(line);
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.rename(cx);
-            }
+        cx.subscribe(&name, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => this.rename(cx),
+            // The warning about equal names.
+            InputEvent::Change => cx.notify(),
+            _ => (),
         })
         .detach();
         let choices = cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
@@ -334,6 +342,12 @@ impl Render for Properties {
         let changed = self.formats.as_ref().zip(self.chosen(cx)).is_some_and(|(formats, new)| {
             new != formats.current || saved != Some(SavedFormat { bits: new.bits, rate: new.rate })
         });
+        let words = &self.settings.read(cx).words;
+        let same = same_name(self.line, &self.name.read(cx).value(), self.mixer.read(cx), words).map(|same| {
+            let windows = self.device.is_some() && self.in_windows(cx);
+            let alike = if windows { ", but their devices in Windows will look alike" } else { "" };
+            format!("{same} That is allowed{alike}.")
+        });
         let name = div()
             .v_flex()
             .gap_2()
@@ -348,6 +362,16 @@ impl Render for Properties {
                 ),
             )
             .child(note(format!("Leave it empty to use \"{}\".", self.line.position())))
+            .children(same.map(|text| {
+                div()
+                    .id("same-name")
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .test_support()
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child(text)
+            }))
             .children(self.device.as_ref().map(|_| {
                 Checkbox::new("in-windows")
                     .label("Keep all names in Windows the same as in Voicemeeter")
@@ -551,6 +575,46 @@ mod tests {
             assert_eq!(renames, [format!("{line:?}=Game sou"), format!("{line:?}={}", original_name(line))]);
         }
         assert_eq!(rig.choice(), WindowsRename::Both);
+    }
+
+    #[gpui_kit::test]
+    fn an_equal_name_is_allowed_with_a_warning(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "equal");
+        rig.fake.put_text("Strip[1].Label", "Game");
+        rig.fake.put_text("Bus[0].Label", "game ");
+        advance(cx, 100);
+        let on_page = |cx: &mut TestAppContext| -> Vec<(usize, String)> {
+            act(cx, rig.main, |w, _| {
+                let sign = |i: usize| Some((i, w.try_find(("same-name", i))?.label()?.to_owned()));
+                (0..16).filter_map(sign).collect()
+            })
+        };
+        let (strip, bus) = ("Same name as Bus 1 (A1).", "Same name as Strip 2 (Hardware In 2).");
+        assert_eq!(on_page(cx), [(1, strip.to_owned()), (8, bus.to_owned())]);
+
+        let window = rig.open(cx, Line::Strip(0));
+        let warning = |cx: &mut TestAppContext| {
+            act(cx, window, |w, _| w.try_find("same-name").map(|warning| warning.label().unwrap().to_owned()))
+        };
+        assert_eq!(warning(cx), None);
+        // Already while typing.
+        act(cx, window, |w, cx| {
+            w.click("new-name", cx);
+            w.input("GAME", cx);
+        });
+        let both = "Same name as Strip 2 (Hardware In 2) and Bus 1 (A1). That is allowed";
+        assert_eq!(warning(cx), Some(format!("{both}, but their devices in Windows will look alike.")));
+        assert_eq!((rig.fake.take_writes().len(), on_page(cx).len()), (0, 2));
+        act(cx, window, |w, cx| w.click("in-windows", cx));
+        assert_eq!(warning(cx), Some(format!("{both}.")));
+        assert_eq!(rename(&rig, cx, window, "Game"), "Renamed in Voicemeeter.");
+        assert_eq!(on_page(cx).len(), 3);
+
+        // It goes when the others get another name, also in Voicemeeter, and empty names are not equal.
+        rig.fake.put_text("Strip[1].Label", "");
+        rig.fake.put_text("Bus[0].Label", "");
+        advance(cx, 100);
+        assert_eq!((warning(cx), on_page(cx)), (None, vec![]));
     }
 
     #[gpui_kit::test]

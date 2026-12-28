@@ -344,6 +344,11 @@ on the whole page.
   the original name of its Windows device. If the user chose to rename in Voicemeeter only, the Windows
   device is left alone.
 
+- **FR-022a**: Two strips or buses MAY have the same name, also if only the case of letters differs. The user MUST be warned
+  while entering such a name, before it is applied, and told that their Windows devices will look alike unless the user
+  chose Voicemeeter only. While names are equal, also if that was done in Voicemeeter, the headings concerned MUST show a
+  sign that says which other ones have the name.
+
 **General words**
 
 - **FR-023**: The user MUST be able to replace the general words the application uses. The defaults MUST

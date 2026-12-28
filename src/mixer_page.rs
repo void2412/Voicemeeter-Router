@@ -332,13 +332,8 @@ impl MixerPage {
         .detach();
     }
 
-    /// "Strip 1" or the word the user chose instead.
     fn word(&self, line: Line, cx: &App) -> String {
-        let words = &self.settings.read(cx).words;
-        match line {
-            Line::Strip(i) => format!("{} {}", words.strip, i + 1),
-            Line::Bus(i) => format!("{} {}", words.bus, i + 1),
-        }
+        self.settings.read(cx).words.of(line)
     }
 
     /// The name set in Voicemeeter, or the position if there is none.
@@ -355,6 +350,9 @@ impl MixerPage {
         let name = SharedString::from(self.name(line, cx));
         let position = format!("{} · {}", self.word(line, cx), line.position());
         let right_click = cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open_properties(line, cx));
+        let mixer = self.mixer.read(cx);
+        let same = properties::same_name(line, &mixer.name(line), mixer, &self.settings.read(cx).words);
+        let same = same.map(SharedString::from);
         let key = cx.listener(move |this, event: &KeyDownEvent, window, cx| this.key_on_name(line, event, window, cx));
         div()
             .v_flex()
@@ -381,6 +379,17 @@ impl MixerPage {
                                 .child(div().w_full().min_w_0().truncate().font_semibold().child(name)),
                         ),
                     )
+                    .children(same.map(|text| {
+                        div()
+                            .id(("same-name", line.index()))
+                            .role(Role::Image)
+                            .aria_label(text.clone())
+                            .test_support()
+                            .flex_none()
+                            .px_1()
+                            .child(Icon::new(IconName::TriangleAlert).small().text_color(cx.theme().warning))
+                            .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    }))
                     .child(
                         Button::new(("effects", line.index()))
                             .ghost()
