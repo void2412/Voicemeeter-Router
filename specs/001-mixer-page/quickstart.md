@@ -59,6 +59,7 @@ afterwards, even if only some steps were run. Use a strip and bus that are not i
 | 8b | Start the application twice | The first one closes | FR-012b |
 | 9 | Right-click a virtual strip, rename it with "Keep all names in Windows the same as in Voicemeeter" checked | New name on the page, in Voicemeeter and in Windows sound settings within 5 seconds, no administrator prompt | SC-008 |
 | 10 | Clear that name | Position on the page, original name in Windows | FR-022 |
+| 10a | Type the name of another strip in the window of an unused one, then close the window without renaming. Give two strips the same name in Voicemeeter, then undo it | A warning while typing; a sign beside both names on the page, which goes away again | FR-022a |
 | 11 | Rename a strip in Voicemeeter, then its device in Windows, then a strip in Voicemeeter while the application is closed | Windows has the name from Voicemeeter within 5 seconds, the last time after opening the application | FR-021 |
 | 12 | Quit Voicemeeter, then start it | Message, then the grid returns by itself | FR-014 |
 | 13 | Change "Strip" to "Channel" and restart | The word is kept everywhere on the page | US5 |

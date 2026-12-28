@@ -530,6 +530,13 @@ impl Mixer {
         self.text(&format!("{}.Label", line.parameter()))
     }
 
+    /// The other strips and buses with this name, also if only the case of letters differs.
+    pub fn others_named(&self, line: Line, name: &str) -> Vec<Line> {
+        let name = name.trim().to_lowercase();
+        let same = |other: &Line| *other != line && self.name(*other).trim().to_lowercase() == name;
+        if name.is_empty() { Vec::new() } else { Line::all().filter(same).collect() }
+    }
+
     pub fn set_name(&mut self, line: Line, name: &str) {
         let parameter = format!("{}.Label", line.parameter());
         if self.connection == Connection::Connected && self.text(&parameter) != name {

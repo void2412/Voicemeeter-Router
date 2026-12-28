@@ -31,6 +31,14 @@ impl Default for Words {
 }
 
 impl Words {
+    /// "Strip 1" or the word the user chose instead.
+    pub fn of(&self, line: Line) -> String {
+        match line {
+            Line::Strip(i) => format!("{} {}", self.strip, i + 1),
+            Line::Bus(i) => format!("{} {}", self.bus, i + 1),
+        }
+    }
+
     /// Removes surrounding spaces; an empty word becomes the default.
     pub fn tidy(self) -> Self {
         let pick = |word: String, default: String| match word.trim() {

@@ -126,9 +126,9 @@ change made there appears within 1 second.
 
 ### Implementation for User Story 4
 
-- [ ] T029 [US4] Write renaming in `src/mixer.rs`: the `Virtual device.original name` table, pin mapping and wanted name from `data-model.md` and `contracts/external-interfaces.md`, with each Windows rename logged (depends on T019, T028)
-- [ ] T030 [US4] In `src/app.rs`, read Windows device names in the background reading from T012 and run renames there, so the window never waits for Windows (depends on T029 and the result of T009)
-- [ ] T031 [US4] Write renaming in `src/mixer_page.rs`: edit the name in the heading, the warning before the first Windows rename (by renaming or clearing) with the choice "both" or "Voicemeeter only" saved through `src/settings.rs`, the warning about equal names, following Voicemeeter's names, and errors (depends on T030)
+- [X] T029 [US4] Write renaming in `src/mixer.rs`: the `Virtual device.original name` table, pin mapping and wanted name from `data-model.md` and `contracts/external-interfaces.md`, with each Windows rename logged (depends on T019, T028)
+- [X] T030 [US4] In `src/app.rs`, read Windows device names in the background reading from T012 and run renames there, so the window never waits for Windows (depends on T029 and the result of T009)
+- [X] T031 [US4] Write renaming in `src/mixer_page.rs`: edit the name in the heading, the warning before the first Windows rename (by renaming or clearing) with the choice "both" or "Voicemeeter only" saved through `src/settings.rs`, the warning about equal names, following Voicemeeter's names, and errors (depends on T030)
 - [ ] T032 [US4] Write page tests in `src/mixer_page.rs`: rename, clear and apply by mouse and keyboard; the warning comes before the first Windows rename for each of the three, and only once; cancelling it, or failing to save the choice, changes nothing
 - [ ] T033 [US4] **ASK FIRST** Run steps 9, 10, 11 and 19 of `specs/001-mixer-page/quickstart.md`
 
