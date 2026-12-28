@@ -3,6 +3,7 @@
 
 use std::ffi::{CString, c_char, c_void};
 use std::path::PathBuf;
+use std::sync::RwLock;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
@@ -57,6 +58,9 @@ pub enum Stage {
 }
 
 pub trait Remote: Send + Sync {
+    /// When another program logs out, Voicemeeter accepts the writes of this one but ignores them. A new login
+    /// ends that. It takes a quarter of a second.
+    fn reconnect(&self) -> Result<(), Code>;
     /// Whether anything changed since the last call.
     fn dirty(&self) -> Result<bool, Code>;
     fn edition(&self) -> Result<i32, Code>;
@@ -80,6 +84,9 @@ type GetLevel = unsafe extern "system" fn(i32, i32, *mut f32) -> i32;
 type DeviceDesc = unsafe extern "system" fn(i32, *mut i32, *mut u16, *mut u16) -> i32;
 
 pub struct Dll {
+    /// Locked for writing while logged out, because `outputs` runs on another thread.
+    logged_in: RwLock<()>,
+    login: Plain,
     logout: Plain,
     dirty: Plain,
     edition: ReadLong,
@@ -98,8 +105,9 @@ impl Dll {
         unsafe {
             let dll = LoadLibraryExW(&HSTRING::from(path.as_path()), None, LOAD_WITH_ALTERED_SEARCH_PATH)
                 .map_err(|_| ConnectError::NotInstalled)?;
-            let login: Plain = function(dll, s!("VBVMR_Login"))?;
             let this = Self {
+                logged_in: RwLock::new(()),
+                login: function(dll, s!("VBVMR_Login"))?,
                 logout: function(dll, s!("VBVMR_Logout"))?,
                 dirty: function(dll, s!("VBVMR_IsParametersDirty"))?,
                 edition: function(dll, s!("VBVMR_GetVoicemeeterType"))?,
@@ -113,7 +121,7 @@ impl Dll {
             };
             // Without a login there is nothing to log out of, so `this` must not be dropped.
             let this = std::mem::ManuallyDrop::new(this);
-            match login() {
+            match (this.login)() {
                 code if code < 0 => Err(ConnectError::Refused(code)),
                 _ => Ok(std::mem::ManuallyDrop::into_inner(this)),
             }
@@ -169,6 +177,12 @@ fn ansi(parameter: &str) -> CString {
 }
 
 impl Remote for Dll {
+    fn reconnect(&self) -> Result<(), Code> {
+        let _logged_out = self.logged_in.write().unwrap();
+        unsafe { (self.logout)() };
+        check(unsafe { (self.login)() }).map(drop)
+    }
+
     fn dirty(&self) -> Result<bool, Code> {
         check(unsafe { (self.dirty)() }).map(|r| r != 0)
     }
@@ -204,6 +218,7 @@ impl Remote for Dll {
     }
 
     fn outputs(&self) -> Vec<Output> {
+        let _logged_in = self.logged_in.read().unwrap();
         let count = unsafe { (self.output_count)() };
         (0..count)
             .filter_map(|i| {
@@ -246,6 +261,11 @@ pub mod fake {
         pub refuse: HashSet<String>,
         /// Parameters whose writes are accepted but have no effect.
         pub ignore: HashSet<String>,
+        /// Another program has left: writes are accepted but have no effect until `reconnect`.
+        pub deaf: bool,
+        pub reconnects: usize,
+        /// Makes `reconnect` fail.
+        pub refuse_login: bool,
         /// Parameters that cannot be read.
         pub unreadable: HashSet<String>,
         pub longest_name: usize,
@@ -290,6 +310,9 @@ pub mod fake {
                 writes: Vec::new(),
                 refuse: HashSet::new(),
                 ignore: HashSet::new(),
+                deaf: false,
+                reconnects: 0,
+                refuse_login: false,
                 unreadable: HashSet::new(),
                 longest_name: usize::MAX,
                 dirty: true,
@@ -382,12 +405,24 @@ pub mod fake {
                 return Err(-1);
             }
             s.writes.push(format!("{parameter}={shown}"));
-            s.waiting.push((parameter.into(), value));
+            if !s.deaf {
+                s.waiting.push((parameter.into(), value));
+            }
             Ok(())
         }
     }
 
     impl Remote for Fake {
+        fn reconnect(&self) -> Result<(), Code> {
+            let mut s = self.state();
+            if s.refuse_login {
+                return Err(-1);
+            }
+            s.reconnects += 1;
+            s.deaf = false;
+            Ok(())
+        }
+
         fn dirty(&self) -> Result<bool, Code> {
             let mut s = self.state();
             if s.online { Ok(std::mem::take(&mut s.dirty)) } else { Err(-2) }

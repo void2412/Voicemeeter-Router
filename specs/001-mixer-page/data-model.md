@@ -86,6 +86,8 @@ What the user asked for and Voicemeeter has not confirmed yet. At most one for e
 | Name | Equal, or the beginning of the written name, because Voicemeeter may shorten it. An empty result only matches an empty name. A result that equals the old name only matches at the time limit, because it may be out of date | 500 ms |
 | Output device | Same device name and kind, or an empty name for none | 5 seconds, because Voicemeeter must open the device |
 
+- When a time limit passes for the first time, the application logs in to Voicemeeter again and writes every pending
+  change once more, starting from the reported value. Only the second time is an error.
 - Losing the connection removes all pending changes without writing them.
 
 ## Connection
