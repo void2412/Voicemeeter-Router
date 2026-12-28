@@ -56,6 +56,12 @@ impl Line {
         }
     }
 
+    /// The virtual device of Voicemeeter that belongs to it. A strip and a bus share one.
+    pub fn vaio(self) -> usize {
+        let (Self::Strip(i) | Self::Bus(i)) = self;
+        i
+    }
+
     pub fn position(self) -> &'static str {
         match self {
             Self::Strip(i) => STRIPS[i],
@@ -124,6 +130,8 @@ pub struct Mixer {
     devices: BTreeMap<usize, NewDevice>,
     /// Voicemeeter ignored a change, so it may ignore all of them until the next login.
     reconnect: bool,
+    /// Something else works with Voicemeeter, see `pause`.
+    paused: bool,
     errors: Vec<String>,
     /// Off cells shown as muted, as (strip, bus).
     // shortcut: forgotten when the application closes, store them in the settings if that annoys users
@@ -228,6 +236,7 @@ impl Mixer {
             names: BTreeMap::new(),
             devices: BTreeMap::new(),
             reconnect: false,
+            paused: false,
             errors: Vec::new(),
             muted: HashSet::new(),
             faders: Faders::default(),
@@ -241,6 +250,9 @@ impl Mixer {
     /// Call every 20 ms. Returns whether there is something new to show.
     pub fn step(&mut self, now: Instant) -> bool {
         let Some(remote) = self.remote.clone() else { return false };
+        if self.paused {
+            return false;
+        }
         let before = self.connection;
         if self.reconnect {
             if let Err(code) = remote.reconnect() {
@@ -282,6 +294,26 @@ impl Mixer {
             self.muted = muted;
         }
         self.connection != before || finished || (read && self.connection == Connection::Connected)
+    }
+
+    /// Reads and writes nothing until `resume`, as if Voicemeeter were not running. For its restart: until its settings
+    /// are back, the page must not show other ones or change them. `None` if there is no connection.
+    pub fn pause(&mut self) -> Option<Arc<dyn Remote>> {
+        if self.connection != Connection::Connected {
+            return None;
+        }
+        self.paused = true;
+        self.connection = Connection::Disconnected;
+        self.forget();
+        self.remote.clone()
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     /// Without a connection there is nothing to wait for.

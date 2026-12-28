@@ -265,6 +265,18 @@ on the whole page.
   and the default format (bit depth and sample rate) of its Voicemeeter device in Windows. The window MUST offer
   only formats the device supports, MUST read them only when it opens, and MUST change the format only when the
   user applies it.
+- **FR-008k**: A format applied in that window MUST be saved, also if it is the one already in use. When the device has
+  another format later, whatever changed it and also if that happened while the application was closed, the application
+  MUST set the saved one again. It MUST NOT do this for a format the user never applied, or while Voicemeeter is not
+  running. A refusal MUST be reported once and not tried repeatedly.
+- **FR-008l**: The window MUST have a button "Show VAIO Control Panel" that opens the control panel of Voicemeeter's
+  driver at the device of that strip or bus, as Voicemeeter does.
+- **FR-008m**: The window MUST show the buffer of the strip's or bus's virtual device and offer Voicemeeter's sizes for it. It
+  MUST say that a strip and a bus share it and that a change restarts Voicemeeter. A change happens only when the user
+  applies it and MUST be saved. After the restart, all settings of Voicemeeter MUST be the same as before; until then the
+  page MUST NOT show or change any. If they cannot be brought back, the user MUST be told where the backup is.
+- **FR-008n**: If Voicemeeter has another buffer than the one saved here, the application MUST say so when it opens and in
+  the window. It MUST NOT restart Voicemeeter by itself.
 - **FR-008d**: Each strip and bus heading MUST show the bit depth and sample rate of its Voicemeeter device in
   Windows, and follow a change within 1 second.
 - **FR-008e**: Each strip, bus and cell that is on MUST show how loud it is, after its fader, at least 20 times a
@@ -286,7 +298,7 @@ on the whole page.
   state.
 - **FR-012**: The application MUST NOT change anything in Voicemeeter or Windows except as a direct
   result of a user action. Opening or closing the application changes nothing, except for Windows names that
-  have to follow Voicemeeter (FR-021) and the VAIO extensions (FR-012a).
+  have to follow Voicemeeter (FR-021), saved formats (FR-008k) and the VAIO extensions (FR-012a).
 - **FR-012a**: While the application is open, the VAIO extension of Hardware In 1-5 and A1-A5 MUST be on, because
   routing through their Windows devices needs it (user, 2026-12-29). One that is off when the application opens or
   is switched off later MUST be switched on within 1 second, without extra polling. If Voicemeeter does not accept

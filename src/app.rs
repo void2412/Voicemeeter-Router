@@ -4,7 +4,7 @@ use crate::device_names::{self, DeviceNames, VirtualDevice, original_name};
 use crate::mixer::{Connection, Mixer};
 use crate::mixer_page::{Meters, MixerPage};
 use crate::remote::{ConnectError, Remote};
-use crate::settings::{Settings, WindowsRename};
+use crate::settings::{SavedFormat, Settings, WindowsRename};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollbarMode;
@@ -24,7 +24,7 @@ const STEP: Duration = Duration::from_millis(20);
 const SLOW: Duration = Duration::from_millis(50);
 /// Windows reports one change several times; wait for the rest before reading.
 const SETTLE: Duration = Duration::from_millis(200);
-/// A name must stay the same for this long before Windows gets it.
+/// A name or format must stay the same for this long before the one in Windows is replaced.
 const SYNC: Duration = Duration::from_secs(1);
 
 /// Dark, with the greys and the red of Wave Link's mixer.
@@ -89,7 +89,17 @@ impl Shell {
         .detach();
 
         if let Some(devices) = devices.clone() {
-            Self::keep_names_equal(devices, window, cx);
+            Self::tell_other_buffers(&*devices, &settings, window, cx);
+            let names = devices.clone();
+            Self::keep(window, cx, Self::outdated_names, move |(device, name): &(VirtualDevice, String)| {
+                let reason = device_names::rename(&*names, device, name).err()?;
+                Some(format!("Windows refused the name \"{name}\": {reason}"))
+            });
+            Self::keep(window, cx, Self::outdated_formats, move |(device, wanted): &(VirtualDevice, SavedFormat)| {
+                let reason = device_names::restore_format(&*devices, device, *wanted).err()?;
+                let SavedFormat { bits, rate } = wanted;
+                Some(format!("\"{}\" cannot be set to {bits} bit, {rate} Hz again: {reason}", device.name))
+            });
         }
         if let (Ok(remote), Some(devices)) = (remote, devices) {
             cx.spawn(async move |this, cx| {
@@ -130,6 +140,33 @@ impl Shell {
         Self { mixer, settings, page, meters, devices: Vec::new(), visible: window.is_visible(), accelerated }
     }
 
+    /// Voicemeeter has to be restarted for a buffer, so that is left to the user.
+    fn tell_other_buffers(
+        devices: &dyn DeviceNames,
+        settings: &Entity<Settings>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = settings.read(cx);
+        let others = (0..8).filter_map(|vaio| {
+            let (saved, now) = (settings.buffer(vaio)?, devices.buffer(vaio).ok()?);
+            let strip = &settings.words.strip;
+            (saved != now).then(|| format!("{strip} {}: {now} samples, but {saved} are saved here.", vaio + 1))
+        });
+        let others: Vec<_> = others.collect();
+        if others.is_empty() {
+            return;
+        }
+        let text = format!(
+            "Voicemeeter uses other VAIO buffers:\n{}\nRight-click the name to change that.",
+            others.join("\n")
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            this.update_in(cx, |_, window, cx| window.push_notification(Notification::warning(text), cx)).ok();
+        })
+        .detach();
+    }
+
     /// The devices whose name in Windows is not the one in Voicemeeter, with the name they should have.
     fn outdated_names(&self, cx: &App) -> Vec<(VirtualDevice, String)> {
         let mixer = self.mixer.read(cx);
@@ -144,25 +181,41 @@ impl Shell {
         devices.map(|device| (device.clone(), wanted(device))).filter(|(device, name)| device.name != *name).collect()
     }
 
-    /// Windows follows Voicemeeter, also after both were changed while the application was closed.
-    fn keep_names_equal(devices: Arc<dyn DeviceNames>, window: &Window, cx: &mut Context<Self>) {
+    /// The devices whose format is not the one the user chose in this application, with that one.
+    fn outdated_formats(&self, cx: &App) -> Vec<(VirtualDevice, SavedFormat)> {
+        if self.mixer.read(cx).connection() != Connection::Connected {
+            return Vec::new();
+        }
+        let settings = self.settings.read(cx);
+        let differs = |device: &VirtualDevice| {
+            let (wanted, now) = (settings.format(device.pin)?, device.format?);
+            ((now.bits, now.rate) != (wanted.bits, wanted.rate)).then(|| (device.clone(), wanted))
+        };
+        self.devices.iter().filter_map(differs).collect()
+    }
+
+    /// Corrects what is `outdated` in Windows, also if that happened while the application was closed.
+    /// `correct` runs in the background and returns what went wrong.
+    fn keep<T: Clone + PartialEq + Send + 'static>(
+        window: &Window,
+        cx: &mut Context<Self>,
+        outdated: fn(&Self, &App) -> Vec<T>,
+        correct: impl Fn(&T) -> Option<String> + Send + Sync + 'static,
+    ) {
+        let correct = Arc::new(correct);
         cx.spawn_in(window, async move |this, cx| {
             let (mut before, mut tried) = (Vec::new(), Vec::new());
             loop {
                 cx.background_executor().timer(SYNC).await;
-                let Ok(outdated) = this.read_with(cx, |this, cx| this.outdated_names(cx)) else { break };
-                // Once is enough: Windows may refuse a name or store it differently.
-                tried.retain(|rename| outdated.contains(rename));
-                let due = |rename: &&(VirtualDevice, String)| before.contains(*rename) && !tried.contains(*rename);
-                let due: Vec<_> = outdated.iter().filter(due).cloned().collect();
+                let Ok(outdated) = this.read_with(cx, outdated) else { break };
+                // Once is enough: Windows may refuse a value or store it differently.
+                tried.retain(|item| outdated.contains(item));
+                let due: Vec<T> =
+                    outdated.iter().filter(|item| before.contains(*item) && !tried.contains(*item)).cloned().collect();
                 tried.extend(due.iter().cloned());
                 before = outdated;
-                let devices = devices.clone();
-                let rename = move |(device, name): (VirtualDevice, String)| {
-                    let reason = device_names::rename(&*devices, &device, &name).err()?;
-                    Some(format!("Windows refused the name \"{name}\": {reason}"))
-                };
-                let work = async move { due.into_iter().filter_map(rename).collect::<Vec<_>>() };
+                let correct = correct.clone();
+                let work = async move { due.iter().filter_map(|item| correct(item)).collect::<Vec<_>>() };
                 let refused = cx.background_executor().spawn(work).await;
                 if !refused.is_empty() {
                     let error = Notification::error(refused.join("\n"));
@@ -445,6 +498,54 @@ pub mod tests {
         assert_eq!(take(&devices), [""; 0]);
         assert_eq!(fake.take_writes(), [""; 0]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn chosen_formats_are_set_again(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("vmr-formats-{}.toml", std::process::id()));
+        let mut settings = Settings::load(&path).unwrap();
+        let chosen = SavedFormat { bits: 16, rate: 44100 };
+        // The second one is not among the formats of the device.
+        let impossible = SavedFormat { bits: 32, rate: 8000 };
+        settings.set_format(Line::Strip(5), chosen);
+        settings.set_format(Line::Bus(2), impossible);
+        let fake = Arc::new(Fake::potato());
+        fake.state().online = false;
+        let devices = Arc::new(FakeDevices::new(original_name));
+        let window = open_with(cx, fake.clone(), devices.clone(), settings, 1500., 900.);
+        let take = || std::mem::take(&mut *devices.format_changes.lock().unwrap());
+        advance(cx, 3000);
+        assert_eq!(take(), [""; 0], "changed without Voicemeeter");
+        fake.state().online = true;
+        advance(cx, 3000);
+        assert_eq!(take(), ["Strip(5)=2 channels, 16 bit, 44100 Hz (CD Quality)"]);
+        // The impossible one is reported once and not tried again.
+        advance(cx, 3000);
+        assert_eq!(devices.format_reads.lock().unwrap().iter().filter(|id| *id == "Bus(2)").count(), 1);
+        let shown = cx.update_window(window, |_, window, cx| window.notifications(cx).len()).unwrap();
+        assert_eq!(shown, 1);
+        // Something else changes a chosen format and one that was never chosen.
+        for id in ["Strip(5)", "Strip(6)"] {
+            let other = devices.formats(id).unwrap().available[1];
+            devices.set_format(id, &other).unwrap();
+        }
+        take();
+        advance(cx, 3000);
+        assert_eq!(take(), ["Strip(5)=2 channels, 16 bit, 44100 Hz (CD Quality)"]);
+    }
+
+    #[gpui_kit::test]
+    fn another_buffer_than_the_saved_one_is_told_but_not_changed(cx: &mut TestAppContext) {
+        for (now, expected) in [(6144, 1), (3072, 0)] {
+            let mut settings = Settings::default();
+            settings.set_buffer(5, 3072);
+            let (fake, devices) = (Arc::new(Fake::potato()), Arc::new(FakeDevices::new(original_name)));
+            devices.buffers.lock().unwrap()[5] = now;
+            let window = open_with(cx, fake.clone(), devices.clone(), settings, 1500., 900.);
+            let shown = cx.update_window(window, |_, window, cx| window.notifications(cx).len()).unwrap();
+            assert_eq!(shown, expected);
+            assert_eq!((devices.buffer(5), fake.take_writes()), (Ok(now), vec![]));
+        }
     }
 
     #[gpui_kit::test]

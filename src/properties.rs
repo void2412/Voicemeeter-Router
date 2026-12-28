@@ -1,8 +1,9 @@
 //! The window with the properties of one strip or bus: its name and its Windows format.
 
-use crate::device_names::{self, DeviceNames, Format, Formats, VirtualDevice, original_name, place};
+use crate::buffers::{self, CHOICES, RECOMMENDED};
+use crate::device_names::{self, DeviceNames, Format, Formats, VirtualDevice, original_name};
 use crate::mixer::{Connection, Line, Mixer, is_name_accepted};
-use crate::settings::{Settings, WindowsRename};
+use crate::settings::{SavedFormat, Settings, WindowsRename};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -30,6 +31,11 @@ pub struct Properties {
     device: Option<VirtualDevice>,
     formats: Option<Formats>,
     choices: Entity<Choices>,
+    /// The buffer Voicemeeter has saved, in samples.
+    buffer: Option<u32>,
+    /// What `buffer_choices` offers.
+    buffers: Vec<u32>,
+    buffer_choices: Entity<Choices>,
     busy: bool,
     /// How the last action went.
     result: Option<Result<String, String>>,
@@ -79,8 +85,40 @@ impl Properties {
             })
             .detach();
         }
+        let buffer = devices.as_ref().and_then(|devices| {
+            let read = devices.buffer(line.vaio());
+            read.inspect_err(|e| log::error!("the buffer of VAIO {} cannot be read: {e}", line.vaio() + 1)).ok()
+        });
+        let mut buffers = CHOICES.to_vec();
+        buffers.extend(buffer.filter(|buffer| !CHOICES.contains(buffer)));
+        buffers.sort();
+        let titles = buffers.iter().map(|samples| {
+            let note = if *samples == RECOMMENDED { " (recommended)" } else { "" };
+            format!("{samples} samples{note}").into()
+        });
+        // The saved one, so that one click brings it back.
+        let wanted = settings.read(cx).buffer(line.vaio()).or(buffer);
+        let selected = buffers.iter().position(|samples| Some(*samples) == wanted).map(IndexPath::new);
+        let titles = SearchableVec::new(titles.collect::<Vec<SharedString>>());
+        let buffer_choices = cx.new(|cx| SelectState::new(titles, selected, window, cx));
+
         let result = devices.is_none().then(|| Err("The audio devices of Windows cannot be read.".into()));
-        Self { line, title, mixer, settings, devices, name, device: None, formats: None, choices, busy: false, result }
+        Self {
+            line,
+            title,
+            mixer,
+            settings,
+            devices,
+            name,
+            device: None,
+            formats: None,
+            choices,
+            buffer,
+            buffers,
+            buffer_choices,
+            busy: false,
+            result,
+        }
     }
 
     fn show(&mut self, found: Result<(VirtualDevice, Formats), String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -189,21 +227,96 @@ impl Properties {
         else {
             return;
         };
-        let (old, place) = (formats.current, place(self.line));
+        let (old, settings) = (formats.current, self.settings.clone());
         self.busy = true;
         cx.notify();
+        // Saved even if this window is closed meanwhile.
         cx.spawn(async move |this, cx| {
-            let done = cx.background_executor().spawn(async move { devices.set_format(&device.id, &new) }).await;
-            match &done {
-                Ok(()) => log::info!("Windows {place} format: {old} → {new}"),
-                Err(e) => log::error!("Windows {place} format: {old} → {new} failed ({e})"),
-            }
+            let line = device.pin;
+            let set = async move {
+                if new == old { Ok(()) } else { device_names::set_format_logged(&*devices, &device, &old, &new) }
+            };
+            let done = cx.background_executor().spawn(set).await;
+            let result = match &done {
+                Ok(()) => {
+                    let chosen = SavedFormat { bits: new.bits, rate: new.rate };
+                    let saved = settings.update(cx, |settings, _| settings.change(|s| s.set_format(line, chosen)));
+                    let saved = saved.map(|()| "The format is set and saved.".into());
+                    saved.map_err(|e| format!("The format is set, but cannot be saved: {e}"))
+                }
+                Err(e) => Err(format!("Windows refused the format: {e}")),
+            };
             this.update(cx, |this, cx| {
                 if let (Ok(()), Some(formats)) = (&done, &mut this.formats) {
                     formats.current = new;
                 }
-                let result = done.map(|()| "The format was changed.".into());
-                this.finish(result.map_err(|e| format!("Windows refused the format: {e}")), cx);
+                this.finish(result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn chosen_buffer(&self, cx: &App) -> Option<u32> {
+        self.buffers.get(self.buffer_choices.read(cx).selected_index(cx)?.row).copied()
+    }
+
+    /// Restarts Voicemeeter, unless it has this buffer already.
+    fn apply_buffer(&mut self, cx: &mut Context<Self>) {
+        let (Some(devices), Some(samples)) = (self.devices.clone(), self.chosen_buffer(cx)) else { return };
+        let (vaio, mixer, settings) = (self.line.vaio(), self.mixer.clone(), self.settings.clone());
+        // Another window, or Voicemeeter's own menu, may have changed it since this one was opened.
+        let needed = devices.buffer(vaio) != Ok(samples);
+        let remote = if needed {
+            let paused = mixer.update(cx, |mixer, cx| {
+                cx.notify();
+                mixer.pause()
+            });
+            let Some(remote) = paused else { return self.finish(Err("Voicemeeter is not running.".into()), cx) };
+            Some(remote)
+        } else {
+            None
+        };
+        self.busy = true;
+        self.result = None;
+        cx.notify();
+        // Goes on even if this window is closed meanwhile.
+        cx.spawn(async move |this, cx| {
+            let mut result = Ok(());
+            if let Some(remote) = remote {
+                let folder = settings.read_with(cx, |settings, _| settings.folder().to_owned());
+                let change = async move { buffers::change(&*remote, &*devices, vaio, samples, &folder) };
+                result = cx.background_executor().spawn(change).await;
+                mixer.update(cx, |mixer, cx| {
+                    mixer.resume();
+                    cx.notify();
+                });
+            }
+            let result = result.and_then(|()| {
+                let saved = settings.update(cx, |settings, _| settings.change(|s| s.set_buffer(vaio, samples)));
+                saved.map_err(|e| format!("The buffer is set, but cannot be saved: {e}"))
+            });
+            if let Err(e) = &result {
+                log::error!("changing the buffer of VAIO {}: {e}", vaio + 1);
+            }
+            this.update(cx, |this, cx| {
+                this.buffer = this.devices.as_ref().and_then(|devices| devices.buffer(vaio).ok());
+                this.finish(result.map(|()| "The buffer is set and saved.".into()), cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_panel(&mut self, cx: &mut Context<Self>) {
+        let Some(devices) = self.devices.clone() else { return };
+        let line = self.line;
+        cx.spawn(async move |this, cx| {
+            let opened = cx.background_executor().spawn(async move { devices.show_panel(line) }).await;
+            let result = opened.err().map(|e| Err(format!("The VAIO Control Panel does not open: {e}")));
+            this.update(cx, |this, cx| {
+                this.result = result;
+                cx.notify();
             })
             .ok();
         })
@@ -216,7 +329,11 @@ impl Render for Properties {
         let grey = cx.theme().muted_foreground;
         let note = move |text: String| div().text_xs().text_color(grey).child(text);
         let kind = if matches!(self.line, Line::Strip(_)) { "playback" } else { "recording" };
-        let changed = self.formats.as_ref().is_some_and(|f| self.chosen(cx).is_some_and(|new| new != f.current));
+        let saved = self.settings.read(cx).format(self.line);
+        // Also the format in use can be chosen, so that it is kept.
+        let changed = self.formats.as_ref().zip(self.chosen(cx)).is_some_and(|(formats, new)| {
+            new != formats.current || saved != Some(SavedFormat { bits: new.bits, rate: new.rate })
+        });
         let name = div()
             .v_flex()
             .gap_2()
@@ -259,6 +376,55 @@ impl Render for Properties {
                         ),
                 )
                 .child(note(format!("Of the Windows {kind} device \"{}\".", device.name)))
+                .child(note(match saved {
+                    Some(_) => "Saved. The app sets it again if something else changes it.".into(),
+                    None => "Click Apply to keep it, even if something else changes it.".into(),
+                }))
+        });
+        let saved = self.settings.read(cx).buffer(self.line.vaio());
+        let chosen = self.chosen_buffer(cx);
+        let changed = chosen.is_some() && (chosen != self.buffer || chosen != saved);
+        let restarts = chosen != self.buffer;
+        let buffer = self.buffer.map(|now| {
+            let word = &self.settings.read(cx).words;
+            let vaio = self.line.vaio();
+            let shared = format!("{} {} and {} {}", word.strip, vaio + 1, word.bus, Line::Bus(vaio).position());
+            div()
+                .v_flex()
+                .gap_2()
+                .child(div().font_semibold().child("VAIO buffer"))
+                .child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(Select::new(&self.buffer_choices).id("buffer")))
+                        .child(
+                            Button::new("apply-buffer")
+                                .primary()
+                                .label(if restarts { "Apply and restart" } else { "Apply" })
+                                .disabled(self.busy || !changed)
+                                .on_click(cx.listener(|this, _, _, cx| this.apply_buffer(cx))),
+                        ),
+                )
+                .children(saved.filter(|saved| *saved != now).map(|saved| {
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .child(format!("Voicemeeter uses {now} samples, but {saved} are saved here."))
+                }))
+                .child(note(format!(
+                    "Used by {shared}. Less means less delay, but too little makes the sound crackle."
+                )))
+                .child(note(
+                    "A change closes Voicemeeter and opens it again with the same settings. \
+                     There is no sound for about 10 seconds."
+                        .into(),
+                ))
+        });
+        let panel = self.devices.is_some().then(|| {
+            Button::new("show-panel")
+                .label("Show VAIO Control Panel")
+                .on_click(cx.listener(|this, _, _, cx| this.show_panel(cx)))
         });
         let result = self.result.clone().map(|result| {
             let failed = result.is_err();
@@ -278,7 +444,21 @@ impl Render for Properties {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(TitleBar::new().child(self.title.clone()))
-            .child(div().v_flex().flex_1().min_h_0().p_4().gap_6().child(name).children(format).children(result))
+            .child(
+                div()
+                    .id("content")
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .gap_6()
+                    .child(name)
+                    .children(format)
+                    .children(buffer)
+                    .children(panel)
+                    .children(result),
+            )
     }
 }
 
@@ -303,6 +483,7 @@ mod tests {
             let folder = std::env::temp_dir().join(format!("voicemeeter-router-{test}-{}", std::process::id()));
             let settings = Settings::load(&folder.join("settings.toml")).unwrap();
             let (fake, devices) = (Arc::new(Fake::potato()), Arc::new(FakeDevices::new(original_name)));
+            *devices.voicemeeter.lock().unwrap() = Some(fake.clone());
             let main = open_with(cx, fake.clone(), devices.clone(), settings, 1900., 1000.);
             Self { fake, devices, main, folder }
         }
@@ -417,13 +598,89 @@ mod tests {
         assert!(rig.devices.format_changes.lock().unwrap().is_empty(), "choosing alone changes nothing");
         act(cx, window, |w, cx| w.click("apply-format", cx));
         advance(cx, 100);
-        assert_eq!(result(cx, window), "The format was changed.");
+        assert_eq!(result(cx, window), "The format is set and saved.");
+        let saved = || Settings::load(&rig.folder.join("settings.toml")).unwrap();
+        assert_eq!(saved().format(Line::Bus(1)), Some(SavedFormat { bits: 24, rate: 44100 }));
         advance(cx, 400);
         let heading = act(cx, rig.main, |w, _| w.find(("heading-format", 9usize)).label().unwrap().to_owned());
         assert_eq!(heading, "24 bit, 44100 Hz");
         let changes = rig.devices.format_changes.lock().unwrap().clone();
         assert_eq!(changes, ["Bus(1)=2 channels, 24 bit, 44100 Hz (Studio Quality)"]);
         assert_eq!(rig.fake.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn the_format_in_use_can_be_kept(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "keep");
+        let window = rig.open(cx, Line::Strip(0));
+        act(cx, window, |w, cx| w.click("apply-format", cx));
+        advance(cx, 100);
+        assert_eq!(result(cx, window), "The format is set and saved.");
+        assert!(rig.devices.format_changes.lock().unwrap().is_empty());
+        let settings = Settings::load(&rig.folder.join("settings.toml")).unwrap();
+        assert_eq!(settings.format(Line::Strip(0)), Some(SavedFormat { bits: 24, rate: 48000 }));
+    }
+
+    #[gpui_kit::test]
+    fn a_buffer_is_changed_with_a_restart_and_saved(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "buffer");
+        rig.fake.put_text("Strip[0].Label", "Mic");
+        advance(cx, 100);
+        let window = rig.open(cx, Line::Bus(5));
+        act(cx, window, |w, cx| {
+            assert_eq!(w.find("buffer").value(), Some("7168 samples (recommended)"));
+            w.within("buffer").click("input", cx);
+        });
+        act(cx, window, |w, cx| w.press("up", cx));
+        act(cx, window, |w, cx| w.press("enter", cx));
+        advance(cx, 100);
+        assert!(rig.fake.take_writes().is_empty(), "choosing alone changes nothing");
+        act(cx, window, |w, cx| w.click("apply-buffer", cx));
+        advance(cx, 3000);
+        assert_eq!(result(cx, window), "The buffer is set and saved.");
+        assert_eq!(rig.devices.buffer(5), Ok(6144));
+        let saved = Settings::load(&rig.folder.join("settings.toml")).unwrap();
+        assert_eq!(saved.buffer(5), Some(6144));
+        // The settings Voicemeeter started with were neither shown nor passed on to Windows.
+        assert_eq!(rig.fake.text("Strip[0].Label"), "Mic");
+        assert!(rig.devices.renames.lock().unwrap().iter().all(|rename| !rename.contains("Old")));
+        assert!(rig.fake.take_writes().iter().all(|write| write.starts_with("Command.")));
+        act(cx, rig.main, |w, _| assert!(w.try_find("message").is_none(), "the page must return"));
+
+        // The same buffer again needs no restart, and without Voicemeeter there is nothing to restart.
+        rig.devices.buffers.lock().unwrap()[0] = 3072;
+        let window = rig.open(cx, Line::Strip(0));
+        act(cx, window, |w, cx| w.click("apply-buffer", cx));
+        advance(cx, 100);
+        assert_eq!(result(cx, window), "The buffer is set and saved.");
+        assert!(rig.fake.take_writes().is_empty());
+        let window = rig.open(cx, Line::Strip(1));
+        act(cx, window, |w, cx| w.within("buffer").click("input", cx));
+        act(cx, window, |w, cx| w.press("up", cx));
+        act(cx, window, |w, cx| w.press("enter", cx));
+        rig.fake.state().online = false;
+        advance(cx, 100);
+        act(cx, window, |w, cx| w.click("apply-buffer", cx));
+        advance(cx, 100);
+        assert_eq!(result(cx, window), "Voicemeeter is not running.");
+        assert_eq!(rig.devices.buffer(1), Ok(7168));
+    }
+
+    #[gpui_kit::test]
+    fn the_control_panel_opens_at_the_strip_or_bus(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "panel");
+        for line in [Line::Strip(4), Line::Bus(7)] {
+            let window = rig.open(cx, line);
+            act(cx, window, |w, cx| w.click("show-panel", cx));
+            advance(cx, 100);
+            assert!(act(cx, window, |w, _| w.try_find("result").is_none()));
+        }
+        assert_eq!(*rig.devices.panels.lock().unwrap(), [Line::Strip(4), Line::Bus(7)]);
+        *rig.devices.refuse.lock().unwrap() = Some("not installed".into());
+        let window = rig.open(cx, Line::Bus(0));
+        act(cx, window, |w, cx| w.click("show-panel", cx));
+        advance(cx, 100);
+        assert!(result(cx, window).contains("not installed"));
     }
 
     #[gpui_kit::test]

@@ -1,7 +1,9 @@
 //! Names of Voicemeeter's virtual devices in Windows: the interface, Windows and a fake for tests.
 //! This is the only file that uses undocumented parts of Windows (see plan.md, Complexity Tracking).
 
+use crate::buffers;
 use crate::mixer::Line;
+use crate::settings::SavedFormat;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_DeviceDesc;
@@ -53,6 +55,33 @@ pub fn rename(devices: &dyn DeviceNames, device: &VirtualDevice, name: &str) -> 
     done
 }
 
+/// Sets a device to a bit depth and sample rate and logs it. The rest of its format stays.
+pub fn restore_format(
+    devices: &dyn DeviceNames,
+    device: &VirtualDevice,
+    wanted: SavedFormat,
+) -> std::result::Result<(), String> {
+    let formats = devices.formats(&device.id)?;
+    let same = |f: &&Format| (f.bits, f.rate) == (wanted.bits, wanted.rate);
+    let new = formats.available.iter().find(same).ok_or("the device does not support it")?;
+    set_format_logged(devices, device, &formats.current, new)
+}
+
+pub fn set_format_logged(
+    devices: &dyn DeviceNames,
+    device: &VirtualDevice,
+    old: &Format,
+    new: &Format,
+) -> std::result::Result<(), String> {
+    let place = place(device.pin);
+    let done = devices.set_format(&device.id, new);
+    match &done {
+        Ok(()) => log::info!("Windows {place} format: {old} → {new}"),
+        Err(e) => log::error!("Windows {place} format: {old} → {new} failed ({e})"),
+    }
+    done
+}
+
 pub fn original_name(line: Line) -> String {
     match line {
         Line::Strip(5) => "Voicemeeter Input".into(),
@@ -100,6 +129,16 @@ pub trait DeviceNames: Send + Sync {
     fn rename(&self, id: &str, name: &str) -> std::result::Result<(), String>;
     fn formats(&self, id: &str) -> std::result::Result<Formats, String>;
     fn set_format(&self, id: &str, format: &Format) -> std::result::Result<(), String>;
+    /// Opens the control panel of Voicemeeter's driver at the device of a strip or bus.
+    fn show_panel(&self, line: Line) -> std::result::Result<(), String>;
+    /// The buffer Voicemeeter has saved for a virtual device, in samples.
+    fn buffer(&self, vaio: usize) -> std::result::Result<u32, String>;
+    /// Only while Voicemeeter is closed, see `buffers::change`.
+    fn set_buffer(&self, vaio: usize, samples: u32) -> std::result::Result<(), String>;
+    /// Whether Voicemeeter runs.
+    fn is_running(&self) -> bool;
+    /// Starts Voicemeeter.
+    fn start(&self) -> std::result::Result<(), String>;
     /// Set to true whenever an audio device, its name or its format changed. Starts as true.
     fn changed(&self) -> &AtomicBool;
 }
@@ -173,6 +212,33 @@ impl DeviceNames for Windows {
 
     fn set_format(&self, id: &str, format: &Format) -> std::result::Result<(), String> {
         set_format(id, format).map_err(|e| e.message())
+    }
+
+    fn show_panel(&self, line: Line) -> std::result::Result<(), String> {
+        let file = "VBVoicemeeterVAIO_ControlPanel.exe";
+        let panel = crate::remote::installed(file).ok_or(format!("{file} is not installed"))?;
+        // Voicemeeter starts the panel the same way. It counts from 0.
+        std::process::Command::new(panel)
+            .arg(format!("-io{}", line.vaio()))
+            .spawn()
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    fn buffer(&self, vaio: usize) -> std::result::Result<u32, String> {
+        buffers::read(vaio)
+    }
+
+    fn set_buffer(&self, vaio: usize, samples: u32) -> std::result::Result<(), String> {
+        buffers::write(vaio, samples)
+    }
+
+    fn is_running(&self) -> bool {
+        buffers::is_running()
+    }
+
+    fn start(&self) -> std::result::Result<(), String> {
+        buffers::start()
     }
 
     fn changed(&self) -> &AtomicBool {
@@ -355,6 +421,11 @@ pub mod fake {
         pub format_reads: Mutex<Vec<String>>,
         /// Every successful change of a format, as `id=format`.
         pub format_changes: Mutex<Vec<String>>,
+        /// The strip or bus of each opened control panel.
+        pub panels: Mutex<Vec<Line>>,
+        pub buffers: Mutex<[u32; 8]>,
+        /// What `is_running` and `start` are about.
+        pub voicemeeter: Mutex<Option<Arc<crate::remote::fake::Fake>>>,
         pub changed: AtomicBool,
     }
 
@@ -380,6 +451,9 @@ pub mod fake {
                 renames: Mutex::default(),
                 format_reads: Mutex::default(),
                 format_changes: Mutex::default(),
+                panels: Mutex::default(),
+                buffers: Mutex::new([buffers::RECOMMENDED; 8]),
+                voicemeeter: Mutex::default(),
                 changed: AtomicBool::new(true),
             }
         }
@@ -417,6 +491,36 @@ pub mod fake {
             devices.iter_mut().find(|d| d.id == id).ok_or("no such device")?.format = Some(*format);
             self.format_changes.lock().unwrap().push(format!("{id}={format}"));
             self.changed.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn show_panel(&self, line: Line) -> std::result::Result<(), String> {
+            if let Some(reason) = self.refuse.lock().unwrap().clone() {
+                return Err(reason);
+            }
+            self.panels.lock().unwrap().push(line);
+            Ok(())
+        }
+
+        fn buffer(&self, vaio: usize) -> std::result::Result<u32, String> {
+            Ok(self.buffers.lock().unwrap()[vaio])
+        }
+
+        fn set_buffer(&self, vaio: usize, samples: u32) -> std::result::Result<(), String> {
+            if let Some(reason) = self.refuse.lock().unwrap().clone() {
+                return Err(reason);
+            }
+            assert!(!self.is_running(), "Voicemeeter would overlook it");
+            self.buffers.lock().unwrap()[vaio] = samples;
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            self.voicemeeter.lock().unwrap().as_ref().is_some_and(|fake| fake.state().online)
+        }
+
+        fn start(&self) -> std::result::Result<(), String> {
+            self.voicemeeter.lock().unwrap().as_ref().ok_or("not installed")?.start();
             Ok(())
         }
 

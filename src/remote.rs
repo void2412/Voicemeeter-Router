@@ -142,8 +142,12 @@ unsafe fn function<T: Copy>(dll: HMODULE, name: PCSTR) -> Result<T, ConnectError
     Ok(unsafe { std::mem::transmute_copy(&address) })
 }
 
-/// The DLL is installed next to Voicemeeter's uninstaller.
 fn dll_path() -> Option<PathBuf> {
+    installed("VoicemeeterRemote64.dll")
+}
+
+/// A file of Voicemeeter. They are next to its uninstaller.
+pub fn installed(file: &str) -> Option<PathBuf> {
     let mut text = [0u16; 1024];
     let mut bytes = size_of_val(&text) as u32;
     let result = unsafe {
@@ -160,7 +164,7 @@ fn dll_path() -> Option<PathBuf> {
     if result != ERROR_SUCCESS {
         return None;
     }
-    let path = PathBuf::from(until_zero(&text).trim_matches('"')).with_file_name("VoicemeeterRemote64.dll");
+    let path = PathBuf::from(until_zero(&text).trim_matches('"')).with_file_name(file);
     path.is_file().then_some(path)
 }
 
@@ -272,6 +276,8 @@ pub mod fake {
         pub dirty: bool,
         waiting: Vec<(String, Written)>,
         fades: HashMap<String, (f32, f32)>,
+        /// What the last `Command.Save` has saved.
+        saved: (HashMap<String, f32>, HashMap<String, String>),
     }
 
     enum Written {
@@ -318,6 +324,7 @@ pub mod fake {
                 dirty: true,
                 waiting: Vec::new(),
                 fades: HashMap::new(),
+                saved: Default::default(),
             }))
         }
 
@@ -349,6 +356,32 @@ pub mod fake {
         /// The writes since the last call.
         pub fn take_writes(&self) -> Vec<String> {
             std::mem::take(&mut self.state().writes)
+        }
+
+        /// Voicemeeter starts, with other settings than it had when it was closed.
+        pub fn start(&self) {
+            self.put_text("Strip[0].Label", "Old");
+            self.put("Strip[3].Mute", 0.0);
+            self.state().online = true;
+        }
+
+        /// The commands act at once.
+        fn command(s: &mut State, command: &str, value: &Written) {
+            match (command, value) {
+                ("Command.Shutdown", _) => s.online = false,
+                ("Command.Save", Written::Text(file)) => {
+                    s.saved = (s.numbers.clone(), s.texts.clone());
+                    let mut lines: Vec<_> = s.numbers.iter().map(|entry| format!("{entry:?}")).collect();
+                    lines.extend(s.texts.iter().map(|entry| format!("{entry:?}")));
+                    lines.sort();
+                    std::fs::write(file, lines.join("\n") + "</VBAudioVoicemeeterSettings>\n").unwrap();
+                }
+                ("Command.Load", _) => {
+                    (s.numbers, s.texts) = s.saved.clone();
+                    s.dirty = true;
+                }
+                _ => {}
+            }
         }
 
         /// Lets `ms` pass: carries out waiting writes, then moves running fades.
@@ -405,6 +438,12 @@ pub mod fake {
                 return Err(-1);
             }
             s.writes.push(format!("{parameter}={shown}"));
+            if parameter.starts_with("Command.") {
+                if !s.deaf {
+                    Self::command(&mut s, parameter, &value);
+                }
+                return Ok(());
+            }
             if !s.deaf {
                 s.waiting.push((parameter.into(), value));
             }
