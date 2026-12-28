@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 const CELL_WIDTH: Pixels = px(168.);
 const CELL_HEIGHT: Pixels = px(76.);
-const STRIP_WIDTH: Pixels = px(310.);
+const STRIP_WIDTH: Pixels = px(316.);
 const BUS_HEIGHT: Pixels = px(176.);
 /// How much bigger the sliders are than the usual ones.
 const SLIDER_SCALE: f32 = 1.25;
@@ -283,7 +283,7 @@ impl MixerPage {
     pub fn open_properties(&mut self, line: Line, cx: &mut Context<Self>) {
         let title = format!("{} · {}", self.word(line, cx), line.position());
         let (mixer, settings, devices) = (self.mixer.clone(), self.settings.clone(), self.devices.clone());
-        self.open(line, Extra::Properties, title.clone(), px(640.), cx, move |window, cx| {
+        self.open(line, Extra::Properties, title.clone(), px(760.), cx, move |window, cx| {
             cx.new(|cx| Properties::new(line, title, mixer, settings, devices, window, cx))
         });
     }
@@ -346,6 +346,18 @@ impl MixerPage {
         if name.is_empty() { line.position().into() } else { name }
     }
 
+    /// The icon the user chose.
+    fn icon(&self, line: Line, cx: &App) -> Option<impl IntoElement + use<>> {
+        let icon = self.settings.read(cx).icon(line)?;
+        let image = div()
+            .id(("line-icon", line.index()))
+            .role(Role::Image)
+            .aria_label(icon.title)
+            .test_support()
+            .child(icon.colored().size_6());
+        Some(image)
+    }
+
     fn name_and_position(&self, line: Line, cx: &Context<Self>) -> impl IntoElement + use<> {
         let name = SharedString::from(self.name(line, cx));
         let position = format!("{} · {}", self.word(line, cx), line.position());
@@ -354,6 +366,25 @@ impl MixerPage {
         let same = properties::same_name(line, &mixer.name(line), mixer, &self.settings.read(cx).words);
         let same = same.map(SharedString::from);
         let key = cx.listener(move |this, event: &KeyDownEvent, window, cx| this.key_on_name(line, event, window, cx));
+        let format = self.formats.get(&line).map(|format| {
+            let text = SharedString::from(format!("{} bit, {} Hz", format.bits, format.rate));
+            div()
+                .id(("heading-format", line.index()))
+                .role(Role::Label)
+                .aria_label(text.clone())
+                .test_support()
+                .truncate()
+                .child(text)
+        });
+        let details = div()
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .px_2()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(div().truncate().child(position.clone()))
+            .children(format);
         div()
             .v_flex()
             .min_w_0()
@@ -403,19 +434,12 @@ impl MixerPage {
                             .on_click(cx.listener(move |this, _, _, cx| this.open_effects(line, cx))),
                     ),
             )
-            .child(div().px_2().text_xs().text_color(cx.theme().muted_foreground).child(position))
-            .children(self.formats.get(&line).map(|format| {
-                let text = SharedString::from(format!("{} bit, {} Hz", format.bits, format.rate));
+            .child(
                 div()
-                    .id(("heading-format", line.index()))
-                    .role(Role::Label)
-                    .aria_label(text.clone())
-                    .test_support()
-                    .px_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text)
-            }))
+                    .h_flex()
+                    .child(details)
+                    .when(matches!(line, Line::Bus(_)), |this| this.children(self.icon(line, cx)).pr_1()),
+            )
     }
 
     /// The mute button, the overall fader and its level.
@@ -456,11 +480,14 @@ impl MixerPage {
 
     fn strip_heading(&self, i: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
         let line = Line::Strip(i);
+        // Room for an icon if any strip has one, so that the names stay in line.
+        let icons = (0..8).any(|i| self.settings.read(cx).icon(Line::Strip(i)).is_some());
         self.heading(line, self.mixer.read(cx).strip(i).mute, cx)
             .flex()
             .items_center()
+            .when(icons, |this| this.child(div().flex_none().w(px(30.)).pl(px(6.)).children(self.icon(line, cx))))
             .child(div().flex_1().min_w_0().child(self.name_and_position(line, cx)))
-            .child(div().flex_none().w(px(150.)).px_2().child(self.controls(line, cx)))
+            .child(div().flex_none().w(px(142.)).px_2().child(self.controls(line, cx)))
     }
 
     fn bus_heading(&self, i: usize, cx: &Context<Self>) -> impl IntoElement + use<> {

@@ -5,6 +5,7 @@ mod app;
 mod buffers;
 mod device_names;
 mod effects;
+mod icons;
 mod instance;
 mod logfile;
 mod mixer;

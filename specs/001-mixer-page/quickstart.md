@@ -44,6 +44,7 @@ afterwards, even if only some steps were run. Use a strip and bus that are not i
 | 1 | Start the application and close it again | Nothing changed in Voicemeeter or Windows | SC-006 |
 | 2 | Compare the grid with Voicemeeter | Names, mutes, levels, devices and 64 sends match. The user can say within 5 seconds where a strip goes | SC-001, SC-002 |
 | 2a | Drag strip 8 above strip 2 and bus 7 right after bus 1, then restart the application | The order stays, cells are in line with their headings, and Voicemeeter's window is unchanged | FR-004a |
+| 2b | Choose an icon for a strip and for a bus, restart the application, then choose "None" | The strip's is on the left, the bus's on the right; they stay after the restart and go away | FR-008o |
 | 3 | Click an empty cell, mute it with its speaker icon, unmute it, click beside the controls | It appears, turns red, turns normal, becomes empty. Only that send changes | US2 |
 | 4 | Move a cell's fader | Only that strip's level in that bus changes. In Voicemeeter, right-click the A1-B3 buttons to see it | FR-007 |
 | 4a | Double-click a fader that is not at 83% | It glides to 83%, and Voicemeeter shows 0 dB | FR-008a |

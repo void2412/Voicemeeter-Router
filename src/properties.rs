@@ -2,6 +2,7 @@
 
 use crate::buffers::{self, CHOICES, RECOMMENDED};
 use crate::device_names::{self, DeviceNames, Format, Formats, VirtualDevice, original_name};
+use crate::icons::{ICONS, LineIcon};
 use crate::mixer::{Connection, Line, Mixer, is_name_accepted};
 use crate::settings::{SavedFormat, Settings, WindowsRename, Words};
 use gpui_kit::base::TestSupportExt as _;
@@ -316,6 +317,16 @@ impl Properties {
         .detach();
     }
 
+    fn set_icon(&mut self, icon: Option<&'static LineIcon>, cx: &mut Context<Self>) {
+        let line = self.line;
+        let saved = self.settings.update(cx, |settings, cx| {
+            cx.notify();
+            settings.change(|s| s.set_icon(line, icon))
+        });
+        self.result = saved.err().map(|reason| Err(format!("The icon cannot be saved: {reason}")));
+        cx.notify();
+    }
+
     fn show_panel(&mut self, cx: &mut Context<Self>) {
         let Some(devices) = self.devices.clone() else { return };
         let line = self.line;
@@ -381,6 +392,31 @@ impl Render for Properties {
             .children(self.device.as_ref().map(|_| {
                 note("Programs that find their device by name may need it selected again afterwards.".into())
             }));
+        let current = self.settings.read(cx).icon(self.line).map(|icon| icon.key);
+        let choice = |i: usize, icon: Option<&'static LineIcon>| {
+            let title = icon.map_or("No icon", |icon| icon.title);
+            let chosen = current == icon.map(|icon| icon.key);
+            let button = Button::new(("icon", i));
+            let button = button
+                .outline()
+                .when(chosen, |this| this.border_2().border_color(cx.theme().foreground))
+                .toggled(chosen)
+                .accessibility_label(title)
+                .tooltip(title)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_icon(icon, cx)));
+            match icon {
+                Some(icon) => button.icon(icon.colored()),
+                None => button.label("None"),
+            }
+        };
+        let icons = div().v_flex().gap_2().child(div().font_semibold().child("Icon")).child(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .gap_2()
+                .child(choice(0, None))
+                .children(ICONS.iter().enumerate().map(|(i, icon)| choice(i + 1, Some(icon)))),
+        );
         let format = self.device.as_ref().map(|device| {
             div()
                 .v_flex()
@@ -478,6 +514,7 @@ impl Render for Properties {
                     .p_4()
                     .gap_6()
                     .child(name)
+                    .child(icons)
                     .children(format)
                     .children(buffer)
                     .children(panel)
@@ -615,6 +652,35 @@ mod tests {
         rig.fake.put_text("Bus[0].Label", "");
         advance(cx, 100);
         assert_eq!((warning(cx), on_page(cx)), (None, vec![]));
+    }
+
+    #[gpui_kit::test]
+    fn an_icon_is_shown_left_of_a_strip_and_right_of_a_bus(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "icon");
+        let shown = |cx: &mut TestAppContext, line: Line| {
+            act(cx, rig.main, |w, _| {
+                let icon = w.try_find(("line-icon", line.index()))?;
+                let format = w.find(("heading-format", line.index())).bounds();
+                Some((icon.label().unwrap().to_owned(), icon.bounds().center().x < format.left()))
+            })
+        };
+        for (line, left) in [(Line::Strip(2), true), (Line::Bus(3), false)] {
+            assert_eq!(shown(cx, line), None);
+            let window = rig.open(cx, line);
+            act(cx, window, |w, cx| w.click(("icon", 5usize), cx));
+            assert_eq!(shown(cx, line), Some(("Music".into(), left)));
+            act(cx, window, |w, cx| {
+                assert_eq!(w.find(("icon", 5usize)).checked(), Some(true));
+                assert_eq!(w.find(("icon", 0usize)).checked(), Some(false));
+                w.click(("icon", 9usize), cx);
+            });
+            assert_eq!(shown(cx, line), Some(("Game".into(), left)));
+            let saved = Settings::load(&rig.folder.join("settings.toml")).unwrap();
+            assert_eq!(saved.icon(line).map(|icon| icon.key), Some("game"));
+            act(cx, window, |w, cx| w.click(("icon", 0usize), cx));
+            assert_eq!(shown(cx, line), None);
+        }
+        assert!(rig.fake.take_writes().is_empty());
     }
 
     #[gpui_kit::test]

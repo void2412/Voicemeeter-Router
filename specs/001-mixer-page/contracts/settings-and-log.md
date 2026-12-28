@@ -24,6 +24,11 @@ cells = [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ...] # 8 strips of 8 buses
 strips = [1, 8, 2, 3, 4, 5, 6, 7]
 buses = [1, 2, 3, 4, 5, 6, 7, 8]
 
+# Icons the user chose, for strip-1 to strip-8 and bus-1 (A1) to bus-8 (B3): microphone, headphones, speaker, system,
+# music, browser, voice-chat, sound-effects, game, stream, video, camera, alerts, phone, instrument, reader, cable or star.
+[icons]
+strip-6 = "music"
+
 # Buffers in samples, vaio-1 (strip 1 and A1) to vaio-8 (strip 8 and B3):
 # 768, 1024, 1536, 2048, 3072, 4096, 5120, 6144 or 7168.
 [buffers]

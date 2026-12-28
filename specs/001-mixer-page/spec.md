@@ -77,6 +77,8 @@ Terms are defined in [docs/terminology.md](../../docs/terminology.md).
   everything fits, nothing moves.
 - Q: How is sound shown? → A: Inside every slider a bright bar moves with the sound that passes, like the meters
   in Voicemeeter, on the same scale as the slider.
+- Q: Can strips and buses have icons? → A: Yes, chosen in the window with the name: common ones as in Wave Link, such as
+  microphone, music, browser, voice chat and game, each in its own colour. They come from the icon set the application already uses.
 - Q: Can strips and buses be put in another order? → A: Yes, by dragging their headings, for example strip 8 above
   strip 2 or bus 7 right after bus 1. The order is the application's own; Voicemeeter's stays as it is.
 - Q: What is in the top left corner? → A: The word "Mixes", on the background of the application.
@@ -293,6 +295,9 @@ on the whole page.
   effects Voicemeeter has for that strip or bus, following [spec 003](../003-sound-fx-page/spec.md#proposed-kinds).
   The window has an "Add effects" button for the Sound Fx page. Until that page exists, the button cannot be
   pressed and the window says why. The window changes nothing in Voicemeeter.
+- **FR-008o**: The window MUST let the user choose one of 18 common coloured icons for the strip or bus, or none, which is the default.
+  A chosen icon MUST be shown at once, on the left of a strip's heading and on the right of a bus's, MUST move with it, and
+  MUST be saved. It changes nothing in Voicemeeter or Windows.
 - **FR-008h**: Mute buttons, Fx buttons, sliders and cells MUST visibly change while the mouse is over them.
 - **FR-009**: Every control on the page MUST be usable with the keyboard as well as the mouse.
 

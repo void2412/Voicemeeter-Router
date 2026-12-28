@@ -95,6 +95,7 @@ src/
 ├── mixer_page.rs        # Grid, headings, cells, sound level bars
 ├── properties.rs        # Window of a strip or bus: name, Windows format and buffer
 ├── buffers.rs           # Buffers of the virtual devices, with the restart of Voicemeeter they need
+├── icons.rs             # The icons to choose from
 ├── effects.rs           # Window of a strip or bus: its sound effects
 ├── outputs.rs           # Window of A1-A5: the output device, and the ASIO patch
 ├── instance.rs          # A new application closes the one before it
