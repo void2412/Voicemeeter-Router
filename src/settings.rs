@@ -50,6 +50,21 @@ pub struct Faders {
     pub cells: [[f32; 8]; 8],
 }
 
+/// How the page shows the strips from top to bottom and the buses from left to right, by their numbers from 1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Order {
+    strips: [usize; 8],
+    buses: [usize; 8],
+}
+
+impl Default for Order {
+    fn default() -> Self {
+        let order = std::array::from_fn(|i| i + 1);
+        Self { strips: order, buses: order }
+    }
+}
+
 /// Bit depth and sample rate the user chose for a Voicemeeter device in Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +94,7 @@ pub struct Settings {
     pub hardware_acceleration: bool,
     pub words: Words,
     pub faders: Faders,
+    order: Order,
     /// Buffers of Voicemeeter's virtual devices in samples, as chosen in this application.
     buffers: BTreeMap<String, u32>,
     /// Only of strips and buses whose format was chosen in this application.
@@ -94,6 +110,7 @@ impl Default for Settings {
             hardware_acceleration: true,
             words: Words::default(),
             faders: Faders::default(),
+            order: Order::default(),
             buffers: BTreeMap::new(),
             formats: BTreeMap::new(),
             path: PathBuf::new(),
@@ -119,6 +136,11 @@ impl Settings {
                 return Err(format!("{}\n\n{entry}: {wrong} is not between -60 and 12", path.display()));
             }
         }
+        for (entry, order) in [("order.strips", settings.order.strips), ("order.buses", settings.order.buses)] {
+            if !(1..=8).all(|number| order.contains(&number)) {
+                return Err(format!("{}\n\n{entry}: {order:?} is not each number from 1 to 8 once", path.display()));
+            }
+        }
         let known: Vec<_> = (0..8).flat_map(|i| [entry(Line::Strip(i)), entry(Line::Bus(i))]).collect();
         if let Some(wrong) = settings.formats.keys().find(|name| !known.contains(name)) {
             return Err(format!("{}\n\nformats.{wrong}: there is no such strip or bus", path.display()));
@@ -131,6 +153,39 @@ impl Settings {
         settings.words = settings.words.tidy();
         settings.path = path.to_owned();
         Ok(settings)
+    }
+
+    /// The strips as the page shows them.
+    pub fn strips(&self) -> [usize; 8] {
+        self.order.strips.map(|number| number - 1)
+    }
+
+    /// The buses as the page shows them.
+    pub fn buses(&self) -> [usize; 8] {
+        self.order.buses.map(|number| number - 1)
+    }
+
+    /// Where the page shows it among the strips or buses, from 0.
+    pub fn place(&self, line: Line) -> usize {
+        let (order, i) = match line {
+            Line::Strip(i) => (self.strips(), i),
+            Line::Bus(i) => (self.buses(), i),
+        };
+        order.iter().position(|shown| *shown == i).unwrap()
+    }
+
+    /// `gap` counts the gaps between the strips or buses as shown, 0 being before the first.
+    pub fn relocate(&mut self, line: Line, gap: usize) {
+        let from = self.place(line);
+        let order = match line {
+            Line::Strip(_) => &mut self.order.strips,
+            Line::Bus(_) => &mut self.order.buses,
+        };
+        if gap > from {
+            order[from..gap].rotate_left(1);
+        } else {
+            order[gap..=from].rotate_right(1);
+        }
     }
 
     pub fn format(&self, line: Line) -> Option<SavedFormat> {
@@ -229,6 +284,27 @@ mod tests {
     }
 
     #[test]
+    fn strips_and_buses_move_to_a_gap_and_stay_there() {
+        let folder = Folder::new("order");
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        // Strip 8 above strip 2, bus 7 right after bus 1, and one to each end.
+        settings.change(|s| s.relocate(Line::Strip(7), 1)).unwrap();
+        assert_eq!(settings.strips(), [0, 7, 1, 2, 3, 4, 5, 6]);
+        settings.change(|s| s.relocate(Line::Bus(6), 1)).unwrap();
+        settings.change(|s| s.relocate(Line::Bus(0), 8)).unwrap();
+        settings.change(|s| s.relocate(Line::Bus(4), 0)).unwrap();
+        assert_eq!(settings.buses(), [4, 6, 1, 2, 3, 5, 7, 0]);
+        assert_eq!((settings.place(Line::Strip(7)), settings.place(Line::Bus(0))), (1, 7));
+        // The gaps beside it.
+        for gap in [1, 2] {
+            settings.relocate(Line::Strip(7), gap);
+            assert_eq!(settings.strips(), [0, 7, 1, 2, 3, 4, 5, 6]);
+        }
+        assert_eq!(Settings::load(&folder.file()).unwrap(), settings);
+        assert!(fs::read_to_string(folder.file()).unwrap().contains("strips = [1, 8, 2, 3, 4, 5, 6, 7]"));
+    }
+
+    #[test]
     fn missing_entries_give_defaults() {
         let folder = Folder::new("partial");
         fs::write(folder.file(), "[words]\nbus = \"Mix\"\n").unwrap();
@@ -249,6 +325,9 @@ mod tests {
             ("[faders]\nstrips = [0, 0, 0, 13, 0, 0, 0, 0]", "faders.strips: 13"),
             ("[faders]\nstrips = [nan, 0, 0, 0, 0, 0, 0, 0]", "faders.strips: NaN"),
             ("[faders]\nstrips = [0]", "strips = [0]"),
+            ("[order]\nstrips = [1, 2, 3, 4, 5, 6, 7, 7]", "order.strips: [1, 2, 3, 4, 5, 6, 7, 7]"),
+            ("[order]\nbuses = [0, 1, 2, 3, 4, 5, 6, 7]", "order.buses"),
+            ("[order]\nbuses = [1, 2]", "buses = [1, 2]"),
             ("[formats.bus-9]\nbits = 16\nrate = 48000", "formats.bus-9"),
             ("[formats.bus-1]\nbits = 16", "formats.bus-1"),
             ("[buffers]\nvaio-9 = 7168", "buffers.vaio-9"),

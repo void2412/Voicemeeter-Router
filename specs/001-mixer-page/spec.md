@@ -77,6 +77,8 @@ Terms are defined in [docs/terminology.md](../../docs/terminology.md).
   everything fits, nothing moves.
 - Q: How is sound shown? → A: Inside every slider a bright bar moves with the sound that passes, like the meters
   in Voicemeeter, on the same scale as the slider.
+- Q: Can strips and buses be put in another order? → A: Yes, by dragging their headings, for example strip 8 above
+  strip 2 or bus 7 right after bus 1. The order is the application's own; Voicemeeter's stays as it is.
 - Q: What is in the top left corner? → A: The word "Mixes", on the background of the application.
 
 ## User Scenarios & Testing *(mandatory)*
@@ -239,7 +241,11 @@ on the whole page.
 **Grid**
 
 - **FR-004**: The Mixer page MUST show one row for each of the 8 strips and one column for each of the
-  8 buses, in Voicemeeter's order, arranged as in the sketch.
+  8 buses, arranged as in the sketch, in Voicemeeter's order until the user changes it (FR-004a).
+- **FR-004a**: The user MUST be able to move a strip or bus to any other place by dragging its heading, and with Alt
+  and the arrow keys. While it is dragged, the page MUST show where it would go. Its cells move with it, and its number
+  and position name stay the same. Dropping it outside the grid changes nothing. The order MUST be saved, and MUST NOT
+  change anything in Voicemeeter.
 - **FR-005**: Each strip and bus MUST show the name set in Voicemeeter, or its Voicemeeter position if
   no name is set. The position (Hardware In 1-5, Virtual In 1-3, A1-A5, B1-B3) MUST always be shown.
 - **FR-006**: Each cell MUST show whether its strip is sent to its bus, and MUST let the user turn that
@@ -353,7 +359,7 @@ on the whole page.
   panning. Effects are listed only.
 - Assigning applications to strips, and Windows per-application volume.
 - Presets.
-- Hiding, reordering or grouping strips and buses.
+- Hiding or grouping strips and buses.
 - Renaming physical audio devices.
 - Voicemeeter Banana and Standard.
 

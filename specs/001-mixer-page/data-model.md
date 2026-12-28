@@ -6,8 +6,8 @@ Everything here except Settings is read from Voicemeeter or Windows and is never
 
 | Field | Type | Rule |
 |---|---|---|
-| `strips` | 8 Strips | Order fixed: Hardware In 1-5, Virtual In 1-3 |
-| `buses` | 8 Buses | Order fixed: A1-A5, B1-B3 |
+| `strips` | 8 Strips | Order in Voicemeeter fixed: Hardware In 1-5, Virtual In 1-3. Shown in the order of `order.strips` in the settings |
+| `buses` | 8 Buses | Order in Voicemeeter fixed: A1-A5, B1-B3. Shown in the order of `order.buses` in the settings |
 | `outputs` | list of Output devices | Read in the background at start, and 200 ms after Windows reports a changed audio device |
 
 ### Strip

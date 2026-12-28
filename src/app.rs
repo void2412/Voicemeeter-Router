@@ -659,6 +659,32 @@ pub mod tests {
                 })
                 .detach();
             }
+            // "x,y,x,y": drags from the first place to the second and holds it there.
+            if let Ok(places) = std::env::var("PREVIEW_DRAG") {
+                let at: Vec<f32> = places.split(',').map(|number| number.parse().unwrap()).collect();
+                let places = [0, 2].map(|i| gpui_kit::point(px(at[i]), px(at[i + 1])));
+                // A small step first: where the drag starts decides how the mouse holds it.
+                let mut steps = [places[0] + gpui_kit::point(px(3.), px(3.))].into_iter();
+                cx.spawn(async move |cx| {
+                    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput};
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let (button, click_count) = (MouseButton::Left, 1);
+                    let down = MouseDownEvent { button, position: places[0], click_count, ..Default::default() };
+                    let mut event = PlatformInput::MouseDown(down);
+                    loop {
+                        cx.update(|cx| cx.windows()[0].update(cx, |_, window, cx| window.dispatch_event(event, cx)))
+                            .ok();
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        let pressed_button = Some(button);
+                        event = PlatformInput::MouseMove(MouseMoveEvent {
+                            position: steps.next().unwrap_or(places[1]),
+                            pressed_button,
+                            ..Default::default()
+                        });
+                    }
+                })
+                .detach();
+            }
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs(15)).await;
                 cx.update(|cx| cx.quit());
