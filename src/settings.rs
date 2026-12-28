@@ -1,6 +1,7 @@
 //! The settings file. Format: contracts/settings-and-log.md.
 
 use crate::buffers::CHOICES;
+use crate::icons::{self, LineIcon};
 use crate::mixer::{Line, MAX_LEVEL, MIN_LEVEL};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -103,6 +104,8 @@ pub struct Settings {
     pub words: Words,
     pub faders: Faders,
     order: Order,
+    /// `LineIcon::key` of the strips and buses that have one.
+    icons: BTreeMap<String, String>,
     /// Buffers of Voicemeeter's virtual devices in samples, as chosen in this application.
     buffers: BTreeMap<String, u32>,
     /// Only of strips and buses whose format was chosen in this application.
@@ -119,6 +122,7 @@ impl Default for Settings {
             words: Words::default(),
             faders: Faders::default(),
             order: Order::default(),
+            icons: BTreeMap::new(),
             buffers: BTreeMap::new(),
             formats: BTreeMap::new(),
             path: PathBuf::new(),
@@ -152,6 +156,11 @@ impl Settings {
         let known: Vec<_> = (0..8).flat_map(|i| [entry(Line::Strip(i)), entry(Line::Bus(i))]).collect();
         if let Some(wrong) = settings.formats.keys().find(|name| !known.contains(name)) {
             return Err(format!("{}\n\nformats.{wrong}: there is no such strip or bus", path.display()));
+        }
+        for (name, icon) in &settings.icons {
+            if !known.contains(name) || icons::find(icon).is_none() {
+                return Err(format!("{}\n\nicons.{name}: {icon:?} is not possible", path.display()));
+            }
         }
         for (name, samples) in &settings.buffers {
             if !(0..8).any(|vaio| *name == buffer_entry(vaio)) || !CHOICES.contains(samples) {
@@ -194,6 +203,17 @@ impl Settings {
         } else {
             order[gap..=from].rotate_right(1);
         }
+    }
+
+    pub fn icon(&self, line: Line) -> Option<&'static LineIcon> {
+        icons::find(self.icons.get(&entry(line))?)
+    }
+
+    pub fn set_icon(&mut self, line: Line, icon: Option<&LineIcon>) {
+        match icon {
+            Some(icon) => self.icons.insert(entry(line), icon.key.into()),
+            None => self.icons.remove(&entry(line)),
+        };
     }
 
     pub fn format(&self, line: Line) -> Option<SavedFormat> {
@@ -282,11 +302,16 @@ mod tests {
                 s.faders.cells[7][3] = -28.100002;
                 s.set_format(Line::Bus(0), SavedFormat { bits: 24, rate: 96000 });
                 s.set_buffer(5, 3072);
+                s.set_icon(Line::Strip(5), icons::find("music"));
+                s.set_icon(Line::Bus(1), icons::find("game"));
+                s.set_icon(Line::Bus(1), None);
             })
             .unwrap();
         assert_eq!(settings.format(Line::Bus(0)), Some(SavedFormat { bits: 24, rate: 96000 }));
         assert_eq!(settings.format(Line::Strip(0)), None);
         assert_eq!((settings.buffer(5), settings.buffer(0)), (Some(3072), None));
+        let icon = |line| settings.icon(line).map(|icon| icon.title);
+        assert_eq!((icon(Line::Strip(5)), icon(Line::Bus(1))), (Some("Music"), None));
         assert_eq!(settings.words, Words { strip: "Channel".into(), bus: "Bus".into() });
         assert_eq!(Settings::load(&folder.file()).unwrap(), settings);
     }
@@ -338,6 +363,8 @@ mod tests {
             ("[order]\nbuses = [1, 2]", "buses = [1, 2]"),
             ("[formats.bus-9]\nbits = 16\nrate = 48000", "formats.bus-9"),
             ("[formats.bus-1]\nbits = 16", "formats.bus-1"),
+            ("[icons]\nstrip-9 = \"music\"", "icons.strip-9"),
+            ("[icons]\nstrip-1 = \"musik\"", "icons.strip-1: \"musik\""),
             ("[buffers]\nvaio-9 = 7168", "buffers.vaio-9"),
             ("[buffers]\nvaio-1 = 7000", "buffers.vaio-1: 7000"),
         ] {
