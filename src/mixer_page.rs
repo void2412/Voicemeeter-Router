@@ -2,10 +2,12 @@
 
 use crate::device_names::{DeviceNames, Format, VirtualDevice};
 use crate::effects::{self, Effects};
-use crate::mixer::{Cell, Connection, DEVICE_BUSES, Line, MAX_LEVEL, MIN_LEVEL, Mixer};
-use crate::outputs::Outputs;
+use crate::mixer::{Cell, Connection, DEVICE_BUSES, Line, MAX_LEVEL, METER_FALL, MIN_LEVEL, Mixer};
+use crate::outputs::{Applications, Outputs, program_icon};
+use crate::programs::{Item, Programs, SYSTEM_SOUNDS, Volume};
 use crate::properties::{self, Properties};
 use crate::settings::Settings;
+use crate::sources::{Source, Sources, add_program};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,7 +24,7 @@ use gpui_kit::{
     white,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -30,6 +32,9 @@ const CELL_WIDTH: Pixels = px(168.);
 const CELL_HEIGHT: Pixels = px(76.);
 const STRIP_WIDTH: Pixels = px(316.);
 const BUS_HEIGHT: Pixels = px(176.);
+/// One line under an open strip, and the button below them.
+const SOURCE_HEIGHT: Pixels = px(32.);
+const ADD_HEIGHT: Pixels = px(40.);
 /// How much bigger the sliders are than the usual ones.
 const SLIDER_SCALE: f32 = 1.25;
 /// The width of the knob at that scale.
@@ -65,12 +70,22 @@ enum Extra {
     Properties,
     Effects,
     Output,
+    Sources,
+}
+
+/// What a slider is for.
+#[derive(Clone)]
+enum Control {
+    Fader(Fader),
+    Source(Item),
 }
 
 /// Where the page has drawn a slider.
 struct Track {
-    fader: Fader,
-    level: f32,
+    control: Control,
+    /// Where its knob is, from 0 to 1.
+    place: f32,
+    knob: Pixels,
     bounds: Bounds<Pixels>,
     /// The rest is scrolled out of sight.
     visible: Bounds<Pixels>,
@@ -83,23 +98,49 @@ type Tracks = Rc<RefCell<Vec<Track>>>;
 pub struct Meters {
     mixer: Entity<Mixer>,
     tracks: Tracks,
+    /// How loud the sources are, from 0 to 1.
+    sources: HashMap<Item, f32>,
 }
 
 impl Meters {
+    /// The sources whose sliders are on the page.
+    pub fn sources(&self) -> Vec<Item> {
+        let tracks = self.tracks.borrow();
+        let sources = tracks.iter().filter_map(|track| match &track.control {
+            Control::Source(item) => Some(item.clone()),
+            Control::Fader(_) => None,
+        });
+        sources.collect()
+    }
+
+    /// Takes over the peaks of the sources that are shown. Call it every 20 ms. Returns whether a bar moved.
+    /// They rise at once and fall slowly, as those of the strips do.
+    pub fn hear(&mut self, peaks: Vec<(Item, f32)>) -> bool {
+        let loudness = |(item, peak): (Item, f32)| {
+            // From -60 to 0 dB.
+            let now = (1.0 - 20.0 * peak.log10() / MIN_LEVEL).clamp(0.0, 1.0);
+            let before = self.sources.get(&item).copied().unwrap_or(0.0);
+            (item, now.max(before + METER_FALL / MIN_LEVEL))
+        };
+        let heard = peaks.into_iter().map(loudness).collect();
+        std::mem::replace(&mut self.sources, heard) != self.sources
+    }
+
     /// The bars to draw, and the part of the window each may cover.
-    fn bars(&self, cx: &App) -> Vec<(Bounds<Pixels>, Bounds<Pixels>)> {
+    pub fn bars(&self, cx: &App) -> Vec<(Bounds<Pixels>, Bounds<Pixels>)> {
         let mixer = self.mixer.read(cx);
         let mut bars = Vec::new();
-        for Track { fader, level, bounds, visible } in &*self.tracks.borrow() {
-            let sound = match *fader {
-                Fader::Cell(strip, bus) => mixer.cell_meter(strip, bus),
-                Fader::Heading(Line::Strip(i)) => mixer.strip_meter(i),
-                Fader::Heading(Line::Bus(i)) => mixer.bus_meter(i),
+        for Track { control, place, knob: thumb, bounds, visible } in &*self.tracks.borrow() {
+            let end = match control {
+                Control::Fader(Fader::Cell(strip, bus)) => part(mixer.cell_meter(*strip, *bus)),
+                Control::Fader(Fader::Heading(Line::Strip(i))) => part(mixer.strip_meter(*i)),
+                Control::Fader(Fader::Heading(Line::Bus(i))) => part(mixer.bus_meter(*i)),
+                // Windows measures before the volume: the loudest sound reaches the knob.
+                Control::Source(item) => place * self.sources.get(item).copied().unwrap_or(0.0),
             };
-            let end = bounds.size.width * part(sound);
-            let knob = bounds.size.width * part(*level);
+            let (end, knob) = (bounds.size.width * end, bounds.size.width * *place);
             // On both sides of the knob, not over it.
-            for (from, to) in [(px(0.), end.min(knob - KNOB / 2.)), (knob + KNOB / 2., end)] {
+            for (from, to) in [(px(0.), end.min(knob - *thumb / 2.)), (knob + *thumb / 2., end)] {
                 if to > from {
                     let origin = bounds.origin + point(from, px(0.));
                     bars.push((Bounds::new(origin, size(to - from, bounds.size.height)), *visible));
@@ -129,6 +170,12 @@ pub struct MixerPage {
     mixer: Entity<Mixer>,
     settings: Entity<Settings>,
     devices: Option<Arc<dyn DeviceNames>>,
+    sources: Entity<Sources>,
+    programs: Option<Arc<dyn Programs>>,
+    /// The strips whose sources are shown. Not saved: the page starts with all of them closed.
+    open_strips: HashSet<usize>,
+    /// The sliders of the sources that have been shown.
+    volumes: HashMap<Item, Entity<SliderState>>,
     /// The formats of the Voicemeeter devices in Windows.
     formats: HashMap<Line, Format>,
     /// The open windows of the strips and buses; `None` while one is opening.
@@ -150,9 +197,12 @@ impl MixerPage {
         mixer: Entity<Mixer>,
         settings: Entity<Settings>,
         devices: Option<Arc<dyn DeviceNames>>,
+        sources: Entity<Sources>,
+        programs: Option<Arc<dyn Programs>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(&sources, |_, _, cx| cx.notify()).detach();
         cx.observe_in(&mixer, window, Self::mixer_changed).detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         // A new size can move the cells; they are drawn first and the headings follow one frame later.
@@ -163,6 +213,10 @@ impl MixerPage {
             mixer,
             settings,
             devices,
+            sources,
+            programs,
+            open_strips: HashSet::new(),
+            volumes: HashMap::new(),
             formats: HashMap::new(),
             windows: HashMap::new(),
             levels,
@@ -175,8 +229,13 @@ impl MixerPage {
         }
     }
 
+    /// Whether the sources of a strip are shown.
+    pub fn shows_sources(&self) -> bool {
+        !self.open_strips.is_empty()
+    }
+
     pub fn meters(&self) -> Meters {
-        Meters { mixer: self.mixer.clone(), tracks: self.tracks.clone() }
+        Meters { mixer: self.mixer.clone(), tracks: self.tracks.clone(), sources: HashMap::new() }
     }
 
     fn mixer_changed(&mut self, mixer: Entity<Mixer>, window: &mut Window, cx: &mut Context<Self>) {
@@ -200,6 +259,11 @@ impl MixerPage {
             change(mixer);
             cx.notify();
         });
+    }
+
+    #[cfg(test)]
+    pub fn set_inputs_for_test(&mut self, inputs: Vec<crate::remote::Output>, cx: &mut Context<Self>) {
+        self.change(cx, |mixer| mixer.set_inputs(inputs));
     }
 
     pub fn set_formats(&mut self, devices: &[VirtualDevice], cx: &mut Context<Self>) {
@@ -235,10 +299,12 @@ impl MixerPage {
         let mouse = event.event.position;
         let cells = event.bounds.origin + point(STRIP_WIDTH, BUS_HEIGHT) + self.limit(self.scroll.offset());
         let gap = match line {
-            Line::Strip(_) => (mouse.y - cells.y) / CELL_HEIGHT,
-            Line::Bus(_) => (mouse.x - cells.x) / CELL_WIDTH,
+            Line::Strip(_) => {
+                let distance = |gap: &usize| (mouse.y - cells.y - self.top(*gap, cx)).abs();
+                (0..=8).min_by(|a, b| distance(a).as_f32().total_cmp(&distance(b).as_f32())).unwrap_or(0)
+            }
+            Line::Bus(_) => ((mouse.x - cells.x) / CELL_WIDTH).round().clamp(0., 8.) as usize,
         };
-        let gap = gap.round().clamp(0., 8.) as usize;
         let place = self.settings.read(cx).place(line);
         let moves = event.bounds.contains(&mouse) && gap != place && gap != place + 1;
         let target = moves.then_some((line, gap));
@@ -251,6 +317,16 @@ impl MixerPage {
     fn dropped(&mut self, line: &Line, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, gap)) = self.target.take().filter(|(target, _)| target == line) {
             self.relocate(*line, gap, window, cx);
+        }
+    }
+
+    fn dropped_program(&mut self, dragged: &DraggedProgram, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if dragged.strip == to {
+            return;
+        }
+        let program = (dragged.program.as_str(), &*dragged.title);
+        if let Err(e) = add_program(&self.sources, &self.settings, program, None, to, cx) {
+            window.push_notification(Notification::error(format!("{} cannot be moved: {e}", dragged.title)), cx);
         }
     }
 
@@ -269,12 +345,152 @@ impl MixerPage {
         self.relocate(line, gap, window, cx);
     }
 
+    fn sources_of(&self, strip: usize, cx: &App) -> Vec<Source> {
+        self.sources.read(cx).of(strip, self.mixer.read(cx), self.settings.read(cx))
+    }
+
+    /// The height of the part under a strip.
+    fn sources_height(&self, strip: usize, cx: &App) -> Pixels {
+        if !self.open_strips.contains(&strip) {
+            return px(0.);
+        }
+        SOURCE_HEIGHT * self.sources_of(strip, cx).len() as f32 + ADD_HEIGHT
+    }
+
+    /// Where the strip at a place starts, below the buses.
+    fn top(&self, place: usize, cx: &App) -> Pixels {
+        let above = self.settings.read(cx).strips().into_iter().take(place);
+        above.map(|strip| CELL_HEIGHT + self.sources_height(strip, cx)).fold(px(0.), |sum, height| sum + height)
+    }
+
+    /// Creates the sliders of the open strips and moves them to the volumes Windows reports.
+    fn update_volumes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for strip in self.open_strips.clone() {
+            for source in self.sources_of(strip, cx) {
+                let Ok((item, volume)) = source.volume else { continue };
+                let slider = self.volumes.entry(item.clone()).or_insert_with(|| {
+                    let slider = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.));
+                    cx.subscribe(&slider, move |this, _, event: &SliderEvent, cx| {
+                        if let SliderEvent::Change(level) = event {
+                            let (level, now) = (level.end() / 100., cx.background_executor().now());
+                            this.change_source(cx, |sources| sources.set_level(item.clone(), level, now));
+                        }
+                    })
+                    .detach();
+                    slider
+                });
+                let level = (volume.level * 100.).round();
+                if slider.read(cx).value().end() != level {
+                    slider.update(cx, |slider, cx| slider.set_value(level, window, cx));
+                }
+            }
+        }
+    }
+
+    fn change_source(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut Sources)) {
+        self.sources.update(cx, |sources, cx| {
+            change(sources);
+            cx.notify();
+        });
+    }
+
+    /// The input device and the programs of a strip, and a button to add more.
+    fn sources_list(&self, strip: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let line = Line::Strip(strip);
+        let sources = self.sources_of(strip, cx);
+        let rows: Vec<_> =
+            sources.into_iter().enumerate().map(|(i, source)| self.source(strip, i, source, cx)).collect();
+        let text = if strip < DEVICE_BUSES { "Add application or device" } else { "Add application" };
+        let add = Button::new(("add-source", strip))
+            .ghost()
+            .small()
+            .w_full()
+            .justify_start()
+            .icon(IconName::Plus)
+            .label(text)
+            .accessibility_label(format!("{}, {}", self.word(line, cx), text.to_lowercase()))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_sources(strip, cx)));
+        tile(false, cx)
+            .group_drag_over::<DraggedProgram>(strip_group(strip), |style| style.border_color(rgb(THUMB)))
+            .w(STRIP_WIDTH)
+            .h(self.sources_height(strip, cx))
+            .v_flex()
+            .overflow_hidden()
+            .children(rows)
+            .child(div().flex_1().h_flex().px_1().child(add))
+    }
+
+    /// One line under a strip. A program can be dragged to another strip by its icon or name.
+    fn source(&self, strip: usize, i: usize, source: Source, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let index = strip * 100 + i;
+        let grey = cx.theme().muted_foreground;
+        let title = SharedString::from(source.title);
+        let tooltip = title.clone();
+        let icon = match &source.program {
+            Some(program) => program_icon(self.sources.read(cx).icon(program), cx),
+            None => Icon::new(IconName::Mic).small().text_color(grey).into_any_element(),
+        };
+        let name = div()
+            .id(("source-title", index))
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .h_flex()
+            .gap_2()
+            .child(icon)
+            .child(div().flex_1().min_w_0().truncate().text_sm().child(title.clone()))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx));
+        // Windows' own sounds cannot be moved.
+        let name = match source.program.filter(|program| program != SYSTEM_SOUNDS) {
+            Some(program) => {
+                let (dragged, title) = (DraggedProgram { program, title: title.clone(), strip }, title.clone());
+                name.cursor_grab()
+                    .on_drag(dragged, move |_, mouse, _, cx| cx.new(|_| Dragged { name: title.clone(), mouse }))
+            }
+            None => name,
+        };
+        let row = div()
+            .id(("source", index))
+            .role(Role::Group)
+            .aria_label(title.clone())
+            .test_support()
+            .flex_none()
+            .h(SOURCE_HEIGHT)
+            .h_flex()
+            .gap_1()
+            .px_2()
+            .child(name);
+        let (item, Volume { level, mute }) = match source.volume {
+            Ok(volume) => volume,
+            Err(note) => return row.child(div().flex_none().text_xs().text_color(grey).child(note)),
+        };
+        let slider = self.volumes.get(&item).map(|slider| {
+            let slider = Slider::new(slider)
+                .accessibility_label(format!("{title}, volume"))
+                .bg(if mute { rgb(MUTED_TRACK) } else { rgb(GREEN).opacity(0.4) })
+                .text_color(rgb(THUMB));
+            self.with_track(slider, Control::Source(item.clone()), level, KNOB / SLIDER_SCALE, !mute)
+        });
+        let button = speaker(("source-mute", index), !mute, cx)
+            .toggled(mute)
+            .accessibility_label(format!("Mute {title}"))
+            .tooltip(if mute { "Unmute" } else { "Mute" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let now = cx.background_executor().now();
+                this.change_source(cx, |sources| sources.set_mute(item.clone(), !mute, now));
+            }));
+        row.child(button)
+            .child(div().flex_none().w(px(92.)).px_1().children(slider))
+            .child(div().flex_none().w(px(34.)).h_flex().justify_end().text_xs().child(format!("{:.0}%", level * 100.)))
+    }
+
     /// A line where the dragged strip or bus would go.
     fn mark(&self, strips: bool, cx: &App) -> Option<impl IntoElement + use<>> {
         let (line, gap) = self.target.filter(|_| cx.has_active_drag())?;
         let mark = div().absolute().bg(rgb(THUMB));
         match line {
-            Line::Strip(_) if strips => Some(mark.left_0().w_full().h(px(4.)).top(CELL_HEIGHT * gap as f32 - px(2.))),
+            Line::Strip(_) if strips => Some(mark.left_0().w_full().h(px(4.)).top(self.top(gap, cx) - px(2.))),
             Line::Bus(_) if !strips => Some(mark.top_0().h_full().w(px(4.)).left(CELL_WIDTH * gap as f32 - px(2.))),
             _ => None,
         }
@@ -300,8 +516,29 @@ impl MixerPage {
         let title = format!("{} · {} · Output device", self.word(line, cx), line.position());
         let mixer = self.mixer.clone();
         self.open(line, Extra::Output, title.clone(), px(720.), cx, move |window, cx| {
-            cx.new(|cx| Outputs::new(bus, title, mixer, window, cx))
+            cx.new(|cx| Outputs::new(line, title, mixer, None, window, cx))
         });
+    }
+
+    pub fn open_sources(&mut self, strip: usize, cx: &mut Context<Self>) {
+        let line = Line::Strip(strip);
+        let title = format!("{} · {} · Add", self.word(line, cx), line.position());
+        let (mixer, sources) = (self.mixer.clone(), self.sources.clone());
+        let (settings, programs) = (self.settings.clone(), self.programs.clone());
+        self.open(line, Extra::Sources, title.clone(), px(720.), cx, move |window, cx| {
+            cx.new(|cx| {
+                let applications = Applications::new(sources, settings, programs, window, cx);
+                Outputs::new(line, title, mixer, Some(applications), window, cx)
+            })
+        });
+    }
+
+    pub fn toggle_sources(&mut self, strip: usize, cx: &mut Context<Self>) {
+        if !self.open_strips.remove(&strip) {
+            self.open_strips.insert(strip);
+        }
+        // The cells are drawn first; the headings follow one frame later if the end of the page moves.
+        cx.notify();
     }
 
     /// Opens the window, or brings it to the front if it is already open.
@@ -480,12 +717,38 @@ impl MixerPage {
 
     fn strip_heading(&self, i: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
         let line = Line::Strip(i);
-        // Room for an icon if any strip has one, so that the names stay in line.
-        let icons = (0..8).any(|i| self.settings.read(cx).icon(Line::Strip(i)).is_some());
+        let open = self.open_strips.contains(&i);
+        let word = self.word(line, cx);
+        let arrow = if open { IconName::ChevronDown } else { IconName::ChevronRight };
+        let expand = Button::new(("expand", i))
+            .ghost()
+            .w(px(28.))
+            .h(px(32.))
+            .p_0()
+            .child(Icon::new(arrow).size(px(22.)))
+            .aria_expanded(open)
+            .accessibility_label(format!("{word}, applications and devices"))
+            .tooltip(if open { "Hide applications and devices" } else { "Show applications and devices" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !cx.has_active_drag() {
+                    this.toggle_sources(i, cx);
+                }
+            }));
         self.heading(line, self.mixer.read(cx).strip(i).mute, cx)
+            .group_drag_over::<DraggedProgram>(strip_group(i), |style| style.border_color(rgb(THUMB)))
             .flex()
             .items_center()
-            .when(icons, |this| this.child(div().flex_none().w(px(30.)).pl(px(6.)).children(self.icon(line, cx))))
+            .child(
+                div()
+                    .v_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_0p5()
+                    .w(px(30.))
+                    .pl(px(2.))
+                    .children(self.icon(line, cx))
+                    .child(expand),
+            )
             .child(div().flex_1().min_w_0().child(self.name_and_position(line, cx)))
             .child(div().flex_none().w(px(142.)).px_2().child(self.controls(line, cx)))
     }
@@ -494,7 +757,7 @@ impl MixerPage {
         let line = Line::Bus(i);
         let mixer = self.mixer.read(cx);
         let bus = mixer.bus(i);
-        let missing = !mixer.device_available(i);
+        let missing = !mixer.device_available(line);
         self.heading(line, bus.mute, cx)
             .v_flex()
             .pt_1()
@@ -600,26 +863,30 @@ impl MixerPage {
                     // A press on or beside the controls must not also count as a click on the cell.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(button)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pr_1()
-                            .capture_any_mouse_down(press)
-                            .child(Bigger(self.with_track(slider, fader, level, on).into_any_element())),
-                    ),
+                    .child(div().flex_1().min_w_0().pr_1().capture_any_mouse_down(press).child(Bigger(
+                        self.with_track(slider, Control::Fader(fader), part(level), KNOB, on).into_any_element(),
+                    ))),
             )
             .child(div().h_flex().justify_end().text_xs().child(percent(level)))
     }
 
-    /// Notes where the slider is drawn, for its meter.
-    fn with_track(&self, slider: Slider, fader: Fader, level: f32, on: bool) -> impl IntoElement + use<> {
+    /// Notes where the slider is drawn, for its meter. While it is not `on`, no sound passes and it has none.
+    fn with_track(
+        &self,
+        slider: Slider,
+        control: Control,
+        place: f32,
+        knob: Pixels,
+        on: bool,
+    ) -> impl IntoElement + use<> {
         let tracks = self.tracks.clone();
         let note = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
                 let visible = window.content_mask().bounds;
-                tracks.borrow_mut().push(Track { fader, level, bounds, visible });
+                if on {
+                    tracks.borrow_mut().push(Track { control, place, knob, bounds, visible });
+                }
             },
         );
         let track = div()
@@ -674,15 +941,24 @@ impl MixerPage {
                                 .v_flex()
                                 .relative()
                                 .top(offset.y)
-                                .children(strips.map(|i| self.strip_heading(i, cx)))
+                                .children(strips.map(|i| {
+                                    let open = self.open_strips.contains(&i);
+                                    let drop = cx.listener(move |this, dragged: &DraggedProgram, window, cx| {
+                                        this.dropped_program(dragged, i, window, cx);
+                                    });
+                                    let heading = div().v_flex().group(strip_group(i)).on_drop(drop);
+                                    let heading = heading.child(self.strip_heading(i, cx));
+                                    heading.when(open, |this| this.child(self.sources_list(i, cx)))
+                                }))
                                 .children(self.mark(true, cx)),
                         ),
                     )
                     .child(div().relative().flex_1().min_w_0().h_full().scrollbar(&self.scroll, Both).child(
                         div().id("cells").size_full().overflow_scroll().track_scroll(&self.scroll).child(
-                            div().v_flex().w(CELL_WIDTH * 8.).children(
-                                strips.map(|strip| div().flex().children(buses.map(|bus| self.cell(strip, bus, cx)))),
-                            ),
+                            div().v_flex().w(CELL_WIDTH * 8.).children(strips.map(|strip| {
+                                let row = div().flex().flex_none().h(CELL_HEIGHT + self.sources_height(strip, cx));
+                                row.items_start().children(buses.map(|bus| self.cell(strip, bus, cx)))
+                            })),
                         ),
                     )),
             )
@@ -703,6 +979,11 @@ fn corner() -> impl IntoElement {
     div().flex_none().h_flex().justify_center().w(STRIP_WIDTH).h(BUS_HEIGHT).text_lg().font_semibold().child("Mixes")
 }
 
+/// A strip with everything below it lights up when a program is held over it.
+fn strip_group(strip: usize) -> SharedString {
+    format!("strip-{strip}").into()
+}
+
 /// One rectangle of the grid, tinted red when muted.
 fn tile(muted: bool, cx: &App) -> gpui_kit::Div {
     let theme = cx.theme();
@@ -713,7 +994,15 @@ fn tile(muted: bool, cx: &App) -> gpui_kit::Div {
     })
 }
 
-/// The name beside the mouse while a strip or bus is dragged. Small, so that the mark stays in sight.
+/// A program on its way to another strip.
+struct DraggedProgram {
+    program: String,
+    title: SharedString,
+    /// Where it comes from.
+    strip: usize,
+}
+
+/// The name beside the mouse while something is dragged. Small, so that the mark stays in sight.
 struct Dragged {
     name: SharedString,
     /// The mouse, seen from the corner of the heading.
@@ -857,6 +1146,7 @@ fn message(connection: Connection) -> Option<String> {
 impl Render for MixerPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tracks.borrow_mut().clear();
+        self.update_volumes(window, cx);
         let mixer = self.mixer.read(cx);
         let restarting = "Voicemeeter is being restarted. The mixer returns in a few seconds.";
         match if mixer.is_paused() { Some(restarting.into()) } else { message(mixer.connection()) } {

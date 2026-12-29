@@ -1,10 +1,12 @@
 //! The window: title bar, sidebar, and the two loops that keep the page up to date.
 
 use crate::device_names::{self, DeviceNames, VirtualDevice, original_name};
-use crate::mixer::{Connection, Mixer};
+use crate::mixer::{Connection, Line, Mixer};
 use crate::mixer_page::{Meters, MixerPage};
+use crate::programs::Programs;
 use crate::remote::{ConnectError, Remote};
 use crate::settings::{SavedFormat, Settings, WindowsRename};
+use crate::sources::{Sources, read_icons};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollbarMode;
@@ -48,6 +50,7 @@ pub struct Shell {
     settings: Entity<Settings>,
     pub page: Entity<MixerPage>,
     pub meters: Entity<Meters>,
+    pub sources: Entity<Sources>,
     /// Voicemeeter's devices, as Windows last listed them.
     devices: Vec<VirtualDevice>,
     /// Not minimized.
@@ -60,6 +63,7 @@ impl Shell {
     pub fn new(
         remote: Result<Arc<dyn Remote>, ConnectError>,
         devices: Option<Arc<dyn DeviceNames>>,
+        programs: Option<Arc<dyn Programs>>,
         settings: Settings,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -70,7 +74,16 @@ impl Shell {
             mixer
         });
         let settings = cx.new(|_| settings);
-        let page = cx.new(|cx| MixerPage::new(mixer.clone(), settings.clone(), devices.clone(), window, cx));
+        let sources = cx.new(|_| Sources::default());
+        let page = cx.new(|cx| {
+            let (sources, programs) = (sources.clone(), programs.clone());
+            MixerPage::new(mixer.clone(), settings.clone(), devices.clone(), sources, programs, window, cx)
+        });
+        if let Some(programs) = programs {
+            Self::read_programs(programs.clone(), window, cx);
+            Self::listen_to_programs(programs.clone(), cx);
+            Self::write_programs(programs, window, cx);
+        }
 
         cx.spawn(async move |this, cx| {
             let mut last = Instant::now();
@@ -112,18 +125,28 @@ impl Shell {
                     // Cleared before reading, so a change during the reading causes another one.
                     devices.changed().store(false, Ordering::Release);
                     let (remote, names) = (remote.clone(), devices.clone());
-                    let read = async move { (remote.outputs(), names.list()) };
-                    let (outputs, list) = cx.background_executor().spawn(read).await;
+                    let read = async move { (remote.outputs(), remote.inputs(), names.list()) };
+                    let (outputs, inputs, list) = cx.background_executor().spawn(read).await;
                     let shown = this.update(cx, |this, cx| {
                         match list {
                             Ok(list) => {
                                 this.page.update(cx, |page, cx| page.set_formats(&list, cx));
+                                let strips = list.iter().filter_map(|device| match device.pin {
+                                    Line::Strip(i) => Some((i, device.id.clone())),
+                                    Line::Bus(_) => None,
+                                });
+                                let strips = strips.collect();
+                                this.sources.update(cx, |sources, cx| {
+                                    sources.set_devices(strips);
+                                    cx.notify();
+                                });
                                 this.devices = list;
                             }
                             Err(e) => log::error!("the formats of the Windows devices cannot be read: {e}"),
                         }
                         this.mixer.update(cx, |mixer, cx| {
                             mixer.set_outputs(outputs);
+                            mixer.set_inputs(inputs);
                             cx.notify();
                         })
                     });
@@ -137,7 +160,166 @@ impl Shell {
         cx.observe_window_visibility(window, |this, visibility, _, _| this.visible = visibility.is_visible()).detach();
         let meters = cx.new(|cx| page.read(cx).meters());
         let accelerated = settings.read(cx).hardware_acceleration;
-        Self { mixer, settings, page, meters, devices: Vec::new(), visible: window.is_visible(), accelerated }
+        Self { mixer, settings, page, meters, sources, devices: Vec::new(), visible: window.is_visible(), accelerated }
+    }
+
+    /// Reads the programs and microphones again whenever Windows reports a change.
+    fn read_programs(programs: Arc<dyn Programs>, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(STEP).await;
+                if !programs.changed().load(Ordering::Acquire) {
+                    continue;
+                }
+                cx.background_executor().timer(SETTLE).await;
+                // Cleared before reading, so a change during the reading causes another one.
+                programs.changed().store(false, Ordering::Release);
+                let reader = programs.clone();
+                let listing = match cx.background_executor().spawn(async move { reader.list() }).await {
+                    Ok(listing) => listing,
+                    Err(e) => {
+                        log::error!("the programs that play sound cannot be read: {e}");
+                        continue;
+                    }
+                };
+                let again = this.update(cx, |this, cx| {
+                    let now = cx.background_executor().now();
+                    let again = this.sources.update(cx, |sources, cx| {
+                        let (changed, again) = sources.update(listing, now);
+                        if changed || !again {
+                            cx.notify();
+                        }
+                        again
+                    });
+                    this.route_waiting(cx);
+                    (again, this.sources.read(cx).without_icon(this.settings.read(cx)))
+                });
+                let (again, files) = match again {
+                    Ok((again, files)) => (Ok(again), files),
+                    Err(e) => (Err(e), Vec::new()),
+                };
+                if !files.is_empty() {
+                    let reader = programs.clone();
+                    let icons = cx.background_executor().spawn(async move { read_icons(&*reader, files) }).await;
+                    this.update(cx, |this, cx| {
+                        this.sources.update(cx, |sources, cx| {
+                            sources.add_icons(icons);
+                            cx.notify();
+                        })
+                    })
+                    .ok();
+                }
+                match again {
+                    Ok(true) => programs.changed().store(true, Ordering::Release),
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Moves the bars of the programs and microphones, and notes where each program is heard. Windows does not report
+    /// sound, so it is asked again and again, but only while the sources of a strip are shown.
+    fn listen_to_programs(programs: Arc<dyn Programs>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(STEP).await;
+                let items = this.read_with(cx, |this, cx| {
+                    let shown = this.visible && this.page.read(cx).shows_sources();
+                    shown.then(|| this.meters.read(cx).sources())
+                });
+                let Ok(items) = items else { break };
+                let Some(items) = items else { continue };
+                let reader = programs.clone();
+                let read = async move { (reader.peaks(&items).into_iter().zip(items), reader.sounds()) };
+                let (peaks, sounds) = cx.background_executor().spawn(read).await;
+                let heard = this.update(cx, |this, cx| {
+                    let now = cx.background_executor().now();
+                    this.meters.update(cx, |meters, cx| {
+                        if meters.hear(peaks.map(|(peak, item)| (item, peak)).collect()) {
+                            cx.notify();
+                        }
+                    });
+                    this.sources.update(cx, |sources, cx| {
+                        if sources.hear(&sounds, now) {
+                            cx.notify();
+                        }
+                    });
+                });
+                if heard.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Sends programs that have opened a device to the strip the user chose before. Only once: from then on, Windows
+    /// remembers it, and the user may choose otherwise there.
+    fn route_waiting(&mut self, cx: &mut Context<Self>) {
+        let sources = self.sources.read(cx);
+        let applications = &self.settings.read(cx).applications;
+        let due = applications.iter().filter(|(program, application)| {
+            application.waiting && sources.is_open(program) && sources.has_device(application.strip())
+        });
+        let due: Vec<_> = due.map(|(program, application)| (program.clone(), application.strip())).collect();
+        let now = cx.background_executor().now();
+        for (program, strip) in due {
+            self.sources.update(cx, |sources, _| sources.route(&program, Some(strip), now));
+            let saved = self.settings.update(cx, |settings, cx| {
+                cx.notify();
+                settings.change(|s| s.applications.get_mut(&program).unwrap().waiting = false)
+            });
+            if let Err(e) = saved {
+                log::error!("the settings cannot be saved: {e}");
+            }
+        }
+    }
+
+    /// Carries out the changes of volumes and devices one after the other.
+    fn write_programs(programs: Arc<dyn Programs>, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(STEP).await;
+                let due = this.update(cx, |this, cx| {
+                    let now = cx.background_executor().now();
+                    this.sources.update(cx, |sources, _| (sources.take_writes(), sources.take_unmoved(now)))
+                });
+                let Ok((writes, unmoved)) = due else { break };
+                let mut errors: Vec<String> = unmoved
+                    .into_iter()
+                    .map(|title| {
+                        format!(
+                            "{title} still plays on another device. It probably chooses its device itself: \
+                             change it in the settings of {title}."
+                        )
+                    })
+                    .collect();
+                if !writes.is_empty() {
+                    let writer = programs.clone();
+                    let work =
+                        async move { writes.iter().filter_map(|write| write.send(&*writer).err()).collect::<Vec<_>>() };
+                    let refused = cx.background_executor().spawn(work).await;
+                    if !refused.is_empty() {
+                        programs.changed().store(true, Ordering::Release);
+                        this.update(cx, |this, cx| {
+                            this.sources.update(cx, |sources, cx| {
+                                sources.forget_asked();
+                                cx.notify();
+                            })
+                        })
+                        .ok();
+                        errors.extend(refused);
+                    }
+                }
+                for error in errors {
+                    let error = Notification::error(error);
+                    this.update_in(cx, |_, window, cx| window.push_notification(error, cx)).ok();
+                }
+            }
+        })
+        .detach();
     }
 
     /// Voicemeeter has to be restarted for a buffer, so that is left to the user.
@@ -349,7 +531,7 @@ impl Render for Problem {
 pub mod tests {
     use super::*;
     use crate::device_names::fake::Fake as FakeDevices;
-    use crate::mixer::Line;
+    use crate::programs::{Item, fake::Fake as FakePrograms};
     use crate::remote::fake::Fake;
     use crate::remote::{Kind, Output, Stage};
     use gpui_kit::test::TestWindowExt as _;
@@ -369,9 +551,20 @@ pub mod tests {
         width: f32,
         height: f32,
     ) -> AnyWindowHandle {
+        open_with_programs(cx, remote, devices, Arc::new(FakePrograms::new(&[])), settings, size(px(width), px(height)))
+    }
+
+    pub fn open_with_programs(
+        cx: &mut TestAppContext,
+        remote: Arc<Fake>,
+        devices: Arc<FakeDevices>,
+        programs: Arc<FakePrograms>,
+        settings: Settings,
+        size: gpui_kit::Size<gpui_kit::Pixels>,
+    ) -> AnyWindowHandle {
         cx.update(gpui_kit::init);
-        let window = cx.open_window(size(px(width), px(height)), |window, cx| {
-            let shell = cx.new(|cx| Shell::new(Ok(remote), Some(devices), settings, window, cx));
+        let window = cx.open_window(size, |window, cx| {
+            let shell = cx.new(|cx| Shell::new(Ok(remote), Some(devices), Some(programs), settings, window, cx));
             Root::new(shell, window, cx)
         });
         advance(cx, 300);
@@ -557,9 +750,10 @@ pub mod tests {
         let devices = Arc::new(FakeDevices::new(|_| String::new()));
         let settings = Settings::default();
         let window =
-            cx.add_window(|window, cx| Shell::new(Ok(fake.clone()), Some(devices.clone()), settings, window, cx));
+            cx.add_window(|window, cx| Shell::new(Ok(fake.clone()), Some(devices.clone()), None, settings, window, cx));
         let shell = window.root(cx).unwrap();
-        let available = |cx: &mut TestAppContext| shell.read_with(cx, |s, cx| s.mixer.read(cx).device_available(0));
+        let available =
+            |cx: &mut TestAppContext| shell.read_with(cx, |s, cx| s.mixer.read(cx).device_available(Line::Bus(0)));
         advance(cx, 300);
         assert!(available(cx));
         fake.state().outputs.clear();
@@ -603,6 +797,8 @@ pub mod tests {
         ]
         .map(device)
         .into();
+        fake.state().inputs =
+            [(Kind::Wdm, "Microphone (Example)"), (Kind::Mme, "Microphone (Example)")].map(device).into();
         let clock = fake.clone();
         std::thread::spawn(move || {
             for step in 0..u32::MAX {
@@ -624,12 +820,38 @@ pub mod tests {
                 let settings = Settings::default();
                 cx.new(|cx| {
                     let devices = Arc::new(FakeDevices::new(crate::device_names::original_name));
-                    let shell = Shell::new(Ok(fake), Some(devices), settings, window, cx);
+                    let programs = Arc::new(FakePrograms::new(&[
+                        ("Discord.exe", "Strip(6)", true),
+                        ("Browser.exe", "Strip(5)", true),
+                        ("Steam.exe", "Strip(5)", false),
+                        (crate::programs::SYSTEM_SOUNDS, "Strip(5)", false),
+                        ("A game with a long name.exe", "Strip(7)", true),
+                    ]));
+                    programs.change(|listing| {
+                        listing.sessions[1].volume.level = 0.6;
+                        listing.sessions[2].volume.mute = true;
+                        // Real icons, to see that they are drawn well.
+                        for (session, file) in listing.sessions.iter_mut().zip(["explorer", "notepad", "regedit"]) {
+                            session.file = format!("C:/Windows/{file}.exe").into();
+                        }
+                    });
+                    let browser = Item::Program { program: "Browser.exe".into(), device: "Strip(5)".into() };
+                    let sounds =
+                        Item::Program { program: crate::programs::SYSTEM_SOUNDS.into(), device: "Strip(5)".into() };
+                    programs.peaks.lock().unwrap().extend([(browser, 0.25), (sounds, 0.03)]);
+                    let shell = Shell::new(Ok(fake), Some(devices), Some(programs), settings, window, cx);
                     shell.mixer.update(cx, |mixer, _| {
                         mixer.step(Instant::now());
                         mixer.set_cell(6, 0, crate::mixer::Cell::Muted);
                         mixer.set_cell(0, 6, crate::mixer::Cell::Muted);
                     });
+                    if std::env::var_os("PREVIEW_SOURCES").is_some() {
+                        shell.page.update(cx, |page, cx| {
+                            page.toggle_sources(0, cx);
+                            page.toggle_sources(5, cx);
+                            page.open_sources(0, cx);
+                        });
+                    }
                     if std::env::var_os("PREVIEW_EFFECTS").is_some() {
                         shell.page.update(cx, |page, cx| page.open_effects(crate::mixer::Line::Strip(0), cx));
                     }

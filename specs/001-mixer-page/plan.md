@@ -95,6 +95,8 @@ src/
 ├── mixer_page.rs        # Grid, headings, cells, sound level bars
 ├── properties.rs        # Window of a strip or bus: name, Windows format and buffer
 ├── buffers.rs           # Buffers of the virtual devices, with the restart of Voicemeeter they need
+├── programs.rs          # Applications and microphones in Windows, with their volume
+├── sources.rs           # Which of them belong to which strip
 ├── icons.rs             # The icons to choose from
 ├── effects.rs           # Window of a strip or bus: its sound effects
 ├── outputs.rs           # Window of A1-A5: the output device, and the ASIO patch
@@ -193,4 +195,5 @@ tasks, and each has a fallback.
 | Principle III allows only the Remote API. The buffer of a virtual device is written to Voicemeeter's own registry values instead, and Voicemeeter is restarted | The user asked for it, and the Remote API has no parameter for it. It is written only while Voicemeeter is closed, only after "Apply", and only in `buffers.rs`. All settings are saved before and compared after | Leaving it to Voicemeeter's menu, which the user did not want. Sending it to the driver directly: not documented, and the licence forbids finding out how |
 | An undocumented Windows device property is read to find the device of each strip and bus | It is the only value found that names the driver's pin and stays the same after a rename. If it is missing, nothing is renamed | Names change with this very feature. Windows' device ids differ on every computer and after a driver reinstall. The order of a list is not guaranteed |
 | An undocumented Windows interface (`IPolicyConfig`) sets the default format of a Voicemeeter device | Windows has no documented way to set it, and the user asked for it. It is used only for this, only for Voicemeeter's own devices, only after "Apply", and stays inside `device_names.rs`. The format is read back afterwards | Opening the Windows sound panel instead: it cannot be opened at one device's format reliably, and the user asked for the list in the application |
+| An undocumented Windows interface (`AudioPolicyConfig`) gives an application its playback device | Windows has no documented way, and the user asked to add applications to strips. It is what the Windows settings and EarTrumpet use, is only called after a click or for a waiting application, and is read back afterwards | Changing the default device of Windows would move all applications |
 | Fallback only: an undocumented Windows interface for renaming | Microsoft's documentation says applications cannot change device names, although Windows allowed opening them for writing | The documented way is tried first. The fallback is used only if that test fails |

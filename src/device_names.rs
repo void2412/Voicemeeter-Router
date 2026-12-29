@@ -4,6 +4,7 @@
 use crate::buffers;
 use crate::mixer::Line;
 use crate::settings::SavedFormat;
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_DeviceDesc;
@@ -11,7 +12,8 @@ use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, PROPERTYKEY, S_OK};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_EXCLUSIVE, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, EDataFlow, ERole,
     IAudioClient, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eRender,
+    PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eConsole,
+    eMultimedia, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -20,8 +22,9 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, STGM_READ, STGM_READWRITE,
 };
 use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
+use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use windows::core::{GUID, HRESULT, HSTRING, IUnknown, PCWSTR, Result, implement, interface};
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface as _, PCWSTR, Result, implement, interface};
 
 /// The path of the driver's pin. Undocumented, only read. It stays the same after a rename.
 const DRIVER_PATH: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x233164c8_1b2c_4c7d_bc68_b671687a2567), pid: 1 };
@@ -246,7 +249,7 @@ impl DeviceNames for Windows {
     }
 }
 
-fn enumerator() -> Result<IMMDeviceEnumerator> {
+pub fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
@@ -353,6 +356,76 @@ fn set_format(id: &str, format: &Format) -> Result<()> {
         }
         Ok(())
     }
+}
+
+/// Undocumented. It is what the volume mixer in the Windows settings uses to give a program its own device.
+/// Windows 10 has it under another id, `OLD_AUDIO_POLICY`.
+#[interface("ab3d4648-e242-459f-b02f-541c70306324")]
+unsafe trait IAudioPolicyConfig: IUnknown {
+    // Three of every WinRT interface, and 19 about other things.
+    fn unused_01(&self) -> HRESULT;
+    fn unused_02(&self) -> HRESULT;
+    fn unused_03(&self) -> HRESULT;
+    fn unused_04(&self) -> HRESULT;
+    fn unused_05(&self) -> HRESULT;
+    fn unused_06(&self) -> HRESULT;
+    fn unused_07(&self) -> HRESULT;
+    fn unused_08(&self) -> HRESULT;
+    fn unused_09(&self) -> HRESULT;
+    fn unused_10(&self) -> HRESULT;
+    fn unused_11(&self) -> HRESULT;
+    fn unused_12(&self) -> HRESULT;
+    fn unused_13(&self) -> HRESULT;
+    fn unused_14(&self) -> HRESULT;
+    fn unused_15(&self) -> HRESULT;
+    fn unused_16(&self) -> HRESULT;
+    fn unused_17(&self) -> HRESULT;
+    fn unused_18(&self) -> HRESULT;
+    fn unused_19(&self) -> HRESULT;
+    fn unused_20(&self) -> HRESULT;
+    fn unused_21(&self) -> HRESULT;
+    fn unused_22(&self) -> HRESULT;
+    fn set_application_device(&self, process: u32, flow: EDataFlow, role: ERole, device: *mut c_void) -> HRESULT;
+    fn application_device(&self, process: u32, flow: EDataFlow, role: ERole, device: *mut HSTRING) -> HRESULT;
+}
+
+const OLD_AUDIO_POLICY: GUID = GUID::from_u128(0x2a59116d_6c4f_45e0_a74f_707e3fef9258);
+/// Around the id of a playback device.
+const PLAYBACK_DEVICE: (&str, &str) = (r"\\?\SWD#MMDEVAPI#", "#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
+
+fn audio_policy() -> Result<IAudioPolicyConfig> {
+    unsafe {
+        let factory: IUnknown = RoGetActivationFactory(&HSTRING::from("Windows.Media.Internal.AudioPolicyConfig"))?;
+        factory.cast().or_else(|_| {
+            let mut old = std::ptr::null_mut();
+            factory.query(&OLD_AUDIO_POLICY, &mut old).ok()?;
+            Ok(IAudioPolicyConfig::from_raw(old))
+        })
+    }
+}
+
+/// The playback device chosen for a program in Windows; `None` if it uses the default one.
+pub fn application_device(process: u32) -> Result<Option<String>> {
+    let mut device = HSTRING::new();
+    unsafe { audio_policy()?.application_device(process, eRender, eMultimedia, &mut device).ok()? };
+    let device = device.to_string_lossy();
+    let id = device.strip_prefix(PLAYBACK_DEVICE.0).and_then(|rest| rest.strip_suffix(PLAYBACK_DEVICE.1));
+    Ok(id.map(str::to_owned))
+}
+
+/// Windows remembers it for the program's file and moves what is playing. `None` returns to the default device.
+pub fn set_application_device(process: u32, device: Option<&str>) -> Result<()> {
+    let (before, after) = PLAYBACK_DEVICE;
+    let name = device.map(|id| HSTRING::from(format!("{before}{id}{after}"))).unwrap_or_default();
+    let policy = audio_policy()?;
+    for role in [eMultimedia, eConsole] {
+        // SAFETY: an HSTRING is one pointer, and Windows only reads it during the call.
+        unsafe { policy.set_application_device(process, eRender, role, std::mem::transmute_copy(&name)).ok()? };
+    }
+    if application_device(process)?.as_deref() != device {
+        return Err(windows::core::Error::new(E_FAIL, "Windows kept the old device"));
+    }
+    Ok(())
 }
 
 impl Format {

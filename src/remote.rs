@@ -47,7 +47,7 @@ pub enum ConnectError {
     Refused(Code),
 }
 
-/// Everything except `outputs` must be called from one thread.
+/// Everything except `outputs` and `inputs` must be called from one thread.
 /// Where to measure, with the numbers of the Remote API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -72,6 +72,8 @@ pub trait Remote: Send + Sync {
     fn level(&self, stage: Stage, channel: usize) -> Result<f32, Code>;
     /// Slow (about 80 ms); call it in the background.
     fn outputs(&self) -> Vec<Output>;
+    /// The devices a hardware strip can listen to. As slow.
+    fn inputs(&self) -> Vec<Output>;
 }
 
 type Plain = unsafe extern "system" fn() -> i32;
@@ -97,6 +99,8 @@ pub struct Dll {
     level: GetLevel,
     output_count: Plain,
     output: DeviceDesc,
+    input_count: Plain,
+    input: DeviceDesc,
 }
 
 impl Dll {
@@ -118,6 +122,8 @@ impl Dll {
                 level: function(dll, s!("VBVMR_GetLevel"))?,
                 output_count: function(dll, s!("VBVMR_Output_GetDeviceNumber"))?,
                 output: function(dll, s!("VBVMR_Output_GetDeviceDescW"))?,
+                input_count: function(dll, s!("VBVMR_Input_GetDeviceNumber"))?,
+                input: function(dll, s!("VBVMR_Input_GetDeviceDescW"))?,
             };
             // Without a login there is nothing to log out of, so `this` must not be dropped.
             let this = std::mem::ManuallyDrop::new(this);
@@ -222,12 +228,22 @@ impl Remote for Dll {
     }
 
     fn outputs(&self) -> Vec<Output> {
+        self.devices(self.output_count, self.output)
+    }
+
+    fn inputs(&self) -> Vec<Output> {
+        self.devices(self.input_count, self.input)
+    }
+}
+
+impl Dll {
+    fn devices(&self, count: Plain, device: DeviceDesc) -> Vec<Output> {
         let _logged_in = self.logged_in.read().unwrap();
-        let count = unsafe { (self.output_count)() };
+        let count = unsafe { count() };
         (0..count)
             .filter_map(|i| {
                 let (mut kind, mut name, mut hardware) = (0, [0u16; 1024], [0u16; 1024]);
-                let result = unsafe { (self.output)(i, &mut kind, name.as_mut_ptr(), hardware.as_mut_ptr()) };
+                let result = unsafe { device(i, &mut kind, name.as_mut_ptr(), hardware.as_mut_ptr()) };
                 let kind = match kind {
                     1 => Kind::Mme,
                     3 => Kind::Wdm,
@@ -257,6 +273,7 @@ pub mod fake {
         /// What each channel plays; silence if missing.
         pub levels: HashMap<(Stage, usize), f32>,
         pub outputs: Vec<Output>,
+        pub inputs: Vec<Output>,
         pub edition: i32,
         pub online: bool,
         /// Every accepted write, as `parameter=value`.
@@ -301,6 +318,8 @@ pub mod fake {
                 if i < 5 {
                     texts.insert(format!("Bus[{i}].device.name"), String::new());
                     numbers.insert(format!("Bus[{i}].device.type"), 0.0);
+                    texts.insert(format!("Strip[{i}].device.name"), String::new());
+                    numbers.insert(format!("Strip[{i}].device.type"), 0.0);
                     numbers.insert(format!("Strip[{i}].VAIO"), 1.0);
                     numbers.insert(format!("Bus[{i}].VAIO"), 1.0);
                 }
@@ -311,6 +330,7 @@ pub mod fake {
                 texts,
                 levels: HashMap::new(),
                 outputs: Vec::new(),
+                inputs: Vec::new(),
                 edition: POTATO,
                 online: true,
                 writes: Vec::new(),
@@ -498,6 +518,10 @@ pub mod fake {
         fn outputs(&self) -> Vec<Output> {
             self.state().outputs.clone()
         }
+
+        fn inputs(&self) -> Vec<Output> {
+            self.state().inputs.clone()
+        }
     }
 }
 
@@ -564,6 +588,11 @@ mod live {
             println!("{:?} {:?}", remote.get_text(&format!("Strip[{i}].Label")), remote.get(&format!("Strip[{i}].A1")));
         }
         println!("{:?} {:?}", remote.get_text("Bus[0].device.name"), remote.outputs());
+        for i in 0..5 {
+            let device = format!("Strip[{i}].device");
+            println!("{:?} {:?}", remote.get_text(&format!("{device}.name")), remote.get(&format!("{device}.type")));
+        }
+        println!("{:?}", remote.inputs());
         assert_eq!(remote.get("Strip[0].Nonsense"), Err(-3));
     }
 

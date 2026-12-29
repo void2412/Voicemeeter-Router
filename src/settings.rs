@@ -82,6 +82,36 @@ pub struct SavedFormat {
     pub rate: u32,
 }
 
+/// A program the user has put under a strip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Application {
+    pub title: String,
+    /// Counted from 1.
+    strip: usize,
+    /// It has not played since; then it goes to the strip once. After that, Windows remembers the strip.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+    /// Where it was last seen. Only for its icon.
+    #[serde(default, skip_serializing_if = "no_file")]
+    pub file: PathBuf,
+}
+
+fn no_file(file: &Path) -> bool {
+    file.as_os_str().is_empty()
+}
+
+impl Application {
+    pub fn new(title: String, strip: usize, waiting: bool) -> Self {
+        Self { title, strip: strip + 1, waiting, file: PathBuf::new() }
+    }
+
+    /// Counted from 0.
+    pub fn strip(&self) -> usize {
+        self.strip - 1
+    }
+}
+
 /// The entry of a strip or bus in `Settings::formats`.
 fn entry(line: Line) -> String {
     match line {
@@ -110,6 +140,8 @@ pub struct Settings {
     buffers: BTreeMap<String, u32>,
     /// Only of strips and buses whose format was chosen in this application.
     formats: BTreeMap<String, SavedFormat>,
+    /// By `programs::key`.
+    pub applications: BTreeMap<String, Application>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -125,6 +157,7 @@ impl Default for Settings {
             icons: BTreeMap::new(),
             buffers: BTreeMap::new(),
             formats: BTreeMap::new(),
+            applications: BTreeMap::new(),
             path: PathBuf::new(),
         }
     }
@@ -165,6 +198,12 @@ impl Settings {
         for (name, samples) in &settings.buffers {
             if !(0..8).any(|vaio| *name == buffer_entry(vaio)) || !CHOICES.contains(samples) {
                 return Err(format!("{}\n\nbuffers.{name}: {samples} is not possible", path.display()));
+            }
+        }
+        for (name, application) in &settings.applications {
+            if !(1..=8).contains(&application.strip) || *name != name.to_lowercase() || !name.ends_with(".exe") {
+                let wrong = "needs a file name in small letters and a strip from 1 to 8";
+                return Err(format!("{}\n\napplications.{name:?}: {wrong}", path.display()));
             }
         }
         settings.words = settings.words.tidy();
@@ -305,11 +344,14 @@ mod tests {
                 s.set_icon(Line::Strip(5), icons::find("music"));
                 s.set_icon(Line::Bus(1), icons::find("game"));
                 s.set_icon(Line::Bus(1), None);
+                s.applications.insert("discord.exe".into(), Application::new("Discord".into(), 7, true));
             })
             .unwrap();
         assert_eq!(settings.format(Line::Bus(0)), Some(SavedFormat { bits: 24, rate: 96000 }));
         assert_eq!(settings.format(Line::Strip(0)), None);
         assert_eq!((settings.buffer(5), settings.buffer(0)), (Some(3072), None));
+        let discord = &settings.applications["discord.exe"];
+        assert_eq!((discord.strip(), discord.waiting), (7, true));
         let icon = |line| settings.icon(line).map(|icon| icon.title);
         assert_eq!((icon(Line::Strip(5)), icon(Line::Bus(1))), (Some("Music"), None));
         assert_eq!(settings.words, Words { strip: "Channel".into(), bus: "Bus".into() });
@@ -363,6 +405,8 @@ mod tests {
             ("[order]\nbuses = [1, 2]", "buses = [1, 2]"),
             ("[formats.bus-9]\nbits = 16\nrate = 48000", "formats.bus-9"),
             ("[formats.bus-1]\nbits = 16", "formats.bus-1"),
+            ("[applications]\n\"a.exe\" = { title = \"A\", strip = 9 }", "applications.\"a.exe\""),
+            ("[applications]\n\"A.exe\" = { title = \"A\", strip = 1 }", "applications.\"A.exe\""),
             ("[icons]\nstrip-9 = \"music\"", "icons.strip-9"),
             ("[icons]\nstrip-1 = \"musik\"", "icons.strip-1: \"musik\""),
             ("[buffers]\nvaio-9 = 7168", "buffers.vaio-9"),

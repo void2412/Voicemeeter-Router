@@ -11,15 +11,18 @@ mod logfile;
 mod mixer;
 mod mixer_page;
 mod outputs;
+mod programs;
 mod properties;
 mod remote;
 mod settings;
+mod sources;
 
 use app::{Problem, Shell};
 use device_names::{DeviceNames, Windows};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{App, AppContext as _, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
 use instance::CloseRequest;
+use programs::Programs;
 use remote::{Dll, Remote};
 use settings::Settings;
 use std::path::PathBuf;
@@ -64,9 +67,13 @@ fn main() {
                     .map(|windows| Arc::new(windows) as Arc<dyn DeviceNames>)
                     .inspect_err(|e| log::error!("no notifications about audio devices: {e}"))
                     .ok();
+                let programs = programs::Windows::new()
+                    .map(|windows| Arc::new(windows) as Arc<dyn Programs>)
+                    .inspect_err(|e| log::error!("no notifications about programs that play sound: {e}"))
+                    .ok();
                 gpui_kit::open_window(options, cx, |window, cx| {
                     quit_with(window, cx);
-                    cx.new(|cx| Shell::new(remote, devices, settings, window, cx))
+                    cx.new(|cx| Shell::new(remote, devices, programs, settings, window, cx))
                 })
                 .detach();
             }

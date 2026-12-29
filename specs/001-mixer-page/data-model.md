@@ -103,6 +103,19 @@ What the user asked for and Voicemeeter has not confirmed yet. At most one for e
 "Not installed" and "Cannot connect" are decided at start and need a restart of the application, because login may
 happen only once. The other states can follow each other at any time.
 
+## Source (read from Windows)
+
+One line under an open strip: its input device or an application.
+
+| Field | Meaning |
+|---|---|
+| Title | The name of the device, or the application's own description |
+| Program | The file name of the application in small letters, which identifies it; none for an input device |
+| Volume | 0 to 100% and mute, as Windows has them; or a note: "Waiting", "Not playing", "No volume", "Unavailable" |
+
+An application the user added is stored with its title, its strip (1 to 8), whether it still waits to be moved, and its file.
+See [the settings file](./contracts/settings-and-log.md).
+
 ## Settings (stored)
 
 | Field | Default | Rule |

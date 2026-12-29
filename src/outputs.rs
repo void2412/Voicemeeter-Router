@@ -1,45 +1,108 @@
-//! The window in which the user chooses the device that A1-A5 play on, grouped as in Voicemeeter.
-//! For A1 it also has the ASIO patch.
+//! The window in which the user chooses the device of a strip or bus, grouped as in Voicemeeter. For A1 and
+//! Hardware In 1-5 it also has the ASIO patch, and for strips the programs that play into them.
 
 use crate::mixer::{Connection, DEVICE_BUSES, Line, Mixer};
+use crate::programs::{self, Programs, Running};
 use crate::remote::{Kind, Output};
+use crate::settings::Settings;
+use crate::sources::{Sources, add_program, read_icons};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, ElementId, Entity, Role, Window, div, px};
-use std::collections::HashSet;
+use gpui_kit::{
+    AnyElement, App, Context, ElementId, Entity, Image, PathPromptOptions, Role, SharedString, Window, div, img, px,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 const KINDS: [(Kind, &str); 4] = [(Kind::Asio, "ASIO"), (Kind::Wdm, "WDM"), (Kind::Ks, "KS"), (Kind::Mme, "MME")];
 
+/// What a strip has and a bus has not.
+pub struct Applications {
+    sources: Entity<Sources>,
+    settings: Entity<Settings>,
+    programs: Option<Arc<dyn Programs>>,
+    /// The programs with a window, by `programs::key`.
+    running: BTreeMap<String, Running>,
+    file: Entity<InputState>,
+    /// Why the last click did not do what the user expects.
+    problem: Option<String>,
+}
+
+impl Applications {
+    pub fn new(
+        sources: Entity<Sources>,
+        settings: Entity<Settings>,
+        programs: Option<Arc<dyn Programs>>,
+        window: &mut Window,
+        cx: &mut Context<Outputs>,
+    ) -> Self {
+        cx.observe(&sources, |_, _, cx| cx.notify()).detach();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        let file = cx.new(|cx| InputState::new(window, cx).placeholder("Program name or file, such as game.exe"));
+        if let Some(programs) = programs.clone() {
+            let running = cx.background_executor().spawn(async move {
+                let running = programs.running();
+                let files = running.iter().map(|(program, running)| (program.clone(), running.file.clone()));
+                let icons = read_icons(&*programs, files.collect());
+                (running, icons)
+            });
+            cx.spawn(async move |this, cx| {
+                let (running, icons) = running.await;
+                this.update(cx, |this, cx| {
+                    let applications = this.applications.as_mut().unwrap();
+                    applications.running = running;
+                    applications.sources.update(cx, |sources, _| sources.add_icons(icons));
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        Self { sources, settings, programs, running: BTreeMap::new(), file, problem: None }
+    }
+}
+
 pub struct Outputs {
-    bus: usize,
+    line: Line,
     title: String,
     mixer: Entity<Mixer>,
     search: Entity<InputState>,
     /// The titles of the sections that are folded up.
     closed: HashSet<&'static str>,
+    applications: Option<Applications>,
 }
 
 impl Outputs {
-    pub fn new(bus: usize, title: String, mixer: Entity<Mixer>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        line: Line,
+        title: String,
+        mixer: Entity<Mixer>,
+        applications: Option<Applications>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&mixer, |_, _, cx| cx.notify()).detach();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search devices"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         })
         .detach();
-        Self { bus, title, mixer, search, closed: HashSet::new() }
+        Self { line, title, mixer, search, closed: HashSet::new(), applications }
     }
 
     /// One line of the list; `None` stands for no device.
     fn choice(&self, id: ElementId, device: Option<Output>, enabled: bool, cx: &Context<Self>) -> AnyElement {
-        let selected = self.mixer.read(cx).is_selected(self.bus, device.as_ref());
-        let name = device.as_ref().map_or("None".into(), |device| device.name.clone());
+        let selected = self.mixer.read(cx).is_selected(self.line, device.as_ref());
+        let none = if matches!(self.line, Line::Strip(_)) { "No input device" } else { "None" };
+        let name = device.as_ref().map_or(none.into(), |device| device.name.clone());
         let mark = Icon::new(IconName::Check).small().when(!selected, |mark| mark.invisible());
         Button::new(id)
             .ghost()
@@ -51,7 +114,7 @@ impl Outputs {
             .accessibility_label(name.clone())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.mixer.update(cx, |mixer, cx| {
-                    mixer.set_device(this.bus, device.clone());
+                    mixer.set_device(this.line, device.clone());
                     cx.notify();
                 });
             }))
@@ -97,10 +160,14 @@ impl Outputs {
         div().v_flex().child(heading).when(open, |this| this.children(content)).into_any_element()
     }
 
-    /// Which ASIO input each strip hears.
+    /// Which ASIO input each strip hears, or only this one.
     fn patch(&self, enabled: bool, cx: &Context<Self>) -> AnyElement {
         let grey = cx.theme().muted_foreground;
-        let rows = (0..DEVICE_BUSES).map(|strip| {
+        let strips = match self.line {
+            Line::Strip(i) => i..i + 1,
+            Line::Bus(_) => 0..DEVICE_BUSES,
+        };
+        let rows = strips.map(|strip| {
             let name = self.mixer.read(cx).name(Line::Strip(strip));
             let side = |side: usize, word: &str| {
                 let channel = 2 * strip + side;
@@ -144,6 +211,205 @@ impl Outputs {
             .children(rows)
             .into_any_element()
     }
+
+    /// Puts a program under this strip.
+    fn add(&mut self, program: String, title: String, file: Option<PathBuf>, cx: &mut Context<Self>) {
+        let (Line::Strip(strip), Some(applications)) = (self.line, &mut self.applications) else { return };
+        let file = file.or_else(|| applications.running.get(&program).map(|running| running.file.clone()));
+        let (sources, settings) = (&applications.sources, &applications.settings);
+        applications.problem = add_program(sources, settings, (&program, &title), file, strip, cx).err();
+        // Its icon may be a new one.
+        if let Some(programs) = &applications.programs {
+            programs.changed().store(true, Ordering::Release);
+        }
+        cx.notify();
+    }
+
+    /// Back to the default device of Windows.
+    fn remove(&mut self, program: &str, title: &str, cx: &mut Context<Self>) {
+        let (Line::Strip(strip), Some(applications)) = (self.line, &mut self.applications) else { return };
+        cx.notify();
+        let saved = applications.settings.update(cx, |settings, cx| {
+            cx.notify();
+            settings.change(|s| drop(s.applications.remove(program)))
+        });
+        applications.problem = saved.err().map(|e| format!("The settings cannot be saved: {e}"));
+        if applications.sources.read(cx).is_open(program) {
+            if applications.sources.read(cx).is_default(strip) {
+                applications.problem = Some(format!(
+                    "{title} now uses the default device of Windows. That is this strip, so it stays here. \
+                     To move it, add it to another strip."
+                ));
+            }
+            let now = cx.background_executor().now();
+            applications.sources.update(cx, |sources, cx| {
+                sources.route(program, None, now);
+                cx.notify();
+            });
+        }
+    }
+
+    /// Adds what is in the text box.
+    fn add_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self.programs(cx);
+        let Some(applications) = &mut self.applications else { return };
+        let text = applications.file.read(cx).value().trim().trim_matches('"').to_owned();
+        let file = Path::new(&text);
+        let mut program = programs::key(file);
+        if program.is_empty() {
+            return;
+        }
+        if file.extension().is_none() {
+            program.push_str(".exe");
+        }
+        let problem = if !program.ends_with(".exe") {
+            Some("Choose a program. Its file name ends with .exe.")
+        } else if text.contains(['\\', '/']) && !file.is_file() {
+            Some("There is no such file.")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            applications.problem = Some(problem.into());
+            return cx.notify();
+        }
+        let title = match (&applications.programs, known.get(&program).cloned()) {
+            (_, Some(title)) => title,
+            (Some(programs), None) if file.is_file() => programs.title(file),
+            _ => file.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        };
+        let file = file.is_file().then(|| file.to_owned());
+        self.add(program, title, file, cx);
+        if let Some(applications) = &self.applications {
+            applications.file.clone().update(cx, |file, cx| file.set_value("", window, cx));
+        }
+    }
+
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(files))) = chosen.await else { return };
+            let Some(file) = files.first().map(|file| file.display().to_string()) else { return };
+            this.update_in(cx, |this, window, cx| {
+                if let Some(applications) = &this.applications {
+                    applications.file.clone().update(cx, |input, cx| input.set_value(file, window, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The programs to choose from, with their titles.
+    fn programs(&self, cx: &App) -> BTreeMap<String, String> {
+        let Some(applications) = &self.applications else { return BTreeMap::new() };
+        let running = applications.running.iter();
+        let mut programs: BTreeMap<_, _> =
+            running.map(|(program, running)| (program.clone(), running.title.clone())).collect();
+        let saved = &applications.settings.read(cx).applications;
+        programs.extend(saved.iter().map(|(program, saved)| (program.clone(), saved.title.clone())));
+        let open = applications.sources.read(cx).programs();
+        programs.extend(open.into_iter().map(|(program, title)| (program.to_owned(), title.to_owned())));
+        programs
+    }
+
+    /// The programs, and a text box for one that is not listed.
+    fn programs_section(&self, strip: usize, search: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        let applications = self.applications.as_ref()?;
+        let grey = cx.theme().muted_foreground;
+        let settings = applications.settings.read(cx);
+        let mut programs: Vec<_> = self.programs(cx).into_iter().collect();
+        programs.retain(|(program, title)| title.to_lowercase().contains(search) || program.contains(search));
+        programs.sort_by_key(|(_, title)| title.to_lowercase());
+        if programs.is_empty() && !search.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for (program, title) in programs {
+            let strips = applications.sources.read(cx).strips_of(&program, settings);
+            let here = strips.contains(&strip);
+            let others = strips.iter().filter(|other| **other != strip).map(|other| {
+                let name = self.mixer.read(cx).name(Line::Strip(*other));
+                if name.is_empty() { settings.words.of(Line::Strip(*other)) } else { name }
+            });
+            let others = others.collect::<Vec<_>>().join(", ");
+            let id = SharedString::from(format!("application-{program}"));
+            let mark = Icon::new(IconName::Check).small().when(!here, |mark| mark.invisible());
+            let label = title.clone();
+            let icon = program_icon(applications.sources.read(cx).icon(&program), cx);
+            lines.push(
+                Button::new(id)
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .justify_start()
+                    .toggled(here)
+                    .accessibility_label(title.clone())
+                    .tooltip(program.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if here {
+                            this.remove(&program, &title, cx);
+                        } else {
+                            this.add(program.clone(), title.clone(), None, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .h_flex()
+                            .gap_2()
+                            .child(mark)
+                            .child(icon)
+                            .child(div().min_w_0().truncate().child(label))
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(grey).child(others)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let other = div()
+            .v_flex()
+            .gap_1()
+            .pl(px(32.))
+            .pr_2()
+            .py_2()
+            .child(div().text_sm().font_semibold().child("Another application"))
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&applications.file).id("file").small()))
+                    .child(
+                        Button::new("browse")
+                            .outline()
+                            .small()
+                            .label("Browse")
+                            .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
+                    )
+                    .child(
+                        Button::new("add-file")
+                            .primary()
+                            .small()
+                            .label("Add")
+                            .on_click(cx.listener(|this, _, window, cx| this.add_file(window, cx))),
+                    ),
+            )
+            .child(div().text_xs().text_color(grey).child("It moves to this strip when it plays for the first time."));
+        lines.push(other.into_any_element());
+        Some(self.section("Applications", None, false, lines, cx))
+    }
+}
+
+/// A program's own icon, or a common one.
+pub fn program_icon(icon: Option<Arc<Image>>, cx: &App) -> AnyElement {
+    match icon {
+        Some(icon) => img(icon).flex_none().size(px(18.)).into_any_element(),
+        None => {
+            let icon = Icon::new(IconName::AppWindow).small().text_color(cx.theme().muted_foreground);
+            div().flex_none().w(px(18.)).flex().justify_center().child(icon).into_any_element()
+        }
+    }
 }
 
 impl Render for Outputs {
@@ -154,9 +420,23 @@ impl Render for Outputs {
         let search = self.search.read(cx).value().trim().to_lowercase();
         let mut sections = Vec::new();
         let mut found = false;
-        for (kind, title) in KINDS {
-            let allowed = Mixer::allows(self.bus, kind);
-            let mut devices = self.mixer.read(cx).choices(kind);
+        if let Line::Strip(strip) = self.line {
+            sections.extend(self.programs_section(strip, &search, cx));
+            found = !sections.is_empty();
+        }
+        let has_device = self.line.vaio() < DEVICE_BUSES;
+        let kinds = KINDS
+            .into_iter()
+            .filter(|(kind, _)| has_device && (*kind != Kind::Asio || matches!(self.line, Line::Bus(_))));
+        if matches!(self.line, Line::Strip(_)) && has_device {
+            sections.push(self.choice("no-device".into(), None, connected, cx));
+            if self.mixer.read(cx).uses_asio() {
+                sections.push(self.patch(connected, cx));
+            }
+        }
+        for (kind, title) in kinds {
+            let allowed = Mixer::allows(self.line, kind);
+            let mut devices = self.mixer.read(cx).choices(self.line, kind);
             devices.retain(|device| device.name.to_lowercase().contains(&search));
             found |= !devices.is_empty();
             if devices.is_empty() && !search.is_empty() {
@@ -170,7 +450,8 @@ impl Render for Outputs {
             let enabled = connected && allowed;
             let mut lines = Vec::new();
             for (i, device) in devices.into_iter().enumerate() {
-                let patched = allowed && kind == Kind::Asio && self.mixer.read(cx).is_selected(self.bus, Some(&device));
+                let patched =
+                    allowed && kind == Kind::Asio && self.mixer.read(cx).is_selected(self.line, Some(&device));
                 lines.push(self.choice((title, i).into(), Some(device), enabled, cx));
                 if patched {
                     lines.push(self.patch(connected, cx));
@@ -179,8 +460,13 @@ impl Render for Outputs {
             sections.push(self.section(title, note, !allowed, lines, cx));
         }
         let nothing = (!found && !search.is_empty()).then(|| {
-            let text = "No device has this in its name.";
+            let text = "Nothing has this in its name.";
             div().id("nothing").role(Role::Status).aria_label(text).test_support().px_2().text_color(grey).child(text)
+        });
+        let problem = self.applications.as_ref().and_then(|applications| applications.problem.clone()).map(|text| {
+            let text = SharedString::from(text);
+            let notice = div().id("problem").role(Role::Status).aria_label(text.clone()).test_support();
+            notice.px_2().text_sm().text_color(cx.theme().warning).child(text)
         });
         div()
             .v_flex()
@@ -195,7 +481,11 @@ impl Render for Outputs {
                 div()
                     .id("devices")
                     .role(Role::Group)
-                    .aria_label("Output devices")
+                    .aria_label(if matches!(self.line, Line::Strip(_)) {
+                        "Applications and devices"
+                    } else {
+                        "Output devices"
+                    })
                     .test_support()
                     .v_flex()
                     .flex_1()
@@ -204,7 +494,10 @@ impl Render for Outputs {
                     .gap_3()
                     .overflow_y_scroll()
                     .children((!connected).then_some("Voicemeeter is not running."))
-                    .child(self.choice("no-device".into(), None, connected, cx))
+                    .children(problem)
+                    .when(matches!(self.line, Line::Bus(_)), |this| {
+                        this.child(self.choice("no-device".into(), None, connected, cx))
+                    })
                     .children(sections)
                     .children(nothing),
             )
@@ -217,7 +510,7 @@ mod tests {
     use crate::app::tests::{advance, open, press_on};
     use crate::remote::fake::Fake;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, App, TestAppContext};
+    use gpui_kit::{AnyWindowHandle, TestAppContext};
     use std::sync::Arc;
 
     fn act<R>(cx: &mut TestAppContext, window: AnyWindowHandle, action: impl FnOnce(&mut Window, &mut App) -> R) -> R {
