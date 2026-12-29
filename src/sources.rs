@@ -1,0 +1,992 @@
+//! What plays into each strip: its input device and the programs, with the volume Windows has for them.
+
+use crate::device_names::place;
+use crate::mixer::{Line, Mixer};
+use crate::programs::{Item, Listing, Programs, SYSTEM_SOUNDS, Volume};
+use crate::remote::Kind;
+use crate::settings::{Application, Settings};
+use gpui_kit::{App, Entity, Image, ImageFormat};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long a volume set here counts more than an older one Windows still reports.
+const CONFIRM: Duration = Duration::from_secs(1);
+/// By then, a program that is playing has moved to its new device.
+const MOVE: Duration = Duration::from_secs(3);
+/// How long the sound from before a move may still be heard at the old device.
+const LEAVE: Duration = Duration::from_secs(1);
+/// A program that has been silent on a device for this much longer than on another one has left it.
+const RECENT: Duration = Duration::from_secs(10);
+/// Peaks above this are sound, -80 dB.
+const SOUND: f32 = 0.0001;
+/// How many times a program must be heard with a sound of its own before that counts, 0.2 s. When a program begins to
+/// record another one, their peaks differ for a moment.
+const OWN: usize = 10;
+
+/// One line under a strip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub title: String,
+    /// By `programs::key`; `None` for an input device.
+    pub program: Option<String>,
+    pub volume: Result<(Item, Volume), &'static str>,
+}
+
+/// A change for Windows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Write {
+    Volume {
+        item: Item,
+        title: String,
+        place: String,
+        old: Volume,
+        new: Volume,
+    },
+    /// `old` and `new` are for the log.
+    Route {
+        program: String,
+        title: String,
+        device: Option<String>,
+        old: String,
+        new: String,
+    },
+}
+
+impl Write {
+    /// Carries it out and logs it.
+    pub fn send(&self, programs: &dyn Programs) -> Result<(), String> {
+        let (change, done) = match self {
+            Self::Volume { item, title, place, old, new } => {
+                let show = |v: &Volume| format!("{:.0}%{}", v.level * 100., if v.mute { ", muted" } else { "" });
+                let change = format!("Windows volume of {title:?}{place}: {} → {}", show(old), show(new));
+                (change, programs.set_volume(item, *new))
+            }
+            Self::Route { program, title, device, old, new } => {
+                (format!("Windows device of {title:?}: {old} → {new}"), programs.route(program, device.as_deref()))
+            }
+        };
+        match &done {
+            Ok(()) => log::info!("{change}"),
+            Err(e) => log::error!("{change} failed ({e})"),
+        }
+        done.map_err(|e| match self {
+            Self::Volume { title, .. } => format!("The volume of {title} cannot be changed: {e}"),
+            Self::Route { title, .. } => format!("{title} cannot be moved: {e}"),
+        })
+    }
+}
+
+struct Asked {
+    volume: Volume,
+    at: Instant,
+}
+
+struct Move {
+    program: String,
+    title: String,
+    device: String,
+    at: Instant,
+}
+
+#[derive(Default)]
+pub struct Sources {
+    listing: Listing,
+    /// The playback device of each strip.
+    devices: BTreeMap<usize, String>,
+    /// When each program was last heard on each device.
+    heard: HashMap<String, BTreeMap<String, Instant>>,
+    /// How many times a program was heard on a device since it last repeated the sound of another one.
+    own: HashMap<Item, usize>,
+    /// Volumes set here that Windows has not reported yet.
+    asked: HashMap<Item, Asked>,
+    writes: Vec<Write>,
+    /// Programs that were sent to another device.
+    moves: Vec<Move>,
+    /// `None` for a program without one.
+    icons: HashMap<String, Option<Arc<Image>>>,
+}
+
+/// Reads the icons of programs. Slow; call it in the background.
+pub fn read_icons(programs: &dyn Programs, files: Vec<(String, PathBuf)>) -> Vec<(String, Option<Arc<Image>>)> {
+    let image = |file: PathBuf| Some(Arc::new(Image::from_bytes(ImageFormat::Bmp, programs.icon(&file)?)));
+    files.into_iter().map(|(program, file)| (program, image(file))).collect()
+}
+
+/// Puts a program under a strip. One that has not opened a device yet follows when it does.
+pub fn add_program(
+    sources: &Entity<Sources>,
+    settings: &Entity<Settings>,
+    (program, title): (&str, &str),
+    file: Option<PathBuf>,
+    strip: usize,
+    cx: &mut App,
+) -> Result<(), String> {
+    if !sources.read(cx).devices.contains_key(&strip) {
+        return Err("Windows has no playback device for this strip, or it is disabled.".into());
+    }
+    let waiting = !sources.read(cx).is_open(program);
+    let mut application = Application::new(title.into(), strip, waiting);
+    let old = settings.read(cx).applications.get(program).map(|old| old.file.clone());
+    application.file = file.or_else(|| sources.read(cx).file(program)).or(old).unwrap_or_default();
+    settings
+        .update(cx, |settings, cx| {
+            cx.notify();
+            settings.change(|s| drop(s.applications.insert(program.into(), application)))
+        })
+        .map_err(|e| format!("The settings cannot be saved: {e}"))?;
+    if !waiting {
+        let now = cx.background_executor().now();
+        sources.update(cx, |sources, cx| {
+            sources.route(program, Some(strip), now);
+            cx.notify();
+        });
+    }
+    Ok(())
+}
+
+impl Sources {
+    pub fn icon(&self, program: &str) -> Option<Arc<Image>> {
+        self.icons.get(program).cloned().flatten()
+    }
+
+    pub fn add_icons(&mut self, icons: Vec<(String, Option<Arc<Image>>)>) {
+        self.icons.extend(icons);
+    }
+
+    /// The files of the programs whose icons have not been read yet.
+    pub fn without_icon(&self, settings: &Settings) -> Vec<(String, PathBuf)> {
+        let open = self.listing.sessions.iter().map(|session| (session.program.clone(), session.file.clone()));
+        let saved = settings.applications.iter().map(|(program, saved)| (program.clone(), saved.file.clone()));
+        let mut files: BTreeMap<String, PathBuf> = saved.chain(open).collect();
+        files.retain(|program, file| !self.icons.contains_key(program) && !file.as_os_str().is_empty());
+        files.into_iter().collect()
+    }
+
+    fn file(&self, program: &str) -> Option<PathBuf> {
+        self.listing.sessions.iter().find(|session| session.program == program).map(|session| session.file.clone())
+    }
+
+    pub fn set_devices(&mut self, devices: BTreeMap<usize, String>) {
+        self.devices = devices;
+    }
+
+    /// Takes over what Windows reports. Returns whether that is something new, and whether to read again soon.
+    pub fn update(&mut self, listing: Listing, now: Instant) -> (bool, bool) {
+        let changed = self.listing != listing;
+        self.listing = listing;
+        self.heard.retain(|program, _| self.listing.sessions.iter().any(|session| session.program == *program));
+        let mut asked = std::mem::take(&mut self.asked);
+        asked.retain(|item, asked| self.reported(item) != Some(asked.volume) && now < asked.at + CONFIRM);
+        self.asked = asked;
+        (changed, !self.asked.is_empty())
+    }
+
+    /// Takes over how loud each connection is. Returns whether a program now belongs elsewhere.
+    ///
+    /// A program that records another one, as Discord does with games for its clips, has a connection where that one
+    /// plays. Windows does not mark it, but its peak is exactly that of the recorded one.
+    // shortcut: which of the two is recorded is not known, so a recorded program does not count as heard either and is
+    // shown where Windows sends it, compare further if recorded programs that choose their own device matter
+    pub fn hear(&mut self, sounds: &[(Item, f32)], now: Instant) -> bool {
+        let is_copy = |program: &str, device: &str, peak: f32| {
+            sounds.iter().any(|(item, other)| {
+                matches!(item, Item::Program { program: p, device: d } if p != program && d == device) && *other == peak
+            })
+        };
+        let mut own = HashMap::new();
+        for (item, peak) in sounds.iter().filter(|(_, peak)| *peak > SOUND) {
+            let Item::Program { program, device } = item else { continue };
+            *own.entry(item).or_insert(false) |= !is_copy(program, device, *peak);
+        }
+        let mut changed = false;
+        for (item, own) in own {
+            let Item::Program { program, device } = item else { continue };
+            let leaving = |entry: &Move| entry.program == *program && now + MOVE < entry.at + LEAVE;
+            if !own || self.moves.iter().any(leaving) || !self.is_open(program) {
+                self.own.remove(item);
+                continue;
+            }
+            let times = self.own.entry(item.clone()).or_default();
+            *times += 1;
+            if *times >= OWN {
+                let before = self.devices_of(program);
+                self.heard.entry(program.clone()).or_default().insert(device.clone(), now);
+                changed |= before != self.devices_of(program);
+            }
+        }
+        changed
+    }
+
+    /// The devices where a program was heard last.
+    fn heard_on(&self, program: &str) -> BTreeSet<String> {
+        let Some(heard) = self.heard.get(program) else { return BTreeSet::new() };
+        let last = heard.values().max().copied();
+        heard.iter().filter(|(_, at)| Some(**at + RECENT) > last).map(|(device, _)| device.clone()).collect()
+    }
+
+    /// The devices of a program. An active connection alone says little, see `hear`, and Steam opens every device.
+    fn devices_of(&self, program: &str) -> BTreeSet<String> {
+        let sessions = self.listing.sessions.iter().filter(|s| s.program == program && s.active);
+        let active: BTreeSet<String> = sessions.map(|session| session.device.clone()).collect();
+        let heard = self.heard_on(program);
+        let playing: BTreeSet<String> = heard.intersection(&active).cloned().collect();
+        let chosen = self.listing.chosen.get(program).cloned().into_iter().collect();
+        let default = [self.listing.default.clone()].into();
+        // The best evidence first.
+        [playing, chosen, heard, active, default].into_iter().find(|devices| !devices.is_empty()).unwrap()
+    }
+
+    /// The programs that have opened a device, with their titles.
+    pub fn programs(&self) -> BTreeMap<&str, &str> {
+        let programs = self.listing.sessions.iter().map(|s| (s.program.as_str(), s.title.as_str()));
+        programs.filter(|(program, _)| *program != SYSTEM_SOUNDS).collect()
+    }
+
+    pub fn is_open(&self, program: &str) -> bool {
+        self.listing.sessions.iter().any(|session| session.program == program)
+    }
+
+    /// The strips a program is shown under.
+    pub fn strips_of(&self, program: &str, settings: &Settings) -> Vec<usize> {
+        if !self.is_open(program) {
+            return settings.applications.get(program).map(|application| application.strip()).into_iter().collect();
+        }
+        let devices = self.devices_of(program);
+        self.devices.iter().filter(|(_, device)| devices.contains(*device)).map(|(strip, _)| *strip).collect()
+    }
+
+    /// What is under a strip: its input device first, then the programs by title.
+    pub fn of(&self, strip: usize, mixer: &Mixer, settings: &Settings) -> Vec<Source> {
+        let mut programs: Vec<Source> = Vec::new();
+        for (program, title) in self.programs().into_iter().chain([(SYSTEM_SOUNDS, "System sounds")]) {
+            if self.is_open(program) && self.strips_of(program, settings).contains(&strip) {
+                let item = Item::Program { program: program.into(), device: self.devices[&strip].clone() };
+                let volume = self.volume(&item).map(|volume| (item, volume)).ok_or("Not playing");
+                programs.push(Source { title: title.into(), program: Some(program.into()), volume });
+            }
+        }
+        for (program, application) in &settings.applications {
+            if application.strip() == strip && !self.is_open(program) {
+                let note = if application.waiting { "Waiting" } else { "Not playing" };
+                let title = application.title.clone();
+                programs.push(Source { title, program: Some(program.clone()), volume: Err(note) });
+            }
+        }
+        programs.sort_by_key(|source| source.title.to_lowercase());
+        let mut sources: Vec<Source> = self.input(strip, mixer).into_iter().collect();
+        sources.append(&mut programs);
+        sources
+    }
+
+    fn input(&self, strip: usize, mixer: &Mixer) -> Option<Source> {
+        let line = Line::Strip(strip);
+        if !Mixer::allows(line, Kind::Wdm) {
+            return None;
+        }
+        let name = mixer.device(line);
+        if name.is_empty() {
+            let sides = [mixer.patch(2 * strip), mixer.patch(2 * strip + 1)];
+            if !mixer.uses_asio() || sides == [0, 0] {
+                return None;
+            }
+            let [left, right] = sides.map(|input| if input == 0 { "-".into() } else { input.to_string() });
+            let title = format!("ASIO {left} | {right} · {}", mixer.device(Line::Bus(0)));
+            return Some(Source { title, program: None, volume: Err("No volume") });
+        }
+        // MME cuts names off after 31 characters.
+        let same = |name: &str, other: &str| name == other || (name.len() >= 31 && other.starts_with(name));
+        let microphone = self.listing.microphones.iter().find(|microphone| same(&name, &microphone.name));
+        let volume = match microphone {
+            _ if !mixer.device_available(line) => Err("Unavailable"),
+            None => Err("No volume"),
+            Some(microphone) => {
+                let item = Item::Microphone(microphone.id.clone());
+                Ok((item.clone(), self.volume(&item).unwrap_or(microphone.volume)))
+            }
+        };
+        Some(Source { title: name, program: None, volume })
+    }
+
+    fn reported(&self, item: &Item) -> Option<Volume> {
+        match item {
+            Item::Microphone(id) => self.listing.microphones.iter().find(|m| m.id == *id).map(|m| m.volume),
+            // Several windows of one program count as one, by the loudest.
+            Item::Program { program, device } => {
+                let sessions = self.listing.sessions.iter().filter(|s| (&s.program, &s.device) == (program, device));
+                sessions.map(|s| s.volume).reduce(|a, b| Volume { level: a.level.max(b.level), mute: a.mute && b.mute })
+            }
+        }
+    }
+
+    /// The volume to show: what the user asked for, until Windows reports it.
+    fn volume(&self, item: &Item) -> Option<Volume> {
+        let reported = self.reported(item)?;
+        Some(self.asked.get(item).map_or(reported, |asked| asked.volume))
+    }
+
+    fn set(&mut self, item: Item, now: Instant, change: impl FnOnce(&mut Volume)) {
+        let Some(old) = self.volume(&item) else { return };
+        let mut new = old;
+        change(&mut new);
+        if new == old {
+            return;
+        }
+        let title = match &item {
+            Item::Program { program, .. } => {
+                self.listing.sessions.iter().find(|s| s.program == *program).map(|s| &s.title)
+            }
+            Item::Microphone(id) => self.listing.microphones.iter().find(|m| m.id == *id).map(|m| &m.name),
+        };
+        let title = title.cloned().unwrap_or_default();
+        self.asked.insert(item.clone(), Asked { volume: new, at: now });
+        // While the user drags, only the latest position matters.
+        let waiting = self.writes.iter_mut().find_map(|write| match write {
+            Write::Volume { item: other, new, .. } if *other == item => Some(new),
+            _ => None,
+        });
+        match waiting {
+            Some(waiting) => *waiting = new,
+            None => {
+                let place = match &item {
+                    Item::Program { device, .. } => format!(" on {}", self.place(Some(device))),
+                    Item::Microphone(_) => String::new(),
+                };
+                self.writes.push(Write::Volume { item, title, place, old, new });
+            }
+        }
+    }
+
+    pub fn set_level(&mut self, item: Item, level: f32, now: Instant) {
+        self.set(item, now, |volume| volume.level = level.clamp(0.0, 1.0));
+    }
+
+    pub fn set_mute(&mut self, item: Item, mute: bool, now: Instant) {
+        self.set(item, now, |volume| volume.mute = mute);
+    }
+
+    /// Sends a program that has opened a device to a strip, or back to the default device.
+    /// Returns false if Windows has no device for the strip.
+    pub fn route(&mut self, program: &str, strip: Option<usize>, now: Instant) -> bool {
+        let device = strip.map(|strip| self.devices.get(&strip).cloned());
+        if device == Some(None) {
+            return false;
+        }
+        let device = device.flatten();
+        let title = self.programs().get(program).map_or(program, |title| *title).to_owned();
+        self.heard.remove(program);
+        self.moves.retain(|other| other.program != program);
+        if let Some(device) = &device {
+            let (program, title, device) = (program.to_owned(), title.clone(), device.clone());
+            self.moves.push(Move { program, title, device, at: now + MOVE });
+        }
+        let old = self.place(self.listing.chosen.get(program).map(String::as_str));
+        let new = self.place(device.as_deref());
+        self.writes.push(Write::Route { program: program.into(), title, device, old, new });
+        true
+    }
+
+    /// A device as the log names it.
+    fn place(&self, device: Option<&str>) -> String {
+        let Some(device) = device else { return "the default device".into() };
+        let strip = self.devices.iter().find(|(_, id)| *id == device);
+        strip.map_or_else(|| device.to_owned(), |(strip, _)| place(Line::Strip(*strip)))
+    }
+
+    /// Whether this strip has the device that all programs use for which none is chosen.
+    pub fn is_default(&self, strip: usize) -> bool {
+        self.devices.get(&strip) == Some(&self.listing.default)
+    }
+
+    /// Whether Windows has a device for the strip.
+    pub fn has_device(&self, strip: usize) -> bool {
+        self.devices.contains_key(&strip)
+    }
+
+    pub fn take_writes(&mut self) -> Vec<Write> {
+        std::mem::take(&mut self.writes)
+    }
+
+    /// The titles of the programs that were moved but still play elsewhere, even if only a part of them, as Discord's
+    /// voice chat does.
+    pub fn take_unmoved(&mut self, now: Instant) -> Vec<String> {
+        let due: Vec<Move> = self.moves.extract_if(.., |entry| entry.at <= now).collect();
+        // Only what was heard after the move counts here, see `hear`.
+        let elsewhere = |entry: &Move| {
+            let heard = self.heard_on(&entry.program);
+            let mut sessions = self.listing.sessions.iter().filter(|s| s.active && s.program == entry.program);
+            sessions.any(|s| s.device != entry.device && heard.contains(&s.device))
+        };
+        due.into_iter().filter(elsewhere).map(|entry| entry.title).collect()
+    }
+
+    /// After a refused change, show what Windows has.
+    pub fn forget_asked(&mut self) {
+        self.asked.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::{advance, open_with_programs, shell};
+    use crate::device_names::{fake::Fake as FakeDevices, original_name};
+    use crate::programs::{Microphone, Running, fake::Fake as FakePrograms};
+    use crate::remote::{Output, fake::Fake};
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{AnyWindowHandle, App, AppContext as _, TestAppContext, Window, point, px, size};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct Rig {
+        voicemeeter: Arc<Fake>,
+        programs: Arc<FakePrograms>,
+        main: AnyWindowHandle,
+        file: PathBuf,
+    }
+
+    impl Rig {
+        fn new(cx: &mut TestAppContext, name: &str, programs: FakePrograms) -> Self {
+            let file = std::env::temp_dir().join(format!("vmr-sources-{name}-{}.toml", std::process::id()));
+            std::fs::remove_file(&file).ok();
+            let (voicemeeter, programs) = (Arc::new(Fake::potato()), Arc::new(programs));
+            let devices = Arc::new(FakeDevices::new(original_name));
+            let settings = Settings::load(&file).unwrap();
+            let window = size(px(1900.), px(1400.));
+            let main = open_with_programs(cx, voicemeeter.clone(), devices, programs.clone(), settings, window);
+            advance(cx, 300);
+            Self { voicemeeter, programs, main, file }
+        }
+
+        fn run(&self, cx: &mut TestAppContext, ms: u64) {
+            for _ in 0..ms / 20 {
+                self.voicemeeter.tick(20);
+                advance(cx, 20);
+            }
+        }
+
+        fn toggle(&self, cx: &mut TestAppContext, strip: usize) {
+            act(cx, self.main, |w, cx| w.click(("expand", strip), cx));
+        }
+
+        /// The titles under an open strip.
+        fn shown(&self, cx: &mut TestAppContext, strip: usize) -> Vec<String> {
+            act(cx, self.main, |w, _| {
+                let rows = (0..20).map_while(|i| w.try_find(("source", strip * 100 + i)));
+                rows.map(|row| row.label().unwrap().to_owned()).collect()
+            })
+        }
+
+        fn adding(&self, cx: &mut TestAppContext, strip: usize) -> AnyWindowHandle {
+            let before = cx.windows();
+            act(cx, self.main, |w, cx| w.click(("add-source", strip), cx));
+            advance(cx, 100);
+            cx.windows().into_iter().find(|window| !before.contains(window)).unwrap()
+        }
+
+        fn notices(&self, cx: &mut TestAppContext) -> usize {
+            act(cx, self.main, |w, cx| w.notifications(cx).len())
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.file).ok();
+        }
+    }
+
+    fn act<R>(cx: &mut TestAppContext, window: AnyWindowHandle, action: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        let result = cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            action(window, cx)
+        });
+        cx.run_until_parked();
+        result.unwrap()
+    }
+
+    fn sound(program: &str, device: &str, peak: f32) -> (Item, f32) {
+        (Item::Program { program: program.into(), device: device.into() }, peak)
+    }
+
+    /// talk.exe is heard long enough.
+    fn talks(sources: &mut Sources, device: &str, now: Instant) -> bool {
+        (0..OWN).map(|_| sources.hear(&[sound("talk.exe", device, 0.1)], now)).max().unwrap()
+    }
+
+    fn with_strips() -> Sources {
+        let mut sources = Sources::default();
+        sources.set_devices((0..8).map(|i| (i, i.to_string())).collect());
+        sources
+    }
+
+    #[test]
+    fn a_program_is_where_it_is_heard() {
+        let programs = FakePrograms::new(&[
+            ("talk.exe", "7", true),
+            ("talk.exe", "5", false),
+            ("store.exe", "5", false),
+            ("store.exe", "6", false),
+        ]);
+        let now = Instant::now();
+        let mut sources = with_strips();
+        let settings = Settings::default();
+        programs.change(|listing| listing.default = "5".into());
+        let read = |sources: &mut Sources| {
+            sources.update(programs.list().unwrap(), now);
+        };
+        let check = |sources: &Sources, talk: &[usize], store: &[usize]| {
+            assert_eq!(sources.strips_of("talk.exe", &settings), talk);
+            assert_eq!(sources.strips_of("store.exe", &settings), store);
+        };
+        // One that only opens devices is on the default one. An active one that is silent is where it is active.
+        read(&mut sources);
+        check(&sources, &[7], &[5]);
+        // Once it was heard, it stays there while it is silent.
+        assert!(!talks(&mut sources, "7", now));
+        programs.change(|listing| listing.sessions[0].active = false);
+        read(&mut sources);
+        check(&sources, &[7], &[5]);
+        // It plays on two, then on another one only.
+        programs.change(|listing| listing.sessions[..2].iter_mut().for_each(|s| s.active = true));
+        read(&mut sources);
+        assert!(talks(&mut sources, "5", now));
+        check(&sources, &[5, 7], &[5]);
+        programs.change(|listing| listing.sessions[0].active = false);
+        read(&mut sources);
+        check(&sources, &[5], &[5]);
+        // The choice in Windows counts while it is silent, but not against what is heard.
+        programs.change(|listing| {
+            listing.chosen = ["talk.exe", "store.exe"].map(|program| (program.into(), "6".into())).into();
+        });
+        read(&mut sources);
+        check(&sources, &[5], &[6]);
+        programs.change(|listing| listing.sessions[1].active = false);
+        read(&mut sources);
+        check(&sources, &[6], &[6]);
+        // On a device that belongs to no strip.
+        programs.change(|listing| listing.chosen.insert("store.exe".into(), "speakers".into()).map(drop).unwrap());
+        read(&mut sources);
+        check(&sources, &[6], &[]);
+    }
+
+    /// The game is recorded by talk.exe, which has a connection beside it.
+    #[test]
+    fn a_program_that_records_another_one_is_not_there() {
+        let programs = FakePrograms::new(&[("game.exe", "7", true), ("talk.exe", "7", true), ("talk.exe", "6", true)]);
+        let now = Instant::now();
+        let mut sources = with_strips();
+        let settings = Settings::default();
+        let strips = |sources: &Sources| ["game.exe", "talk.exe"].map(|p| sources.strips_of(p, &settings));
+        sources.update(programs.list().unwrap(), now);
+        talks(&mut sources, "6", now);
+        assert_eq!(strips(&sources), [vec![7], vec![6]]);
+        // At first the peaks differ, then they are the same. Another window of the game is heard as well.
+        let record = |sources: &mut Sources, device: &str, at: Instant| {
+            for i in 0..200 {
+                let peak = 0.01 + i as f32 / 1000.;
+                let copy = if i % 50 < OWN - 1 { 0.5 } else { peak };
+                let window = sound("game.exe", device, 0.3);
+                sources.hear(&[window, sound("game.exe", device, peak), sound("talk.exe", device, copy)], at);
+            }
+        };
+        record(&mut sources, "7", now);
+        assert_eq!(strips(&sources), [vec![7], vec![6]]);
+        // The game goes to another strip, and the recording with it.
+        programs.change(|listing| listing.sessions[..2].iter_mut().for_each(|s| s.device = "5".into()));
+        sources.update(programs.list().unwrap(), now);
+        record(&mut sources, "5", now);
+        assert_eq!(strips(&sources), [vec![5], vec![6]]);
+        // It really talks beside the game.
+        assert!(talks(&mut sources, "5", now));
+        assert_eq!(strips(&sources), [vec![5], vec![5, 6]]);
+        // It was changed to strip 7 only, and goes on recording.
+        assert!(talks(&mut sources, "6", now + RECENT));
+        assert_eq!(strips(&sources), [vec![5], vec![6]]);
+        // Even a recorded game that was never heard by itself is where it plays.
+        let mut sources = with_strips();
+        sources.update(programs.list().unwrap(), now);
+        for _ in 0..50 {
+            sources.hear(&[sound("game.exe", "5", 0.2), sound("talk.exe", "5", 0.2)], now);
+        }
+        assert_eq!(strips(&sources)[0], [5]);
+    }
+
+    #[test]
+    fn a_program_that_moves_only_partly_is_reported() {
+        let now = Instant::now();
+        let unmoved = |sessions: &[(&str, &str, bool)], heard_on: &[&str]| {
+            let mut sources = with_strips();
+            sources.update(FakePrograms::new(&[("talk.exe", "7", true)]).list().unwrap(), now);
+            talks(&mut sources, "7", now);
+            assert!(sources.route("talk.exe", Some(6), now));
+            // The last sound before the change arrives.
+            talks(&mut sources, "7", now + LEAVE / 2);
+            sources.update(FakePrograms::new(sessions).list().unwrap(), now + LEAVE);
+            for device in heard_on {
+                talks(&mut sources, device, now + LEAVE);
+            }
+            assert_eq!(sources.take_unmoved(now + LEAVE), [""; 0], "too early");
+            sources.take_unmoved(now + MOVE)
+        };
+        let both = [("talk.exe", "6", true), ("talk.exe", "7", true)];
+        assert_eq!(unmoved(&both, &["6", "7"]), ["talk"]);
+        assert_eq!(unmoved(&both, &["6"]), [""; 0], "it only listens to the other one");
+        assert_eq!(unmoved(&[("talk.exe", "7", true)], &["7"]), ["talk"]);
+        assert_eq!(unmoved(&[("talk.exe", "6", true), ("talk.exe", "7", false)], &["6"]), [""; 0]);
+        assert_eq!(unmoved(&[], &[]), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn strips_are_closed_at_first_and_open_one_by_one(cx: &mut TestAppContext) {
+        let programs = FakePrograms::new(&[("talk.exe", "Strip(2)", true), (SYSTEM_SOUNDS, "Strip(5)", false)]);
+        let rig = Rig::new(cx, "open", programs);
+        for strip in 0..8 {
+            assert_eq!(rig.shown(cx, strip), [""; 0]);
+            act(cx, rig.main, |w, _| assert!(w.try_find(("add-source", strip)).is_none()));
+        }
+        rig.toggle(cx, 2);
+        rig.toggle(cx, 5);
+        assert_eq!((rig.shown(cx, 2), rig.shown(cx, 5)), (vec!["talk".into()], vec!["System sounds".into()]));
+        // The cells stay beside their strip, below an open one too, and strips can still be dragged there.
+        let in_line = |w: &Window| {
+            (0..8usize).all(|i| {
+                let (cell, name) = (w.find(("cell", i * 8)).bounds(), w.find(("name", i)).bounds());
+                (cell.top()..cell.bottom()).contains(&name.center().y)
+            })
+        };
+        act(cx, rig.main, |w, _| assert!(in_line(w)));
+        act(cx, rig.main, |w, cx| {
+            let to = w.find(("cell", 6 * 8usize)).bounds();
+            w.drag(w.find(("name", 0usize)).bounds().center(), point(px(300.), to.top() + px(6.)), cx);
+        });
+        act(cx, rig.main, |w, _| {
+            assert!(in_line(w));
+            let top = |i: usize| w.find(("name", i)).bounds().top();
+            assert!(top(5) < top(0) && top(0) < top(6));
+        });
+        rig.toggle(cx, 2);
+        assert_eq!(rig.shown(cx, 2), [""; 0]);
+        // A program that starts is shown by itself, and goes when it is closed.
+        rig.programs.open("game.exe", "Strip(5)", true);
+        advance(cx, 300);
+        assert_eq!(rig.shown(cx, 5), ["game", "System sounds"]);
+        rig.programs.change(|listing| listing.sessions.retain(|session| session.program != "game.exe"));
+        advance(cx, 300);
+        assert_eq!(rig.shown(cx, 5), ["System sounds"]);
+        assert_eq!((rig.programs.take_writes(), rig.voicemeeter.take_writes()), (vec![], vec![]));
+    }
+
+    #[gpui_kit::test]
+    fn volumes_are_those_of_windows(cx: &mut TestAppContext) {
+        let programs = FakePrograms::new(&[
+            ("game.exe", "Strip(5)", true),
+            ("game.exe", "Strip(5)", true),
+            ("game.exe", "Strip(6)", false),
+        ]);
+        let volume = Volume { level: 0.5, mute: false };
+        let microphone = Microphone { id: "mic".into(), name: "Microphone (Example)".into(), volume };
+        programs.change(|listing| listing.microphones.push(microphone));
+        let rig = Rig::new(cx, "volume", programs);
+        rig.voicemeeter.state().inputs = vec![Output { name: "Microphone (Example)".into(), kind: Kind::Wdm }];
+        rig.voicemeeter.put_text("Strip[0].device.name", "Microphone (Example)");
+        rig.toggle(cx, 0);
+        rig.toggle(cx, 5);
+        let drag = |cx: &mut TestAppContext, label: &str, to: f32| {
+            act(cx, rig.main, |w, cx| {
+                let bar = w.find_by_label(label).bounds();
+                let at = |part: f32| point(bar.left() + bar.size.width * part, bar.center().y);
+                w.drag(at(0.9), at(to), cx);
+            });
+            advance(cx, 40);
+        };
+        drag(cx, "game, volume", 0.5);
+        let writes = rig.programs.take_writes();
+        assert!(writes.iter().all(|write| write.starts_with("game.exe on Strip(5): ")), "{writes:?}");
+        let level = |rig: &Rig, i: usize| rig.programs.listing.lock().unwrap().sessions[i].volume.level;
+        assert!((0.4..0.6).contains(&level(&rig, 0)), "{writes:?}");
+        assert_eq!((level(&rig, 1), level(&rig, 2)), (level(&rig, 0), 1.0));
+        // Muting keeps the level. It has only one button for both windows of the game.
+        act(cx, rig.main, |w, cx| w.click(("source-mute", 500usize), cx));
+        advance(cx, 40);
+        let shown = format!("game.exe on Strip(5): {:.0}%", level(&rig, 0) * 100.);
+        assert_eq!(rig.programs.take_writes(), [format!("{shown}, muted")]);
+        act(cx, rig.main, |w, _| assert_eq!(w.find(("source-mute", 500usize)).checked(), Some(true)));
+        // A change in the Windows volume mixer.
+        rig.programs.change(|listing| listing.sessions[..2].iter_mut().for_each(|s| s.volume = volume));
+        advance(cx, 1500);
+        act(cx, rig.main, |w, _| assert_eq!(w.find(("source-mute", 500usize)).checked(), Some(false)));
+        assert_eq!(rig.programs.take_writes(), [""; 0]);
+        // A refused change is reported, and the real volume returns.
+        *rig.programs.refuse.lock().unwrap() = Some("no".into());
+        act(cx, rig.main, |w, cx| w.click(("source-mute", 500usize), cx));
+        advance(cx, 300);
+        assert_eq!(rig.notices(cx), 1);
+        act(cx, rig.main, |w, _| assert_eq!(w.find(("source-mute", 500usize)).checked(), Some(false)));
+        *rig.programs.refuse.lock().unwrap() = None;
+
+        // The microphone, which may be unplugged.
+        rig.programs.changed().store(true, std::sync::atomic::Ordering::Release);
+        act(cx, rig.main, |w, _| assert!(w.try_find(("source-mute", 0usize)).is_none(), "not in Voicemeeter's list"));
+        let page = shell(cx, rig.main);
+        page.update(cx, |shell, cx| {
+            shell.page.update(cx, |page, cx| page.set_inputs_for_test(rig.voicemeeter.state().inputs.clone(), cx))
+        });
+        act(cx, rig.main, |w, cx| w.click(("source-mute", 0usize), cx));
+        advance(cx, 40);
+        assert_eq!(rig.programs.take_writes(), ["mic: 50%, muted"]);
+        assert_eq!(rig.voicemeeter.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn sliders_show_how_loud_a_program_is(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "peaks", FakePrograms::new(&[("game.exe", "Strip(5)", true)]));
+        let reads = || rig.programs.peak_reads.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let game = Item::Program { program: "game.exe".into(), device: "Strip(5)".into() };
+        let play = |peak: f32| rig.programs.peaks.lock().unwrap().extend([(game.clone(), peak)]);
+        let shell = shell(cx, rig.main);
+        // How far the bar reaches on the slider, in percent.
+        let bar = |cx: &mut TestAppContext| {
+            advance(cx, 60);
+            act(cx, rig.main, |w, cx| {
+                let slider = w.find_by_label("game, volume").bounds();
+                let bars = shell.read(cx).meters.read(cx).bars(cx);
+                let ends = bars.iter().filter(|(bar, _)| slider.contains(&bar.origin)).map(|(bar, _)| bar.right());
+                ((ends.fold(slider.left(), gpui_kit::Pixels::max) - slider.left()) / slider.size.width * 100.).round()
+            })
+        };
+        // Nothing is asked for while all strips are closed.
+        play(0.1);
+        advance(cx, 200);
+        assert_eq!(reads(), 0);
+        rig.toggle(cx, 5);
+        // -20 dB is two thirds of the way from -60 to 0 dB, up to the knob at half of the slider.
+        assert_eq!(bar(cx), 67.);
+        let half = Volume { level: 0.5, mute: false };
+        rig.programs.change(|listing| listing.sessions[0].volume = half);
+        advance(cx, 300);
+        assert_eq!(bar(cx), 33.);
+        // It rises at once and falls slowly.
+        play(0.0);
+        let falling = bar(cx);
+        assert!((25.0..33.0).contains(&falling), "{falling}");
+        advance(cx, 1500);
+        assert_eq!(bar(cx), 0.);
+        play(0.1);
+        assert_eq!(bar(cx), 33.);
+        // Muted: nothing to show. Minimized or closed: nothing is asked for either.
+        let mute = |mute| rig.programs.change(|listing| listing.sessions[0].volume = Volume { mute, ..half });
+        mute(true);
+        advance(cx, 300);
+        assert_eq!(bar(cx), 0.);
+        mute(false);
+        advance(cx, 300);
+        assert_eq!(bar(cx), 33.);
+        shell.update(cx, |shell, _| shell.visible = false);
+        advance(cx, 40);
+        reads();
+        advance(cx, 200);
+        assert_eq!(reads(), 0);
+        shell.update(cx, |shell, _| shell.visible = true);
+        advance(cx, 200);
+        assert!(reads() > 5);
+        rig.toggle(cx, 5);
+        act(cx, rig.main, |_, _| ());
+        advance(cx, 40);
+        reads();
+        advance(cx, 200);
+        assert_eq!(reads(), 0);
+        assert_eq!((rig.programs.take_writes(), rig.voicemeeter.take_writes()), (vec![], vec![]));
+    }
+
+    #[gpui_kit::test]
+    fn programs_are_added_moved_and_removed(cx: &mut TestAppContext) {
+        let programs = FakePrograms::new(&[("talk.exe", "Strip(5)", true), ("own.exe", "Strip(5)", true)]);
+        let editor = Running { title: "Editor".into(), file: "C:/editor.exe".into() };
+        programs.running.lock().unwrap().insert("editor.exe".into(), editor);
+        programs.stubborn.lock().unwrap().insert("own.exe".into());
+        programs.peaks.lock().unwrap().extend([sound("own.exe", "Strip(5)", 0.1)]);
+        let rig = Rig::new(cx, "add", programs);
+        rig.toggle(cx, 1);
+        rig.toggle(cx, 5);
+        let window = rig.adding(cx, 1);
+        act(cx, window, |w, _| {
+            for program in ["talk", "own", "editor"] {
+                assert_eq!(w.find(format!("application-{program}.exe")).checked(), Some(false));
+            }
+        });
+        act(cx, window, |w, cx| w.click("application-talk.exe", cx));
+        advance(cx, 300);
+        assert_eq!(rig.programs.take_writes(), ["talk.exe → Strip(1)"]);
+        assert_eq!((rig.shown(cx, 1), rig.shown(cx, 5)), (vec!["talk".into()], vec!["own".into()]));
+        advance(cx, 4000);
+        assert_eq!(rig.notices(cx), 0);
+        // One that chooses its device itself stays where it is, and the user is told.
+        act(cx, window, |w, cx| w.click("application-own.exe", cx));
+        advance(cx, 4000);
+        assert_eq!(rig.programs.take_writes(), ["own.exe → Strip(1)"]);
+        assert_eq!((rig.shown(cx, 5), rig.notices(cx)), (vec!["own".into()], 1));
+        // One without sound waits, is moved once, and is then left to the user and Windows.
+        act(cx, window, |w, cx| w.click("application-editor.exe", cx));
+        assert_eq!(rig.shown(cx, 1), ["Editor", "talk"]);
+        assert_eq!(rig.programs.take_writes(), [""; 0]);
+        assert!(Settings::load(&rig.file).unwrap().applications["editor.exe"].waiting);
+        rig.programs.open("editor.exe", "Strip(5)", true);
+        advance(cx, 600);
+        assert_eq!(rig.programs.take_writes(), ["editor.exe → Strip(1)"]);
+        rig.programs.route("editor.exe", Some("Strip(5)")).unwrap();
+        advance(cx, 5000);
+        assert_eq!(rig.programs.take_writes(), ["editor.exe → Strip(5)"]);
+        assert!(!Settings::load(&rig.file).unwrap().applications["editor.exe"].waiting);
+        // An added one stays when it is closed; another click removes it.
+        rig.programs.change(|listing| listing.sessions.retain(|session| session.program != "talk.exe"));
+        advance(cx, 300);
+        assert_eq!(rig.shown(cx, 1), ["talk"]);
+        act(cx, window, |w, cx| w.click("application-talk.exe", cx));
+        assert_eq!(rig.shown(cx, 1), [""; 0]);
+        rig.programs.open("talk.exe", "Strip(1)", true);
+        advance(cx, 300);
+        act(cx, window, |w, cx| w.click("application-talk.exe", cx));
+        advance(cx, 300);
+        assert_eq!(rig.programs.take_writes(), ["talk.exe → default"]);
+        assert_eq!(rig.voicemeeter.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn programs_are_dragged_to_another_strip(cx: &mut TestAppContext) {
+        let programs = FakePrograms::new(&[("talk.exe", "Strip(5)", true), (SYSTEM_SOUNDS, "Strip(5)", false)]);
+        let rig = Rig::new(cx, "drag", programs);
+        rig.toggle(cx, 5);
+        rig.toggle(cx, 6);
+        assert_eq!(rig.shown(cx, 5), ["System sounds", "talk"]);
+        let drag = |cx: &mut TestAppContext, row: usize, to: (&'static str, usize)| {
+            act(cx, rig.main, |w, cx| {
+                let from = w.find(("source-title", row)).bounds().center();
+                w.drag(from, w.find(to).bounds().center(), cx);
+            });
+            advance(cx, 300);
+            rig.programs.take_writes()
+        };
+        // To a closed strip, then to the list below an open one, then nowhere.
+        assert_eq!(drag(cx, 501, ("name", 1)), ["talk.exe → Strip(1)"]);
+        rig.toggle(cx, 1);
+        assert_eq!((rig.shown(cx, 1), rig.shown(cx, 5)), (vec!["talk".into()], vec!["System sounds".into()]));
+        assert_eq!(drag(cx, 100, ("add-source", 6)), ["talk.exe → Strip(6)"]);
+        assert_eq!(rig.shown(cx, 6), ["talk"]);
+        assert_eq!(drag(cx, 600, ("name", 6)), [""; 0]);
+        assert_eq!(drag(cx, 600, ("name", 10)), [""; 0]);
+        // Windows' own sounds stay, and neither the order of the strips nor Voicemeeter changes.
+        assert_eq!(drag(cx, 500, ("name", 1)), [""; 0]);
+        let saved = Settings::load(&rig.file).unwrap();
+        assert_eq!((saved.applications["talk.exe"].strip(), saved.strips()), (6, [0, 1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(rig.voicemeeter.take_writes(), [""; 0]);
+        // One that waits takes its strip along.
+        let window = rig.adding(cx, 6);
+        act(cx, window, |w, cx| {
+            w.click("file", cx);
+            w.input("Game", cx);
+        });
+        act(cx, window, |w, cx| w.click("add-file", cx));
+        assert_eq!(rig.shown(cx, 6), ["Game", "talk"]);
+        assert_eq!(drag(cx, 600, ("name", 1)), [""; 0]);
+        assert_eq!(rig.shown(cx, 1), ["Game"]);
+        rig.programs.open("game.exe", "Strip(5)", true);
+        advance(cx, 600);
+        assert_eq!(rig.programs.take_writes(), ["game.exe → Strip(1)"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_program_can_be_added_by_its_file(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "file", FakePrograms::new(&[]));
+        rig.toggle(cx, 7);
+        let window = rig.adding(cx, 7);
+        let add = |cx: &mut TestAppContext, text: &str| {
+            act(cx, window, |w, cx| {
+                w.click("file", cx);
+                w.press("ctrl-a", cx);
+                w.input(text, cx);
+            });
+            act(cx, window, |w, cx| w.click("add-file", cx));
+            act(cx, window, |w, _| w.try_find("problem").is_none())
+        };
+        for wrong in ["C:/nowhere/game.exe", "notes.txt"] {
+            assert!(!add(cx, wrong), "{wrong}");
+        }
+        assert!(add(cx, "Launcher"));
+        let file = std::env::temp_dir().join(format!("Vmr-Game-{}.exe", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        assert!(add(cx, &format!("\"{}\"", file.display())));
+        std::fs::remove_file(&file).unwrap();
+        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+        assert_eq!(rig.shown(cx, 7), ["Launcher".to_owned(), name]);
+        // Virtual strips have no input device.
+        act(cx, window, |w, _| assert!(w.try_find("no-device").is_none() && w.try_find("WDM").is_none()));
+        assert_eq!(rig.programs.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn a_hardware_strip_gets_a_microphone_or_asio_inputs(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "device", FakePrograms::new(&[]));
+        rig.voicemeeter.put_text("Bus[0].device.name", "Interface");
+        rig.voicemeeter.put("Bus[0].device.type", Kind::Asio as u8 as f32);
+        let inputs = [(Kind::Wdm, "Microphone"), (Kind::Asio, "Interface")];
+        let inputs = inputs.map(|(kind, name)| Output { name: name.into(), kind });
+        let page = shell(cx, rig.main);
+        page.update(cx, |shell, cx| {
+            shell.page.update(cx, |page, cx| page.set_inputs_for_test(inputs.into(), cx));
+        });
+        rig.run(cx, 100);
+        rig.toggle(cx, 1);
+        assert_eq!(rig.shown(cx, 1), [""; 0]);
+        let window = rig.adding(cx, 1);
+        act(cx, window, |w, cx| {
+            assert!(w.try_find("ASIO").is_none() && w.try_find(("patch", 0usize)).is_none());
+            w.click(("patch", 2usize), cx);
+        });
+        rig.run(cx, 100);
+        assert_eq!(rig.voicemeeter.take_writes(), ["patch.asio[2]=1"]);
+        assert_eq!(rig.shown(cx, 1), ["ASIO 1 | - · Interface"]);
+        act(cx, window, |w, cx| w.click(("WDM", 0usize), cx));
+        rig.run(cx, 100);
+        assert_eq!(rig.voicemeeter.take_writes(), ["Strip[1].device.wdm=Microphone"]);
+        assert_eq!(rig.shown(cx, 1), ["Microphone"]);
+        act(cx, window, |w, cx| w.click("no-device", cx));
+        rig.run(cx, 100);
+        assert_eq!(rig.voicemeeter.take_writes(), ["Strip[1].device.wdm="]);
+    }
+}
+
+/// Uses the real Windows. Run it with `cargo test live_places -- --ignored --nocapture`.
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs programs that play; only reads"]
+    fn live_places() {
+        let windows = crate::programs::Windows::new().unwrap();
+        let (mut sources, start) = (Sources::default(), Instant::now());
+        let (mut shown, mut loud) = (Vec::new(), BTreeMap::new());
+        while start.elapsed() < Duration::from_secs(40) {
+            if windows.changed().swap(false, std::sync::atomic::Ordering::AcqRel) {
+                sources.update(windows.list().unwrap(), Instant::now());
+            }
+            let sounds = windows.sounds();
+            sources.hear(&sounds, Instant::now());
+            for (item, _) in sounds.into_iter().filter(|(_, peak)| *peak > SOUND) {
+                *loud.entry(format!("{item:?}")).or_insert(0) += 1;
+            }
+            let active = sources.listing.sessions.iter().filter(|s| s.active).map(|s| s.program.clone());
+            let programs: BTreeSet<String> = active.collect();
+            let now: Vec<_> =
+                programs.iter().map(|p| (p.clone(), sources.heard_on(p), sources.devices_of(p))).collect();
+            if now != shown {
+                println!("{:?}: (program, heard on, shown on) {now:?}", start.elapsed());
+                shown = now;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("times with sound {loud:?}");
+    }
+}

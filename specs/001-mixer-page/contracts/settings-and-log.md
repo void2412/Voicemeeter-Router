@@ -24,6 +24,15 @@ cells = [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ...] # 8 strips of 8 buses
 strips = [1, 8, 2, 3, 4, 5, 6, 7]
 buses = [1, 2, 3, 4, 5, 6, 7, 8]
 
+# Applications the user put under a strip (1 to 8), by their file name in small letters. "waiting" until the application
+# opens an audio device for the first time; then it is moved there once.
+[applications."discord.exe"]
+title = "Discord"
+strip = 7
+waiting = true
+# Where it was last seen; only for its icon. May be missing.
+file = "C:/Example/Discord.exe"
+
 # Icons the user chose, for strip-1 to strip-8 and bus-1 (A1) to bus-8 (B3): microphone, headphones, speaker, system,
 # music, browser, voice-chat, sound-effects, game, stream, video, camera, alerts, phone, instrument, reader, cable or star.
 [icons]

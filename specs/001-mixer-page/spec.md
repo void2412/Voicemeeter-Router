@@ -77,6 +77,10 @@ Terms are defined in [docs/terminology.md](../../docs/terminology.md).
   everything fits, nothing moves.
 - Q: How is sound shown? → A: Inside every slider a bright bar moves with the sound that passes, like the meters
   in Voicemeeter, on the same scale as the slider.
+- Q: What plays into a strip? → A: Each strip can be opened to show its microphone or ASIO inputs and its applications, each with
+  a volume slider, and a button to add more, also by the file of an application. Applications that already play into the
+  strip are listed by themselves. All strips are closed when the page opens. The rules are those of the
+  Audio Flow page (spec 002), which is not built yet.
 - Q: Can strips and buses have icons? → A: Yes, chosen in the window with the name: common ones as in Wave Link, such as
   microphone, music, browser, voice chat and game, each in its own colour. They come from the icon set the application already uses.
 - Q: Can strips and buses be put in another order? → A: Yes, by dragging their headings, for example strip 8 above
@@ -303,6 +307,29 @@ on the whole page.
 
 **Staying correct and safe**
 
+- **FR-009a**: Each strip MUST have a button that shows and hides what plays into it, below its heading. All strips MUST be
+  closed when the page is opened; which ones are open is not saved.
+- **FR-009b**: An open strip MUST list its input device or ASIO inputs (Hardware In 1-5) and the applications that play into
+  its Windows device, without the user adding them. An application is listed where it is heard. While it is silent,
+  it is listed where Windows would play it: at the device chosen for it, where it played last, or at the default device.
+  An application that only records another one there, as Discord does for its clips, MUST NOT be listed for that.
+- **FR-009c**: Each of them MUST have a mute button and a volume slider from 0 to 100%, which are the ones Windows has for the
+  application or device. One without a volume in Windows, such as an ASIO input, MUST say so instead.
+- **FR-009d**: A button below the list MUST open a window with a search, the applications that have a window or play sound,
+  a text box and a "Browse" button for any other application, and for Hardware In 1-5 the input devices and ASIO inputs.
+  Voicemeeter's own outputs are not offered, because they can cause feedback.
+- **FR-009e**: Adding an application MUST make it play through the strip. An application goes to one strip, so it moves.
+  One that has not opened an audio device yet MUST be shown as waiting and be moved once, when it first does.
+  Added applications MUST be saved and stay listed while they are closed. Another click MUST remove the application and
+  return it to the default device of Windows.
+- **FR-009f**: If an application, or a part of it, still plays elsewhere 3 seconds after it was moved, the user MUST be told to change the
+  device in that application.
+- **FR-009g**: Each application MUST be shown with its own icon, or with a common one if it has none.
+- **FR-009h**: An application MUST be movable to another strip by dragging it onto that strip, open or closed, with the same
+  result as adding it there. The strip under the mouse MUST be marked. System sounds cannot be moved.
+- **FR-009i**: The slider of each application and microphone MUST show how loud it is with a moving bar, as the other sliders
+  do. Windows measures this before the volume, so the bar goes from the left end (-60 dB) to the knob (0 dB).
+  A muted one shows none. Windows MUST be asked for it only while a strip is open and the window is not minimized.
 - **FR-010**: Changes made outside the application MUST appear on the page within 1 second. A control the
   user is moving at that moment shows them once the user's own change has ended.
 - **FR-011**: If a change fails, the application MUST show an error and then show Voicemeeter's actual

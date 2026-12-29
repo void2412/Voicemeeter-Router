@@ -34,11 +34,11 @@ const MAX_JUMP: f32 = 6.0;
 // shortcut: Voicemeeter does not tell how many the device has; raise it for devices with more than two
 const ASIO_INPUTS: usize = 2;
 /// How far a meter falls in one step, 40 dB in a second.
-const METER_FALL: f32 = 0.8;
+pub const METER_FALL: f32 = 0.8;
 const FADE: Duration = Duration::from_millis(300);
 
 /// A strip or bus, counted from 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Line {
     Strip(usize),
     Bus(usize),
@@ -122,12 +122,13 @@ pub struct Mixer {
     numbers: HashMap<String, f32>,
     texts: HashMap<String, String>,
     outputs: Vec<Output>,
+    inputs: Vec<Output>,
     /// What the user asked for and Voicemeeter has not confirmed yet, by parameter name.
     pending: BTreeMap<String, Change>,
     /// New names Voicemeeter has not reported yet, by parameter name.
     names: BTreeMap<String, NewName>,
-    /// Newly chosen devices Voicemeeter has not reported yet, by bus.
-    devices: BTreeMap<usize, NewDevice>,
+    /// Newly chosen devices Voicemeeter has not reported yet.
+    devices: BTreeMap<Line, NewDevice>,
     /// Voicemeeter ignored a change, so it may ignore all of them until the next login.
     reconnect: bool,
     /// Something else works with Voicemeeter, see `pause`.
@@ -232,6 +233,7 @@ impl Mixer {
             numbers: HashMap::new(),
             texts: HashMap::new(),
             outputs: Vec::new(),
+            inputs: Vec::new(),
             pending: BTreeMap::new(),
             names: BTreeMap::new(),
             devices: BTreeMap::new(),
@@ -442,22 +444,23 @@ impl Mixer {
     fn work_on_devices(&mut self, remote: &dyn Remote, now: Instant) -> bool {
         let count = self.devices.len();
         let mut failed = Vec::new();
-        for (bus, mut new) in std::mem::take(&mut self.devices) {
+        for (line, mut new) in std::mem::take(&mut self.devices) {
             let (name, kind) = new.target.as_ref().map_or(("", Kind::Wdm), |device| (&device.name, device.kind));
+            let device = format!("{}.device", line.parameter());
             if let Some(at) = new.written {
-                if self.reports_device(bus, new.target.as_ref()) {
+                if self.reports_device(line, new.target.as_ref()) {
                     continue;
                 }
-                if now > at + CONFIRM_DEVICE && !self.repeat(&format!("Bus[{bus}].device"), new.repeated) {
+                if now > at + CONFIRM_DEVICE && !self.repeat(&device, new.repeated) {
                     let name = if name.is_empty() { "None" } else { name };
-                    failed.push(format!("Voicemeeter did not switch {} to \"{name}\".", BUSES[bus]));
+                    failed.push(format!("Voicemeeter did not switch {} to \"{name}\".", line.position()));
                     continue;
                 }
             } else {
-                let parameter = format!("Bus[{bus}].device.{}", kind.parameter());
+                let parameter = format!("{device}.{}", kind.parameter());
                 match remote.set_text(&parameter, name) {
                     Ok(()) => {
-                        log::info!("{parameter}: {:?} → {name:?}", self.texts[&format!("Bus[{bus}].device.name")]);
+                        log::info!("{parameter}: {:?} → {name:?}", self.texts[&format!("{device}.name")]);
                         new.written = Some(now);
                     }
                     Err(-2) => {
@@ -470,45 +473,64 @@ impl Mixer {
                     }
                 }
             }
-            self.devices.insert(bus, new);
+            self.devices.insert(line, new);
         }
         self.report(failed, remote);
         self.devices.len() != count
     }
 
-    fn reports_device(&self, bus: usize, device: Option<&Output>) -> bool {
-        let name = &self.texts[&format!("Bus[{bus}].device.name")];
+    fn reports_device(&self, line: Line, device: Option<&Output>) -> bool {
+        let parameter = line.parameter();
+        let name = &self.texts[&format!("{parameter}.device.name")];
         let Some(device) = device else { return name.is_empty() };
         // 0 if Voicemeeter does not tell the kind.
-        let kind = self.numbers[&format!("Bus[{bus}].device.type")];
+        let kind = self.numbers[&format!("{parameter}.device.type")];
         *name == device.name && (kind == 0.0 || kind == device.kind as u8 as f32)
     }
 
-    /// Only A1 can use ASIO.
-    pub fn allows(bus: usize, kind: Kind) -> bool {
-        bus == 0 || (bus < DEVICE_BUSES && kind != Kind::Asio)
+    /// Only A1 can use ASIO. Hardware In 1-5 get its inputs by the patch.
+    pub fn allows(line: Line, kind: Kind) -> bool {
+        line == Line::Bus(0) || (line.vaio() < DEVICE_BUSES && kind != Kind::Asio)
     }
 
     /// The devices of one kind. Voicemeeter's own ASIO devices would feed it into itself.
-    pub fn choices(&self, kind: Kind) -> Vec<Output> {
-        let own = |output: &Output| kind == Kind::Asio && output.name.starts_with("Voicemeeter");
-        self.outputs.iter().filter(|output| output.kind == kind && !own(output)).cloned().collect()
+    pub fn choices(&self, line: Line, kind: Kind) -> Vec<Output> {
+        let devices = if matches!(line, Line::Strip(_)) { &self.inputs } else { &self.outputs };
+        let own = |device: &Output| kind == Kind::Asio && device.name.starts_with("Voicemeeter");
+        devices.iter().filter(|device| device.kind == kind && !own(device)).cloned().collect()
     }
 
-    /// Whether a bus plays on this device, or is about to.
-    pub fn is_selected(&self, bus: usize, device: Option<&Output>) -> bool {
-        match self.devices.get(&bus) {
+    /// Whether a strip or bus uses this device, or is about to.
+    pub fn is_selected(&self, line: Line, device: Option<&Output>) -> bool {
+        match self.devices.get(&line) {
             Some(new) => new.target.as_ref() == device,
-            None => self.connection == Connection::Connected && self.reports_device(bus, device),
+            None => self.connection == Connection::Connected && self.reports_device(line, device),
         }
     }
 
     /// `None` selects no device.
-    pub fn set_device(&mut self, bus: usize, device: Option<Output>) {
-        let offered = device.as_ref().is_none_or(|d| Self::allows(bus, d.kind) && self.choices(d.kind).contains(d));
-        let possible = self.connection == Connection::Connected && bus < DEVICE_BUSES && offered;
-        if possible && !self.is_selected(bus, device.as_ref()) {
-            self.devices.insert(bus, NewDevice { target: device, written: None, repeated: false });
+    pub fn set_device(&mut self, line: Line, device: Option<Output>) {
+        let offered =
+            device.as_ref().is_none_or(|d| Self::allows(line, d.kind) && self.choices(line, d.kind).contains(d));
+        let possible = self.connection == Connection::Connected && line.vaio() < DEVICE_BUSES && offered;
+        if possible && !self.is_selected(line, device.as_ref()) {
+            self.devices.insert(line, NewDevice { target: device, written: None, repeated: false });
+        }
+    }
+
+    /// The name of the device a strip or bus uses. Empty if none is chosen, and always for Virtual In 1-3 and B1-B3.
+    pub fn device(&self, line: Line) -> String {
+        match self.devices.get(&line) {
+            Some(new) => new.target.as_ref().map(|device| device.name.clone()).unwrap_or_default(),
+            None => self.text(&format!("{}.device.name", line.parameter())),
+        }
+    }
+
+    /// Whether A1 plays on an ASIO device, whose inputs the strips can hear.
+    pub fn uses_asio(&self) -> bool {
+        match self.devices.get(&Line::Bus(0)) {
+            Some(new) => new.target.as_ref().is_some_and(|device| device.kind == Kind::Asio),
+            None => self.number("Bus[0].device.type") == Kind::Asio as u8 as f32,
         }
     }
 
@@ -714,15 +736,16 @@ impl Mixer {
             let mut texts = vec![format!("Strip[{i}].Label"), format!("Bus[{i}].Label")];
             if i < DEVICE_BUSES {
                 texts.push(format!("Bus[{i}].device.name"));
+                texts.push(format!("Strip[{i}].device.name"));
             }
             for parameter in texts {
                 let value = remote.get_text(&parameter)?;
                 self.texts.insert(parameter, value);
             }
         }
-        for bus in 0..DEVICE_BUSES {
+        for line in Line::all().filter(|line| line.vaio() < DEVICE_BUSES) {
             // Not in the documentation of the Remote API, so it may be missing one day.
-            let parameter = format!("Bus[{bus}].device.type");
+            let parameter = format!("{}.device.type", line.parameter());
             let value = remote.get(&parameter).unwrap_or(0.0);
             self.numbers.insert(parameter, value);
         }
@@ -758,10 +781,7 @@ impl Mixer {
             name: self.text(&format!("Bus[{i}].Label")),
             mute: self.number(&format!("Bus[{i}].Mute")) != 0.0,
             level: self.number(&format!("Bus[{i}].Gain")),
-            device: match self.devices.get(&i) {
-                Some(new) => new.target.as_ref().map(|device| device.name.clone()).unwrap_or_default(),
-                None => self.text(&format!("Bus[{i}].device.name")),
-            },
+            device: self.device(Line::Bus(i)),
         }
     }
 
@@ -780,10 +800,15 @@ impl Mixer {
         self.outputs = outputs;
     }
 
-    /// Whether the bus's device is still there. No device counts as available.
-    pub fn device_available(&self, bus: usize) -> bool {
-        let device = self.bus(bus).device;
-        device.is_empty() || self.outputs.iter().any(|o| o.name == device)
+    pub fn set_inputs(&mut self, inputs: Vec<Output>) {
+        self.inputs = inputs;
+    }
+
+    /// Whether the device of a strip or bus is still there. No device counts as available.
+    pub fn device_available(&self, line: Line) -> bool {
+        let name = self.device(line);
+        let devices = if matches!(line, Line::Strip(_)) { &self.inputs } else { &self.outputs };
+        name.is_empty() || devices.iter().any(|device| device.name == name)
     }
 }
 
@@ -872,12 +897,12 @@ mod tests {
             fake.put_text("Bus[1].device.name", "Speakers");
             mixer.step(Instant::now());
             mixer.set_outputs(vec![Output { name: "Speakers".into(), kind }]);
-            assert!(mixer.device_available(1), "{kind:?}");
+            assert!(mixer.device_available(Line::Bus(1)), "{kind:?}");
             mixer.set_outputs(vec![Output { name: "Other".into(), kind }]);
-            assert!(!mixer.device_available(1), "{kind:?}");
+            assert!(!mixer.device_available(Line::Bus(1)), "{kind:?}");
         }
         // No device is not a missing device.
-        assert!(mixer.device_available(2));
+        assert!(mixer.device_available(Line::Bus(2)));
     }
 
     #[test]
@@ -933,27 +958,27 @@ mod tests {
         let (asio, own) = (device(Kind::Asio, "Interface"), device(Kind::Asio, "Voicemeeter VAIO3 Virtual ASIO"));
         let mut rig = Rig::new(|_| ());
         rig.mixer.set_outputs([&wdm, &ks, &asio, &own].into_iter().flatten().cloned().collect());
-        assert_eq!(rig.mixer.choices(Kind::Asio), [asio.clone().unwrap()]);
+        assert_eq!(rig.mixer.choices(Line::Bus(0), Kind::Asio), [asio.clone().unwrap()]);
 
         // The same name as another kind is another device.
         for (new, write) in [(&wdm, "wdm=Speakers"), (&ks, "ks=Speakers"), (&None, "wdm=")] {
             for _ in 0..2 {
-                rig.mixer.set_device(1, new.clone());
-                assert!(rig.mixer.is_selected(1, new.as_ref()));
+                rig.mixer.set_device(Line::Bus(1), new.clone());
+                assert!(rig.mixer.is_selected(Line::Bus(1), new.as_ref()));
                 rig.steps(5);
             }
             assert_eq!(rig.fake.take_writes(), [format!("Bus[1].device.{write}")]);
             assert!(rig.mixer.devices.is_empty(), "not confirmed");
-            assert!(rig.mixer.is_selected(1, new.as_ref()));
+            assert!(rig.mixer.is_selected(Line::Bus(1), new.as_ref()));
         }
         // ASIO is for A1 only, B1 has no device, and what is not listed cannot be chosen.
-        rig.mixer.set_device(1, asio.clone());
-        rig.mixer.set_device(5, wdm.clone());
-        rig.mixer.set_device(0, own);
-        rig.mixer.set_device(0, device(Kind::Mme, "Speakers"));
+        rig.mixer.set_device(Line::Bus(1), asio.clone());
+        rig.mixer.set_device(Line::Bus(5), wdm.clone());
+        rig.mixer.set_device(Line::Bus(0), own);
+        rig.mixer.set_device(Line::Bus(0), device(Kind::Mme, "Speakers"));
         rig.steps(5);
         assert_eq!(rig.fake.take_writes(), [""; 0]);
-        rig.mixer.set_device(0, asio);
+        rig.mixer.set_device(Line::Bus(0), asio);
         rig.steps(5);
         assert_eq!(rig.fake.take_writes(), ["Bus[0].device.asio=Interface"]);
         assert_eq!(rig.mixer.take_errors(), [""; 0]);
@@ -970,8 +995,8 @@ mod tests {
             ("Bus[1].Gain=-3", |mixer| mixer.set_bus_level(1, -3.0)),
             ("Bus[6].Label=Chat", |mixer| mixer.set_name(Line::Bus(6), "Chat")),
             ("Bus[3].device.wdm=Speakers", |mixer| {
-                let device = mixer.choices(Kind::Wdm).pop();
-                mixer.set_device(3, device);
+                let device = mixer.choices(Line::Bus(0), Kind::Wdm).pop();
+                mixer.set_device(Line::Bus(3), device);
             }),
         ];
         for (i, (write, change)) in changes.into_iter().enumerate() {
@@ -1052,7 +1077,7 @@ mod tests {
         let mut rig = Rig::new(|f| f.put_text("Bus[2].device.name", "Old"));
         rig.mixer.set_outputs(vec![speakers.clone()]);
         rig.fake.state().ignore.insert("Bus[2].device.wdm".into());
-        rig.mixer.set_device(2, Some(speakers.clone()));
+        rig.mixer.set_device(Line::Bus(2), Some(speakers.clone()));
         rig.steps(240);
         assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Speakers", 0));
         rig.steps(250);
@@ -1060,12 +1085,12 @@ mod tests {
         rig.steps(20);
         assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Old", 1));
         rig.fake.state().refuse.insert("Bus[2].device.wdm".into());
-        rig.mixer.set_device(2, Some(speakers.clone()));
+        rig.mixer.set_device(Line::Bus(2), Some(speakers.clone()));
         rig.steps(2);
         assert_eq!((rig.mixer.bus(2).device.as_str(), rig.mixer.take_errors().len()), ("Old", 1));
         assert_eq!(rig.fake.take_writes(), ["Bus[2].device.wdm=Speakers", "Bus[2].device.wdm=Speakers"]);
         // Lost with the connection, not written later.
-        rig.mixer.set_device(2, Some(speakers));
+        rig.mixer.set_device(Line::Bus(2), Some(speakers));
         rig.fake.state().online = false;
         rig.steps(5);
         rig.fake.state().online = true;

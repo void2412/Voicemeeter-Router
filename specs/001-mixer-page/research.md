@@ -176,3 +176,21 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
   `main.rs` sets it from `hardware_acceleration` in the settings.
 - **Result, 2026-12-29**: with the graphics card 4.8% of one core, without it 30 to 70%.
 - **Cost**: The copy must be renewed whenever gpui-kit is updated to another version of the package.
+
+## Applications under a strip
+
+- **Decision**: List the audio sessions of each playback device. An application belongs to the devices where it is heard
+  with a sound of its own. While it is silent, it belongs to the device chosen for it, else to where it was heard last,
+  else to where it has an active session, else to the default.
+- **Rationale**: On the user's computer, Steam has a silent session on all 17 playback devices, and Discord has an active
+  one wherever a game plays, because it records that game for its clips. Such a session looks like any other in
+  Windows, but its peak is exactly that of the recorded game (measured: 0.055475872 for both, in every sample but the
+  first 0.1 s of a recording). It also follows the game to another device. So a peak that another application has at the
+  same moment does not count.
+- **Cost**: Reading 45 sessions took 18 ms, and it is only done after a notification. Peaks are read every 20 ms, but only
+  while a strip is open.
+- **Decision**: An application is known by its file name, not its folder, because Discord changes its folder with updates.
+- **Decision**: No slider for ASIO inputs. ASIO passes by the Windows volume, and Voicemeeter has no volume for a
+  single input of a strip.
+- **Source**: the interface for the device of one application was taken from the source code of
+  [EarTrumpet](https://github.com/File-New-Project/EarTrumpet). No code was copied.

@@ -45,6 +45,13 @@ afterwards, even if only some steps were run. Use a strip and bus that are not i
 | 2 | Compare the grid with Voicemeeter | Names, mutes, levels, devices and 64 sends match. The user can say within 5 seconds where a strip goes | SC-001, SC-002 |
 | 2a | Drag strip 8 above strip 2 and bus 7 right after bus 1, then restart the application | The order stays, cells are in line with their headings, and Voicemeeter's window is unchanged | FR-004a |
 | 2b | Choose an icon for a strip and for a bus, restart the application, then choose "None" | The strip's is on the left, the bus's on the right; they stay after the restart and go away | FR-008o |
+| 2c | Open a strip with the arrow beside its name | Its microphone or ASIO inputs and the applications that play into it are listed; all strips are closed after a restart | FR-009a, FR-009b |
+| 2d | Move the slider and mute an application there; compare with the Windows volume mixer | Both show the same | FR-009c |
+| 2e | Add an application that is playing to another strip, then click it again in the window | It moves there within 2 seconds; then it returns to the default device | FR-009e |
+| 2f | Add an application by "Browse" that is closed, then start it and play something | "Waiting", then it plays through the strip | FR-009d, FR-009e |
+| 2g | Drag an application that is playing by its icon or name onto another strip | That strip is marked while the mouse is over it, and the application moves there | FR-009g, FR-009h |
+| 2h | Play something in an application under an open strip, then lower its volume there | A bright bar moves in its slider and stays left of the knob | FR-009i |
+| 2i | Choose a microphone for a free hardware strip, then "No input device" | The strip hears it; then the strip is as before | FR-009d |
 | 3 | Click an empty cell, mute it with its speaker icon, unmute it, click beside the controls | It appears, turns red, turns normal, becomes empty. Only that send changes | US2 |
 | 4 | Move a cell's fader | Only that strip's level in that bus changes. In Voicemeeter, right-click the A1-B3 buttons to see it | FR-007 |
 | 4a | Double-click a fader that is not at 83% | It glides to 83%, and Voicemeeter shows 0 dB | FR-008a |

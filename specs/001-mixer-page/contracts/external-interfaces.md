@@ -15,6 +15,9 @@ These are all outside settings the application may read or change. Anything not 
 | `Bus[i].FadeTo` | no | `(dB, 300)` | Bus fader, change over 6 dB or while a fade runs |
 | `Strip[i].Label`, `Bus[i].Label` | yes | text | Renaming |
 | `Bus[0-4].device.name` | yes | no | |
+| `Strip[0-4].device.name` | yes | no | The input device; empty for none |
+| `Strip[0-4].device.type` | yes | no | Not documented, as for the buses |
+| `Strip[0-4].device.wdm`, `.ks`, `.mme` | no | yes | Selects the input device by name; an empty name selects none |
 | `Bus[0-4].device.type` | yes | no | Not documented. 1 MME, 3 WDM, 4 KS, 5 ASIO, as in the device list. If it cannot be read, only the name counts |
 | `patch.asio[0-9]` | yes | 0 to 2 | ASIO patch in the window of A1 |
 | `Strip[0-4].VAIO`, `Bus[0-4].VAIO` | yes | 1 | By itself, when Voicemeeter reports 0. If it cannot be read, it counts as on |
@@ -64,3 +67,16 @@ Each has one real version and one fake for tests.
   `Login` and once more, as for other ignored changes.
 - The control panel is `VBVoicemeeterVAIO_ControlPanel.exe` in Voicemeeter's folder, started with `-io0` to `-io7` for
   VAIO 1 to 8, as Voicemeeter itself does. It needs no administrator rights to open.
+
+## Windows: applications and microphones
+
+Used by `src/programs.rs`. Everything is documented except the device of one application.
+
+| What | How |
+|---|---|
+| Applications on a playback device, their volume and mute | `IAudioSessionManager2`, `IAudioSessionControl2`, `ISimpleAudioVolume` |
+| Volume and mute of a microphone | `IAudioEndpointVolume` |
+| How loud an application or microphone is | `IAudioMeterInformation`, every 20 ms while a strip is open; Windows does not report it by itself |
+| Icon of an application | `PrivateExtractIconsW`, `GetIconInfo`, `GetDIBits`; once for each application |
+| When to read again | `IAudioSessionNotification`, `IAudioSessionEvents`, `IMMNotificationClient`; no regular reading except of the loudness |
+| Device of one application | `Windows.Media.Internal.AudioPolicyConfig`, undocumented; only in `src/device_names.rs`. Windows remembers it |
