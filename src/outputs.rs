@@ -4,7 +4,7 @@
 use crate::mixer::{Connection, DEVICE_BUSES, Line, Mixer};
 use crate::programs::{self, Programs, Running};
 use crate::remote::{Kind, Output};
-use crate::settings::Settings;
+use crate::settings::{Application, Settings};
 use crate::sources::{Sources, add_program, read_icons};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
@@ -228,6 +228,10 @@ impl Outputs {
     /// Back to the default device of Windows.
     fn remove(&mut self, program: &str, title: &str, cx: &mut Context<Self>) {
         let (Line::Strip(strip), Some(applications)) = (self.line, &mut self.applications) else { return };
+        let settings = applications.settings.read(cx);
+        if settings.applications.get(program).is_some_and(|saved| saved.also().any(|also| also == strip)) {
+            return self.show_also(program, title, false, cx);
+        }
         cx.notify();
         let saved = applications.settings.update(cx, |settings, cx| {
             cx.notify();
@@ -247,6 +251,19 @@ impl Outputs {
                 cx.notify();
             });
         }
+    }
+
+    /// Shows a program under this strip too, or no more, without moving it.
+    fn show_also(&mut self, program: &str, title: &str, show: bool, cx: &mut Context<Self>) {
+        let (Line::Strip(strip), Some(applications)) = (self.line, &mut self.applications) else { return };
+        let now = applications.sources.read(cx).strips_of(program, applications.settings.read(cx));
+        let new = Application::new(title.into(), now.first().copied().unwrap_or(strip), false);
+        let saved = applications.settings.update(cx, |settings, cx| {
+            cx.notify();
+            settings.change(|s| s.applications.entry(program.into()).or_insert(new).show_also(strip, show))
+        });
+        applications.problem = saved.err().map(|e| format!("The settings cannot be saved: {e}"));
+        cx.notify();
     }
 
     /// Adds what is in the text box.
@@ -338,35 +355,44 @@ impl Outputs {
             let mark = Icon::new(IconName::Check).small().when(!here, |mark| mark.invisible());
             let label = title.clone();
             let icon = program_icon(applications.sources.read(cx).icon(&program), cx);
-            lines.push(
-                Button::new(id)
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .justify_start()
-                    .toggled(here)
-                    .accessibility_label(title.clone())
-                    .tooltip(program.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if here {
-                            this.remove(&program, &title, cx);
-                        } else {
-                            this.add(program.clone(), title.clone(), None, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .h_flex()
-                            .gap_2()
-                            .child(mark)
-                            .child(icon)
-                            .child(div().min_w_0().truncate().child(label))
-                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(grey).child(others)),
-                    )
-                    .into_any_element(),
-            );
+            let also = (!here && applications.sources.read(cx).is_connected(&program, strip)).then(|| {
+                let (program, title) = (program.clone(), title.clone());
+                Button::new(SharedString::from(format!("also-{program}")))
+                    .outline()
+                    .xsmall()
+                    .label("Show here too")
+                    .accessibility_label(format!("Show {title} here too"))
+                    .tooltip("It has opened this device as well. This does not move it.")
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_also(&program, &title, true, cx)))
+            });
+            let line = Button::new(id)
+                .ghost()
+                .small()
+                .flex_1()
+                .min_w_0()
+                .justify_start()
+                .toggled(here)
+                .accessibility_label(title.clone())
+                .tooltip(program.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if here {
+                        this.remove(&program, &title, cx);
+                    } else {
+                        this.add(program.clone(), title.clone(), None, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .h_flex()
+                        .gap_2()
+                        .child(mark)
+                        .child(icon)
+                        .child(div().min_w_0().truncate().child(label))
+                        .child(div().flex_1().min_w_0().truncate().text_xs().text_color(grey).child(others)),
+                );
+            lines.push(div().w_full().h_flex().gap_2().child(line).children(also).into_any_element());
         }
         let other = div()
             .v_flex()

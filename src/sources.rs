@@ -128,7 +128,9 @@ pub fn add_program(
     }
     let waiting = !sources.read(cx).is_open(program);
     let mut application = Application::new(title.into(), strip, waiting);
-    let old = settings.read(cx).applications.get(program).map(|old| old.file.clone());
+    let old = settings.read(cx).applications.get(program);
+    old.into_iter().flat_map(Application::also).for_each(|strip| application.show_also(strip, true));
+    let old = old.map(|old| old.file.clone());
     application.file = file.or_else(|| sources.read(cx).file(program)).or(old).unwrap_or_default();
     settings
         .update(cx, |settings, cx| {
@@ -248,13 +250,23 @@ impl Sources {
         self.listing.sessions.iter().any(|session| session.program == program)
     }
 
+    /// Whether a program has opened the device of a strip. It may not have played there.
+    pub fn is_connected(&self, program: &str, strip: usize) -> bool {
+        let device = self.devices.get(&strip);
+        self.listing.sessions.iter().any(|session| session.program == program && Some(&session.device) == device)
+    }
+
     /// The strips a program is shown under.
     pub fn strips_of(&self, program: &str, settings: &Settings) -> Vec<usize> {
-        if !self.is_open(program) {
-            return settings.applications.get(program).map(|application| application.strip()).into_iter().collect();
+        let saved = settings.applications.get(program);
+        let mut strips: BTreeSet<usize> = saved.into_iter().flat_map(Application::also).collect();
+        if self.is_open(program) {
+            let devices = self.devices_of(program);
+            strips.extend(self.devices.iter().filter(|(_, device)| devices.contains(*device)).map(|(strip, _)| *strip));
+        } else {
+            strips.extend(saved.map(Application::strip));
         }
-        let devices = self.devices_of(program);
-        self.devices.iter().filter(|(_, device)| devices.contains(*device)).map(|(strip, _)| *strip).collect()
+        strips.into_iter().collect()
     }
 
     /// What is under a strip: its input device first, then the programs by title.
@@ -262,13 +274,14 @@ impl Sources {
         let mut programs: Vec<Source> = Vec::new();
         for (program, title) in self.programs().into_iter().chain([(SYSTEM_SOUNDS, "System sounds")]) {
             if self.is_open(program) && self.strips_of(program, settings).contains(&strip) {
-                let item = Item::Program { program: program.into(), device: self.devices[&strip].clone() };
+                let device = self.devices.get(&strip).cloned().unwrap_or_default();
+                let item = Item::Program { program: program.into(), device };
                 let volume = self.volume(&item).map(|volume| (item, volume)).ok_or("Not playing");
                 programs.push(Source { title: title.into(), program: Some(program.into()), volume });
             }
         }
         for (program, application) in &settings.applications {
-            if application.strip() == strip && !self.is_open(program) {
+            if !self.is_open(program) && self.strips_of(program, settings).contains(&strip) {
                 let note = if application.waiting { "Waiting" } else { "Not playing" };
                 let title = application.title.clone();
                 programs.push(Source { title, program: Some(program.clone()), volume: Err(note) });
@@ -410,11 +423,14 @@ impl Sources {
 
     /// The titles of the programs that were moved but still play elsewhere, even if only a part of them, as Discord's
     /// voice chat does.
-    pub fn take_unmoved(&mut self, now: Instant) -> Vec<String> {
+    pub fn take_unmoved(&mut self, now: Instant, settings: &Settings) -> Vec<String> {
         let due: Vec<Move> = self.moves.extract_if(.., |entry| entry.at <= now).collect();
         // Only what was heard after the move counts here, see `hear`.
         let elsewhere = |entry: &Move| {
-            let heard = self.heard_on(&entry.program);
+            let mut heard = self.heard_on(&entry.program);
+            // Where the user knows that it plays by its own choice.
+            let also = settings.applications.get(&entry.program).into_iter().flat_map(Application::also);
+            also.filter_map(|strip| self.devices.get(&strip)).for_each(|device| drop(heard.take(device)));
             let mut sessions = self.listing.sessions.iter().filter(|s| s.active && s.program == entry.program);
             sessions.any(|s| s.device != entry.device && heard.contains(&s.device))
         };
@@ -469,6 +485,7 @@ mod tests {
 
         fn toggle(&self, cx: &mut TestAppContext, strip: usize) {
             act(cx, self.main, |w, cx| w.click(("expand", strip), cx));
+            advance(cx, 200);
         }
 
         /// The titles under an open strip.
@@ -627,8 +644,8 @@ mod tests {
             for device in heard_on {
                 talks(&mut sources, device, now + LEAVE);
             }
-            assert_eq!(sources.take_unmoved(now + LEAVE), [""; 0], "too early");
-            sources.take_unmoved(now + MOVE)
+            assert_eq!(sources.take_unmoved(now + LEAVE, &Settings::default()), [""; 0], "too early");
+            sources.take_unmoved(now + MOVE, &Settings::default())
         };
         let both = [("talk.exe", "6", true), ("talk.exe", "7", true)];
         assert_eq!(unmoved(&both, &["6", "7"]), ["talk"]);
@@ -676,6 +693,46 @@ mod tests {
         advance(cx, 300);
         assert_eq!(rig.shown(cx, 5), ["System sounds"]);
         assert_eq!((rig.programs.take_writes(), rig.voicemeeter.take_writes()), (vec![], vec![]));
+    }
+
+    #[gpui_kit::test]
+    fn strips_open_and_close_smoothly(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx, "slide", FakePrograms::new(&[("talk.exe", "Strip(2)", true)]));
+        // How far the next strip is below this one. Its cells must be beside it at every moment.
+        let below = |cx: &mut TestAppContext| {
+            act(cx, rig.main, |w, _| {
+                let next = w.find(("name", 3usize)).bounds();
+                let cell = w.find(("cell", 24usize)).bounds();
+                assert!((cell.top()..cell.bottom()).contains(&next.center().y));
+                (next.top() - w.find(("name", 2usize)).bounds().top()).as_f32()
+            })
+        };
+        let click = |cx: &mut TestAppContext| act(cx, rig.main, |w, cx| w.click(("expand", 2usize), cx));
+        let closed = below(cx);
+        click(cx);
+        assert!(below(cx) - closed < 20., "no jump at the start");
+        advance(cx, 60);
+        let half = below(cx);
+        advance(cx, 200);
+        let open = below(cx);
+        assert!(closed < half && half < open, "{closed} {half} {open}");
+        assert_eq!(open - closed, 72.);
+        // Closing can be reversed on the way without a jump.
+        click(cx);
+        advance(cx, 40);
+        let before = below(cx);
+        assert!(closed < before && before < open);
+        click(cx);
+        assert!((below(cx) - before).abs() < 10.);
+        advance(cx, 200);
+        assert_eq!(below(cx), open);
+        click(cx);
+        advance(cx, 200);
+        assert_eq!(below(cx), closed);
+        // Not if animations are switched off in Windows.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        click(cx);
+        assert_eq!(below(cx), open);
     }
 
     #[gpui_kit::test]
@@ -894,6 +951,54 @@ mod tests {
         rig.programs.open("game.exe", "Strip(5)", true);
         advance(cx, 600);
         assert_eq!(rig.programs.take_writes(), ["game.exe → Strip(1)"]);
+    }
+
+    /// Some programs play on several devices that are set in them.
+    #[gpui_kit::test]
+    fn a_program_can_be_shown_under_several_strips(cx: &mut TestAppContext) {
+        let programs = FakePrograms::new(&[
+            ("alerts.exe", "Strip(3)", false),
+            ("alerts.exe", "Strip(1)", false),
+            ("talk.exe", "Strip(5)", true),
+        ]);
+        programs
+            .change(|listing| listing.chosen.insert("alerts.exe".into(), "Strip(3)".into()).map(drop).unwrap_or(()));
+        let rig = Rig::new(cx, "several", programs);
+        [1, 3, 4].into_iter().for_each(|strip| rig.toggle(cx, strip));
+        assert_eq!((rig.shown(cx, 1), rig.shown(cx, 3)), (vec![], vec!["alerts".into()]));
+        let window = rig.adding(cx, 1);
+        // Offered only for a program that has opened the device of this strip.
+        act(cx, window, |w, cx| {
+            assert!(w.try_find("also-talk.exe").is_none());
+            w.click("also-alerts.exe", cx);
+        });
+        assert_eq!((rig.shown(cx, 1), rig.shown(cx, 3)), (vec!["alerts".into()], vec!["alerts".into()]));
+        act(cx, window, |w, _| {
+            assert!(w.try_find("also-alerts.exe").is_none());
+            assert_eq!(w.find("application-alerts.exe").checked(), Some(true));
+        });
+        assert_eq!(rig.programs.take_writes(), [""; 0], "it is not moved");
+        // Each strip has the volume of its own connection.
+        act(cx, rig.main, |w, cx| w.click(("source-mute", 100usize), cx));
+        advance(cx, 40);
+        assert_eq!(rig.programs.take_writes(), ["alerts.exe on Strip(1): 100%, muted"]);
+        // It stays when the program is moved or closed, and is saved.
+        act(cx, rig.main, |w, cx| {
+            let from = w.find(("source-title", 300usize)).bounds().center();
+            w.drag(from, w.find(("name", 4usize)).bounds().center(), cx);
+        });
+        advance(cx, 300);
+        assert_eq!(rig.programs.take_writes(), ["alerts.exe → Strip(4)"]);
+        assert_eq!((rig.shown(cx, 1), rig.shown(cx, 4)), (vec!["alerts".into()], vec!["alerts".into()]));
+        rig.programs.change(|listing| listing.sessions.retain(|session| session.program != "alerts.exe"));
+        advance(cx, 300);
+        assert_eq!((rig.shown(cx, 1), rig.shown(cx, 4)), (vec!["alerts".into()], vec!["alerts".into()]));
+        let saved = Settings::load(&rig.file).unwrap();
+        assert_eq!(saved.applications["alerts.exe"].also().collect::<Vec<_>>(), [1]);
+        // A click removes it from this strip only.
+        act(cx, window, |w, cx| w.click("application-alerts.exe", cx));
+        assert_eq!((rig.shown(cx, 1), rig.shown(cx, 4)), (vec![], vec!["alerts".into()]));
+        assert_eq!(rig.programs.take_writes(), [""; 0]);
     }
 
     #[gpui_kit::test]

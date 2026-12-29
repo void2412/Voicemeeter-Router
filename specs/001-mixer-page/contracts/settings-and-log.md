@@ -29,6 +29,8 @@ buses = [1, 2, 3, 4, 5, 6, 7, 8]
 [applications."discord.exe"]
 title = "Discord"
 strip = 7
+# Other strips to show it under, for a program that plays on several devices of its own choice. May be missing.
+also = [2, 3]
 waiting = true
 # Where it was last seen; only for its icon. May be missing.
 file = "C:/Example/Discord.exe"

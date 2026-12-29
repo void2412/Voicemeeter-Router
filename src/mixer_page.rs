@@ -27,6 +27,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const CELL_WIDTH: Pixels = px(168.);
 const CELL_HEIGHT: Pixels = px(76.);
@@ -35,6 +36,8 @@ const BUS_HEIGHT: Pixels = px(176.);
 /// One line under an open strip, and the button below them.
 const SOURCE_HEIGHT: Pixels = px(32.);
 const ADD_HEIGHT: Pixels = px(40.);
+/// How long a strip takes to open or close.
+const SLIDE: Duration = Duration::from_millis(150);
 /// How much bigger the sliders are than the usual ones.
 const SLIDER_SCALE: f32 = 1.25;
 /// The width of the knob at that scale.
@@ -174,6 +177,10 @@ pub struct MixerPage {
     programs: Option<Arc<dyn Programs>>,
     /// The strips whose sources are shown. Not saved: the page starts with all of them closed.
     open_strips: HashSet<usize>,
+    /// The strips that are opening or closing: how far each was open when that began, from 0 to 1, and when.
+    sliding: HashMap<usize, (f32, Instant)>,
+    /// The time of the frame that is drawn, so that all its parts move together.
+    frame: Instant,
     /// The sliders of the sources that have been shown.
     volumes: HashMap<Item, Entity<SliderState>>,
     /// The formats of the Voicemeeter devices in Windows.
@@ -216,6 +223,8 @@ impl MixerPage {
             sources,
             programs,
             open_strips: HashSet::new(),
+            sliding: HashMap::new(),
+            frame: cx.background_executor().now(),
             volumes: HashMap::new(),
             formats: HashMap::new(),
             windows: HashMap::new(),
@@ -351,10 +360,23 @@ impl MixerPage {
 
     /// The height of the part under a strip.
     fn sources_height(&self, strip: usize, cx: &App) -> Pixels {
-        if !self.open_strips.contains(&strip) {
+        if !self.is_shown(strip) {
             return px(0.);
         }
-        SOURCE_HEIGHT * self.sources_of(strip, cx).len() as f32 + ADD_HEIGHT
+        (SOURCE_HEIGHT * self.sources_of(strip, cx).len() as f32 + ADD_HEIGHT) * self.openness(strip, self.frame)
+    }
+
+    /// Open, or not yet closed.
+    fn is_shown(&self, strip: usize) -> bool {
+        self.open_strips.contains(&strip) || self.sliding.contains_key(&strip)
+    }
+
+    /// How far a strip is open, from 0 to 1. Fast at first, then slower.
+    fn openness(&self, strip: usize, now: Instant) -> f32 {
+        let end = if self.open_strips.contains(&strip) { 1.0 } else { 0.0 };
+        let Some((start, since)) = self.sliding.get(&strip) else { return end };
+        let left = 1.0 - (now - *since).as_secs_f32() / SLIDE.as_secs_f32();
+        end + (start - end) * left.clamp(0.0, 1.0).powi(3)
     }
 
     /// Where the strip at a place starts, below the buses.
@@ -417,7 +439,8 @@ impl MixerPage {
             .v_flex()
             .overflow_hidden()
             .children(rows)
-            .child(div().flex_1().h_flex().px_1().child(add))
+            // Without the border of the tile. It keeps its height while the strip opens.
+            .child(div().flex_none().h(ADD_HEIGHT - px(4.)).h_flex().px_1().child(add))
     }
 
     /// One line under a strip. A program can be dragged to another strip by its icon or name.
@@ -534,6 +557,10 @@ impl MixerPage {
     }
 
     pub fn toggle_sources(&mut self, strip: usize, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if !cx.reduce_motion() {
+            self.sliding.insert(strip, (self.openness(strip, now), now));
+        }
         if !self.open_strips.remove(&strip) {
             self.open_strips.insert(strip);
         }
@@ -942,13 +969,13 @@ impl MixerPage {
                                 .relative()
                                 .top(offset.y)
                                 .children(strips.map(|i| {
-                                    let open = self.open_strips.contains(&i);
+                                    let shown = self.is_shown(i);
                                     let drop = cx.listener(move |this, dragged: &DraggedProgram, window, cx| {
                                         this.dropped_program(dragged, i, window, cx);
                                     });
                                     let heading = div().v_flex().group(strip_group(i)).on_drop(drop);
                                     let heading = heading.child(self.strip_heading(i, cx));
-                                    heading.when(open, |this| this.child(self.sources_list(i, cx)))
+                                    heading.when(shown, |this| this.child(self.sources_list(i, cx)))
                                 }))
                                 .children(self.mark(true, cx)),
                         ),
@@ -1146,6 +1173,11 @@ fn message(connection: Connection) -> Option<String> {
 impl Render for MixerPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tracks.borrow_mut().clear();
+        self.frame = cx.background_executor().now();
+        self.sliding.retain(|_, (_, since)| self.frame < *since + SLIDE);
+        if !self.sliding.is_empty() {
+            window.request_animation_frame();
+        }
         self.update_volumes(window, cx);
         let mixer = self.mixer.read(cx);
         let restarting = "Voicemeeter is being restarted. The mixer returns in a few seconds.";

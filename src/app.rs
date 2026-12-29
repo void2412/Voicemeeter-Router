@@ -284,7 +284,9 @@ impl Shell {
                 cx.background_executor().timer(STEP).await;
                 let due = this.update(cx, |this, cx| {
                     let now = cx.background_executor().now();
-                    this.sources.update(cx, |sources, _| (sources.take_writes(), sources.take_unmoved(now)))
+                    let settings = this.settings.clone();
+                    this.sources
+                        .update(cx, |sources, cx| (sources.take_writes(), sources.take_unmoved(now, settings.read(cx))))
                 });
                 let Ok((writes, unmoved)) = due else { break };
                 let mut errors: Vec<String> = unmoved
