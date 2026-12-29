@@ -308,7 +308,8 @@ on the whole page.
 **Staying correct and safe**
 
 - **FR-009a**: Each strip MUST have a button that shows and hides what plays into it, below its heading. All strips MUST be
-  closed when the page is opened; which ones are open is not saved.
+  closed when the page is opened; which ones are open is not saved. A strip MUST slide open and closed within 0.2 seconds,
+  together with its cells and the strips below, or change at once if animations are switched off in Windows.
 - **FR-009b**: An open strip MUST list its input device or ASIO inputs (Hardware In 1-5) and the applications that play into
   its Windows device, without the user adding them. An application is listed where it is heard. While it is silent,
   it is listed where Windows would play it: at the device chosen for it, where it played last, or at the default device.
@@ -330,6 +331,10 @@ on the whole page.
 - **FR-009i**: The slider of each application and microphone MUST show how loud it is with a moving bar, as the other sliders
   do. Windows measures this before the volume, so the bar goes from the left end (-60 dB) to the knob (0 dB).
   A muted one shows none. Windows MUST be asked for it only while a strip is open and the window is not minimized.
+- **FR-009j**: An application that has opened the devices of several strips by its own choice MUST be showable under each of
+  them. The window for adding offers this ("Show here too") for a strip whose device it has opened. It MUST NOT move the
+  application, MUST be saved, and each strip shows the volume it has there. It is not automatic, because Windows keeps
+  the connections from before a move, and they look the same.
 - **FR-010**: Changes made outside the application MUST appear on the page within 1 second. A control the
   user is moving at that moment shows them once the user's own change has ended.
 - **FR-011**: If a change fails, the application MUST show an error and then show Voicemeeter's actual

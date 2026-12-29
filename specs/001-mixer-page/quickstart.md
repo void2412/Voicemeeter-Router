@@ -51,7 +51,8 @@ afterwards, even if only some steps were run. Use a strip and bus that are not i
 | 2f | Add an application by "Browse" that is closed, then start it and play something | "Waiting", then it plays through the strip | FR-009d, FR-009e |
 | 2g | Drag an application that is playing by its icon or name onto another strip | That strip is marked while the mouse is over it, and the application moves there | FR-009g, FR-009h |
 | 2h | Play something in an application under an open strip, then lower its volume there | A bright bar moves in its slider and stays left of the knob | FR-009i |
-| 2i | Choose a microphone for a free hardware strip, then "No input device" | The strip hears it; then the strip is as before | FR-009d |
+| 2i | Under a strip whose device an application has opened by itself, click "Show here too" in the window for adding | It is listed under both strips and still plays where it did | FR-009j |
+| 2j | Choose a microphone for a free hardware strip, then "No input device" | The strip hears it; then the strip is as before | FR-009d |
 | 3 | Click an empty cell, mute it with its speaker icon, unmute it, click beside the controls | It appears, turns red, turns normal, becomes empty. Only that send changes | US2 |
 | 4 | Move a cell's fader | Only that strip's level in that bus changes. In Voicemeeter, right-click the A1-B3 buttons to see it | FR-007 |
 | 4a | Double-click a fader that is not at 83% | It glides to 83%, and Voicemeeter shows 0 dB | FR-008a |

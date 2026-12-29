@@ -50,6 +50,7 @@ fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         app::set_look(cx);
+        cx.set_reduce_motion(!animations());
         if let Some(request) = close_request {
             quit_when_replaced(request, cx);
         }
@@ -119,4 +120,14 @@ fn window_options(cx: &App) -> WindowOptions {
         titlebar: Some(TitlebarOptions { title: Some(app::TITLE.into()), ..TitleBar::title_bar_options() }),
         ..TitleBar::window_options()
     }
+}
+
+/// Whether Windows shows animations (Settings > Accessibility > Visual effects). Read once, at the start.
+fn animations() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on = windows::core::BOOL(1);
+    let to = Some((&raw mut on).cast());
+    // SAFETY: Windows writes one BOOL for this question.
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, Default::default()) };
+    read.is_err() || on.as_bool()
 }

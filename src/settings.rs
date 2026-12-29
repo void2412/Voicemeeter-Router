@@ -89,6 +89,9 @@ pub struct Application {
     pub title: String,
     /// Counted from 1.
     strip: usize,
+    /// Other strips to show it under, for a program that plays on several devices of its own choice. Counted from 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also: Vec<usize>,
     /// It has not played since; then it goes to the strip once. After that, Windows remembers the strip.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,
@@ -103,12 +106,26 @@ fn no_file(file: &Path) -> bool {
 
 impl Application {
     pub fn new(title: String, strip: usize, waiting: bool) -> Self {
-        Self { title, strip: strip + 1, waiting, file: PathBuf::new() }
+        Self { title, strip: strip + 1, also: Vec::new(), waiting, file: PathBuf::new() }
     }
 
     /// Counted from 0.
     pub fn strip(&self) -> usize {
         self.strip - 1
+    }
+
+    /// The other strips it is shown under, counted from 0.
+    pub fn also(&self) -> impl Iterator<Item = usize> {
+        self.also.iter().map(|strip| strip - 1)
+    }
+
+    /// Whether to show it under another strip too, counted from 0.
+    pub fn show_also(&mut self, strip: usize, show: bool) {
+        self.also.retain(|other| *other != strip + 1);
+        if show {
+            self.also.push(strip + 1);
+            self.also.sort();
+        }
     }
 }
 
@@ -201,7 +218,11 @@ impl Settings {
             }
         }
         for (name, application) in &settings.applications {
-            if !(1..=8).contains(&application.strip) || *name != name.to_lowercase() || !name.ends_with(".exe") {
+            let strips = [&[application.strip], &*application.also].concat();
+            if strips.iter().any(|strip| !(1..=8).contains(strip))
+                || *name != name.to_lowercase()
+                || !name.ends_with(".exe")
+            {
                 let wrong = "needs a file name in small letters and a strip from 1 to 8";
                 return Err(format!("{}\n\napplications.{name:?}: {wrong}", path.display()));
             }
@@ -406,6 +427,7 @@ mod tests {
             ("[formats.bus-9]\nbits = 16\nrate = 48000", "formats.bus-9"),
             ("[formats.bus-1]\nbits = 16", "formats.bus-1"),
             ("[applications]\n\"a.exe\" = { title = \"A\", strip = 9 }", "applications.\"a.exe\""),
+            ("[applications]\n\"a.exe\" = { title = \"A\", strip = 1, also = [0] }", "applications.\"a.exe\""),
             ("[applications]\n\"A.exe\" = { title = \"A\", strip = 1 }", "applications.\"A.exe\""),
             ("[icons]\nstrip-9 = \"music\"", "icons.strip-9"),
             ("[icons]\nstrip-1 = \"musik\"", "icons.strip-1: \"musik\""),
