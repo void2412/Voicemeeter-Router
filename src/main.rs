@@ -8,6 +8,8 @@ mod device_names;
 mod effects;
 mod flow;
 mod flow_page;
+mod fx;
+mod fx_page;
 mod icons;
 mod instance;
 mod logfile;

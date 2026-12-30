@@ -5,7 +5,8 @@ use crate::controls::{
     show_volume, speaker, tile, unavailable, volume_controls, volume_slider, with_track,
 };
 use crate::device_names::{DeviceNames, Format, VirtualDevice};
-use crate::effects::{self, Effects};
+use crate::effects::Effects;
+use crate::fx::{self, State};
 use crate::mixer::{Cell, DEVICE_BUSES, Line, MAX_LEVEL, MIN_LEVEL, Mixer};
 use crate::outputs::{Applications, Outputs, program_icon};
 use crate::programs::{Item, Programs, SYSTEM_SOUNDS};
@@ -22,9 +23,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollEvent, ScrollHandle, SharedString, Window, div, point, px,
-    rgb,
+    AnyElement, AnyWindowHandle, App, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollEvent, ScrollHandle, SharedString, Window,
+    div, point, px, rgb,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -53,6 +54,11 @@ enum Extra {
     Output,
     Sources,
 }
+
+/// The user wants to make effects on the Sound Fx page.
+pub struct AddEffects;
+
+impl EventEmitter<AddEffects> for MixerPage {}
 
 pub struct MixerPage {
     mixer: Entity<Mixer>,
@@ -408,8 +414,9 @@ impl MixerPage {
 
     pub fn open_effects(&mut self, line: Line, cx: &mut Context<Self>) {
         let title = format!("{} · {} · Sound effects", self.word(line, cx), line.position());
-        self.open(Some(line), Extra::Effects, title.clone(), effects::window_height(line), cx, move |_, cx| {
-            cx.new(|_| Effects { line, title })
+        let (mixer, settings, page) = (self.mixer.clone(), self.settings.clone(), cx.entity());
+        self.open(Some(line), Extra::Effects, title.clone(), px(720.), cx, move |window, cx| {
+            cx.new(|cx| Effects::new(line, title, mixer, settings, page, window, cx))
         });
     }
 
@@ -590,18 +597,7 @@ impl MixerPage {
                             .child(Icon::new(IconName::TriangleAlert).small().text_color(cx.theme().warning))
                             .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
                     }))
-                    .child(
-                        Button::new(("effects", line.index()))
-                            .ghost()
-                            .border_1()
-                            .border_color(cx.theme().muted_foreground.opacity(0.4))
-                            .xsmall()
-                            .flex_none()
-                            .label("Fx")
-                            .accessibility_label(format!("{}, sound effects", self.word(line, cx)))
-                            .tooltip("Sound effects")
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_effects(line, cx))),
-                    ),
+                    .child(self.effects_button(line, cx)),
             )
             .child(
                 div()
@@ -611,6 +607,37 @@ impl MixerPage {
                     .when(matches!(line, Line::Bus(_)), |this| this.children(self.icon(line, cx)).pr_1())
                     .children(controls.map(|controls| div().flex_1().min_w(CONTROLS_WIDTH).px_1().child(controls))),
             )
+    }
+
+    /// Filled and with a dot while an effect is on there.
+    fn effects_button(&self, line: Line, cx: &Context<Self>) -> Button {
+        let (settings, mixer) = (self.settings.read(cx), self.mixer.read(cx));
+        let (mut on, mut changed) = (Vec::new(), Vec::new());
+        for (_, kind, name) in settings.uses().filter(|(place, ..)| *place == line) {
+            match fx::state(settings, mixer, line, kind) {
+                State::On => on.push(name),
+                State::Changed => changed.push(name),
+                State::Off | State::Unknown => (),
+            }
+        }
+        let lists =
+            [("On", &on), ("Changed in Voicemeeter", &changed)].into_iter().filter(|(_, names)| !names.is_empty());
+        let lists: Vec<_> = lists.map(|(state, names)| format!("{state}: {}", names.join(", "))).collect();
+        let tooltip = if lists.is_empty() { "Sound effects".into() } else { lists.join(". ") };
+        let spoken = format!("{}, sound effects. {}", self.word(line, cx), lists.join(". "));
+        let button = Button::new(("effects", line.index()))
+            .xsmall()
+            .flex_none()
+            .border_1()
+            .accessibility_label(spoken.trim_end_matches([' ', '.']).to_owned())
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |this, _, _, cx| this.open_effects(line, cx)));
+        if on.is_empty() {
+            return button.ghost().border_color(cx.theme().muted_foreground.opacity(0.4)).label("Fx");
+        }
+        let dot = div().size(px(5.)).rounded_full().bg(rgb(0x1b1b1b));
+        let label = div().h_flex().gap_1().text_color(rgb(0x1b1b1b)).child("Fx").child(dot);
+        button.primary().bg(rgb(THUMB)).border_color(rgb(THUMB)).child(label)
     }
 
     /// The mute button, the overall fader and its level.

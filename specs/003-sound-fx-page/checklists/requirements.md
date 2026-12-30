@@ -32,4 +32,6 @@
 ## Notes
 
 - The user approved the proposed kinds on 2026-12-29.
-- Applying items to strips and buses is left out at the user's request: TODO(APPLY_SOUND_FX).
+- Applying items to strips and buses was added on 2026-12-30, after the Mixer and Audio Flow pages worked.
+- The user answered the three open questions on 2026-12-30: switching off brings back the earlier values, the user picks
+  the buses for reverb and delay, and edits are heard at once where the item is on.

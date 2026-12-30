@@ -1,6 +1,7 @@
 //! What Voicemeeter reports, and every rule for changing it. Knows neither windows nor DLLs.
 //! Fields and limits: data-model.md.
 
+use crate::fx::{self, Type, Values};
 use crate::remote::{Code, ConnectError, Kind, Output, POTATO, Remote, Stage};
 use crate::settings::Faders;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -70,7 +71,7 @@ impl Line {
     }
 
     /// Voicemeeter's name for it, such as `Strip[0]`.
-    fn parameter(self) -> String {
+    pub fn parameter(self) -> String {
         match self {
             Self::Strip(i) => format!("Strip[{i}]"),
             Self::Bus(i) => format!("Bus[{i}]"),
@@ -129,6 +130,12 @@ pub struct Mixer {
     names: BTreeMap<String, NewName>,
     /// Newly chosen devices Voicemeeter has not reported yet.
     devices: BTreeMap<Line, NewDevice>,
+    /// The effects to read, with the names of their parameters.
+    watched: BTreeMap<(Line, Type), Vec<String>>,
+    /// Effects that are on their way to other values.
+    effects: BTreeMap<(Line, Type), EffectChange>,
+    /// Effects that Voicemeeter has confirmed to be off since the last call of `take_released`.
+    released: Vec<(Line, Type)>,
     /// Voicemeeter ignored a change, so it may ignore all of them until the next login.
     reconnect: bool,
     /// Something else works with Voicemeeter, see `pause`.
@@ -156,6 +163,32 @@ struct Change {
     /// Written once more after a new login; the next time it is an error.
     repeated: bool,
 }
+
+/// See "Change of an effect" in data-model.md of spec 003.
+struct EffectChange {
+    target: Values,
+    /// What it is for, in messages.
+    title: String,
+    /// Back to the values from before the effect.
+    off: bool,
+    stage: Option<EffectStage>,
+    /// Written, but not confirmed yet.
+    sent: Values,
+    /// How many stages there were.
+    stages: u32,
+    repeated: bool,
+}
+
+struct EffectStage {
+    from: Values,
+    to: Values,
+    step: u32,
+    steps: u32,
+    written: Instant,
+}
+
+/// Stages an effect may need. More would mean that something else changes it all the time.
+const MAX_STAGES: u32 = 20;
 
 struct NewDevice {
     /// `None` for no device.
@@ -245,6 +278,9 @@ impl Mixer {
             pending: BTreeMap::new(),
             names: BTreeMap::new(),
             devices: BTreeMap::new(),
+            watched: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            released: Vec::new(),
             reconnect: false,
             paused: false,
             errors: Vec::new(),
@@ -294,6 +330,7 @@ impl Mixer {
             // Devices first: a strip hears an ASIO input only without a device of its own.
             && (self.work_on_devices(&*remote, now)
                 | self.work_on_pending(&*remote, now)
+                | self.work_on_effects(&*remote, now)
                 | self.work_on_names(&*remote, now));
         if self.connection != Connection::Connected {
             self.forget();
@@ -333,6 +370,7 @@ impl Mixer {
         self.pending.clear();
         self.names.clear();
         self.devices.clear();
+        self.effects.clear();
         self.switched_on.clear();
         self.heard = [MIN_LEVEL; 16];
         self.loud = [MIN_LEVEL; 16];
@@ -343,6 +381,10 @@ impl Mixer {
         self.pending.values_mut().for_each(|change| (change.written, change.repeated) = (None, true));
         self.names.values_mut().for_each(|name| (name.written, name.repeated) = (None, true));
         self.devices.values_mut().for_each(|device| (device.written, device.repeated) = (None, true));
+        for change in self.effects.values_mut() {
+            (change.stage, change.repeated) = (None, true);
+            change.sent.clear();
+        }
     }
 
     /// Whether a change that was not confirmed in time gets a second chance.
@@ -402,6 +444,196 @@ impl Mixer {
         }
         self.report(failed, remote);
         self.pending.len() != count
+    }
+
+    /// Carries out the changes of effects, one stage after the other. Returns whether one has ended.
+    fn work_on_effects(&mut self, remote: &dyn Remote, now: Instant) -> bool {
+        let (count, mut failed) = (self.effects.len(), Vec::new());
+        for (line, kind) in self.effects.keys().copied().collect::<Vec<_>>() {
+            let mut change = self.effects.remove(&(line, kind)).unwrap();
+            match self.work_on_effect(remote, line, kind, &mut change, now) {
+                Ok(true) if change.off => self.released.push((line, kind)),
+                Ok(true) => (),
+                Ok(false) => _ = self.effects.insert((line, kind), change),
+                Err(-2) => {
+                    self.connection = Connection::Disconnected;
+                    return true;
+                }
+                Err(0) => failed.push(format!("Voicemeeter did not confirm the change of {}.", change.title)),
+                Err(code) => failed.push(format!("Voicemeeter refused the change of {} ({code}).", change.title)),
+            }
+        }
+        self.report(failed, remote);
+        self.effects.len() != count
+    }
+
+    /// Returns whether it is finished, and the code 0 if Voicemeeter does not confirm it.
+    fn work_on_effect(
+        &mut self,
+        remote: &dyn Remote,
+        line: Line,
+        kind: Type,
+        change: &mut EffectChange,
+        now: Instant,
+    ) -> Result<bool, Code> {
+        let reported = self.effect(line, kind).ok_or(0)?;
+        if let Some(stage) = change.stage.take_if(|stage| stage.step == stage.steps) {
+            if fx::matches(&reported, &stage.to) {
+                change.sent.clear();
+                change.repeated = false;
+            } else if now <= stage.written + CONFIRM {
+                change.stage = Some(stage);
+                return Ok(false);
+            } else {
+                change.sent.clear();
+                return if self.repeat(&change.title, change.repeated) { Ok(false) } else { Err(0) };
+            }
+        }
+        if change.stage.is_none() {
+            let mut from = reported.clone();
+            from.extend(change.sent.clone());
+            if kind == Type::NoiseRemover {
+                // It switches the voice changer off, so that must be switched on again right after it.
+                let coming = self.effects.get(&(line, Type::VoiceChanger)).map(|voice| voice.target[fx::PITCH_ON]);
+                let pitch = coming.unwrap_or(from[fx::PITCH_ON]);
+                if pitch != 0.0 {
+                    change.target.insert(fx::PITCH_ON.into(), pitch);
+                } else {
+                    change.target.remove(fx::PITCH_ON);
+                }
+            }
+            let next = fx::next_stage(kind, &from, &change.target);
+            if next.is_none() && change.sent.is_empty() {
+                return Ok(true);
+            }
+            // Everything is written, but not confirmed.
+            let step = if next.is_none() { 1 } else { 0 };
+            let next = next.unwrap_or(fx::Stage { values: change.target.clone(), gradual: false });
+            let gradual = next.gradual && next.values.iter().any(|(name, to)| fx::is_gradual(name, from[name], *to));
+            let steps = if gradual { fx::STEPS } else { 1 };
+            change.stages += 1;
+            if change.stages > MAX_STAGES {
+                return Err(0);
+            }
+            change.stage = Some(EffectStage { from, to: next.values, step, steps, written: now });
+        }
+        let stage = change.stage.as_mut().unwrap();
+        if stage.step == stage.steps {
+            return Ok(false);
+        }
+        stage.step += 1;
+        stage.written = now;
+        for (name, to) in &stage.to {
+            let from = stage.from[name];
+            let gradual = stage.steps > 1 && stage.step < stage.steps && fx::is_gradual(name, from, *to);
+            let part = stage.step as f32 / stage.steps as f32;
+            let value = if gradual { from + (to - from) * part } else { *to };
+            let old = change.sent.get(name).or(reported.get(name)).copied().unwrap_or_default();
+            // The noise remover has just switched the voice changer off, even if that is not reported yet.
+            if old != value || (kind == Type::NoiseRemover && name == fx::PITCH_ON) {
+                write(remote, &fx::parameter(line, name), old, value, false)?;
+                change.sent.insert(name.clone(), value);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reads these effects from now on, whenever Voicemeeter reports a change.
+    pub fn watch(&mut self, places: BTreeSet<(Line, Type)>) {
+        if self.watched.keys().eq(&places) {
+            return;
+        }
+        for (line, kind) in &places {
+            if !self.watched.contains_key(&(*line, *kind)) {
+                self.read_effect(*line, *kind);
+            }
+        }
+        // A change that is still going on needs its values.
+        self.watched.retain(|place, _| places.contains(place) || self.effects.contains_key(place));
+    }
+
+    /// What Voicemeeter has right now for a type of effect. It is read again from now on.
+    pub fn read_effect(&mut self, line: Line, kind: Type) -> Option<Values> {
+        let mut names = kind.parameters(line);
+        if kind == Type::NoiseRemover {
+            names.push(fx::PITCH_ON.into());
+        }
+        let names = names.iter().map(|name| fx::parameter(line, name)).collect();
+        self.watched.insert((line, kind), names);
+        if let Some(remote) = self.remote.clone().filter(|_| self.connection == Connection::Connected) {
+            self.read_watched(&*remote, (line, kind));
+        }
+        let mut values = self.effect(line, kind)?;
+        if kind == Type::NoiseRemover {
+            values.remove(fx::PITCH_ON);
+        }
+        Some(values)
+    }
+
+    fn read_watched(&mut self, remote: &dyn Remote, place: (Line, Type)) {
+        for name in &self.watched[&place] {
+            // One that cannot be read is not a lost connection: an older Voicemeeter may not have it.
+            match remote.get(name) {
+                Ok(value) => _ = self.numbers.insert(name.clone(), value),
+                Err(_) => _ = self.numbers.remove(name),
+            }
+        }
+    }
+
+    /// What Voicemeeter has last reported. `None` without a connection.
+    pub fn effect(&self, line: Line, kind: Type) -> Option<Values> {
+        if self.connection != Connection::Connected {
+            return None;
+        }
+        let prefix = format!("{}.", line.parameter());
+        let value =
+            |name: &String| Some((name.strip_prefix(&prefix).unwrap_or(name).to_owned(), *self.numbers.get(name)?));
+        self.watched.get(&(line, kind))?.iter().map(value).collect()
+    }
+
+    /// Gives an effect other values, without a jump in loudness. A newer change goes on from where the last one is.
+    pub fn change_effect(&mut self, line: Line, kind: Type, mut target: Values, title: String, off: bool) {
+        if self.connection != Connection::Connected || self.effect(line, kind).is_none() {
+            return;
+        }
+        // Every value passes through here before it is written; what is in between lies within the range too.
+        target.iter_mut().for_each(|(name, value)| *value = fx::limit(line, name, *value));
+        let before = self.effects.remove(&(line, kind));
+        let sent = before.map(|change| change.sent).unwrap_or_default();
+        let change = EffectChange { target, title, off, stage: None, sent, stages: 0, repeated: false };
+        self.effects.insert((line, kind), change);
+    }
+
+    pub fn is_changing(&self, line: Line, kind: Type) -> bool {
+        self.effects.contains_key(&(line, kind))
+    }
+
+    pub fn is_changing_effects(&self) -> bool {
+        !self.effects.is_empty()
+    }
+
+    pub fn is_switching_off(&self, line: Line, kind: Type) -> bool {
+        self.effects.get(&(line, kind)).is_some_and(|change| change.off)
+    }
+
+    pub fn take_released(&mut self) -> Vec<(Line, Type)> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// How much of the shared reverb or delay a bus plays, or is about to.
+    pub fn returns(&self, kind: Type, bus: usize) -> f32 {
+        let line = Line::Bus(bus);
+        let values = self.effects.get(&(line, kind)).map(|change| change.target.clone());
+        let value = values.or_else(|| self.effect(line, kind)).and_then(|values| values.into_values().next());
+        value.unwrap_or_default()
+    }
+
+    /// From 0, which is off, to 10.
+    pub fn set_returns(&mut self, kind: Type, bus: usize, amount: f32) {
+        let line = Line::Bus(bus);
+        let target = kind.parameters(line).into_iter().map(|name| (name, amount)).collect();
+        let title = format!("{} on {}", kind.title(), line.position());
+        self.change_effect(line, kind, target, title, false);
     }
 
     fn report(&mut self, mut failed: Vec<String>, remote: &dyn Remote) {
@@ -847,6 +1079,9 @@ impl Mixer {
             // An older Voicemeeter does not know it; then there is nothing to switch on.
             let value = remote.get(&parameter).unwrap_or(1.0);
             self.numbers.insert(parameter, value);
+        }
+        for place in self.watched.keys().copied().collect::<Vec<_>>() {
+            self.read_watched(remote, place);
         }
         Ok(Connection::Connected)
     }
@@ -1670,5 +1905,91 @@ mod tests {
             assert_eq!(rig.mixer.name(Line::Bus(1)), "Old");
             assert_eq!(rig.mixer.take_errors().len(), 1);
         }
+    }
+
+    /// Gives an effect other values and returns those that were written for this parameter.
+    fn effect_writes(rig: &mut Rig, line: Line, kind: Type, target: &[(&str, f32)], name: &str) -> Vec<f32> {
+        rig.mixer.read_effect(line, kind).unwrap();
+        let mut values = rig.mixer.effect(line, kind).unwrap();
+        values.extend(target.iter().map(|(name, value)| ((*name).to_owned(), *value)));
+        rig.mixer.change_effect(line, kind, values, "Test".into(), false);
+        rig.steps(80);
+        assert!(!rig.mixer.is_changing_effects());
+        assert_eq!(rig.mixer.take_errors(), [""; 0]);
+        let start = format!("{}=", fx::parameter(line, name));
+        let writes = rig.fake.take_writes();
+        assert!(!writes.iter().any(|write| write.contains("Mute") || write.contains("].Gain=")), "{writes:?}");
+        writes.iter().filter_map(|write| write.strip_prefix(&start)).map(|value| value.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_louder_effect_rises_step_by_step() {
+        let (strip, virtual_strip) = (Line::Strip(0), Line::Strip(5));
+        for (line, kind, name, from, to) in [
+            (strip, Type::Limiter, "Limit", -40., 12.),
+            (strip, Type::Compressor, "Comp.GainOut", -24., 24.),
+            (strip, Type::Compressor, "Comp.GainIn", -24., 24.),
+            (strip, Type::Compressor, "Comp.Ratio", 1., 8.),
+            (virtual_strip, Type::Tone, "EQGain1", -12., 12.),
+        ] {
+            let mut rig = Rig::new(|fake| fake.put(&fx::parameter(line, name), from));
+            let writes = effect_writes(&mut rig, line, kind, &[(name, to)], name);
+            assert_eq!((writes.len(), *writes.last().unwrap()), (fx::STEPS as usize, to), "{name}");
+            let steps = std::iter::once(&from).chain(&writes).zip(&writes).map(|(a, b)| b - a);
+            assert!(steps.clone().all(|step| step > 0. && step <= 6.), "{name}: {writes:?}");
+        }
+        // A limiter protects at once.
+        let mut rig = Rig::new(|_| ());
+        assert_eq!(effect_writes(&mut rig, strip, Type::Limiter, &[("Limit", -40.)], "Limit"), [-40.]);
+    }
+
+    #[test]
+    fn effects_are_limited_to_their_own_ranges() {
+        let mut rig = Rig::new(|_| ());
+        for (line, kind, name, expected) in [
+            (Line::Strip(0), Type::Compressor, "Comp.GainOut", 24.),
+            (Line::Strip(0), Type::Compressor, "Comp.GainIn", 24.),
+            (Line::Strip(5), Type::Tone, "EQGain1", 12.),
+            (Line::Strip(0), Type::Equalizer, "EQ.channel[0].cell[0].gain", 18.),
+        ] {
+            let writes = effect_writes(&mut rig, line, kind, &[(name, 999.)], name);
+            assert_eq!(writes.last(), Some(&expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_newer_effect_goes_on_from_where_the_last_one_is() {
+        let mut rig = Rig::new(|fake| fake.put("Strip[0].Limit", -40.));
+        let line = Line::Strip(0);
+        let change = |rig: &mut Rig, level: f32| {
+            rig.mixer.read_effect(line, Type::Limiter).unwrap();
+            let target = Values::from([("Limit".into(), level)]);
+            rig.mixer.change_effect(line, Type::Limiter, target, "Test".into(), false);
+        };
+        change(&mut rig, 12.);
+        rig.steps(5);
+        change(&mut rig, 5.);
+        rig.steps(40);
+        let writes = rig.fake.take_writes();
+        let levels: Vec<f32> =
+            writes.iter().map(|w| w.strip_prefix("Strip[0].Limit=").unwrap().parse().unwrap()).collect();
+        assert!(levels.is_sorted() && levels.windows(2).all(|pair| pair[1] - pair[0] <= 6.), "{levels:?}");
+        assert_eq!((levels.last(), rig.fake.number("Strip[0].Limit")), (Some(&5.), 5.));
+    }
+
+    #[test]
+    fn an_effect_ends_with_the_connection() {
+        let mut rig = Rig::new(|fake| fake.put("Strip[0].Limit", -40.));
+        rig.mixer.read_effect(Line::Strip(0), Type::Limiter).unwrap();
+        let target = Values::from([("Limit".into(), 12.)]);
+        rig.mixer.change_effect(Line::Strip(0), Type::Limiter, target, "Test".into(), true);
+        rig.steps(5);
+        rig.fake.state().online = false;
+        rig.steps(5);
+        rig.fake.state().online = true;
+        rig.fake.take_writes();
+        rig.steps(30);
+        assert_eq!((rig.fake.take_writes(), rig.mixer.take_released()), (vec![], vec![]));
+        assert_eq!(rig.mixer.take_errors(), [""; 0]);
     }
 }
