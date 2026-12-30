@@ -80,7 +80,7 @@ Terms are defined in [docs/terminology.md](../../docs/terminology.md).
 - Q: What plays into a strip? → A: Each strip can be opened to show its microphone or ASIO inputs and its applications, each with
   a volume slider, and a button to add more, also by the file of an application. Applications that already play into the
   strip are listed by themselves. All strips are closed when the page opens. The rules are those of the
-  Audio Flow page (spec 002), which is not built yet.
+  Audio Flow page (spec 002).
 - Q: Can strips and buses have icons? → A: Yes, chosen in the window with the name: common ones as in Wave Link, such as
   microphone, music, browser, voice chat and game, each in its own colour. They come from the icon set the application already uses.
 - Q: Can strips and buses be put in another order? → A: Yes, by dragging their headings, for example strip 8 above
@@ -241,8 +241,8 @@ on the whole page.
   maximise and close controls, placed as in the sketch.
 - **FR-002**: The sidebar MUST list Mixer, Audio Flow, Audio Map and Sound Fx in that order and mark
   the current page. Mixer MUST be the page shown at start.
-- **FR-003**: Audio Flow, Audio Map and Sound Fx MUST be visible but not selectable until each of them is
-  built. TODO(AUDIO_MAP): Audio Map is specified after a usable version is running.
+- **FR-003**: Mixer and Audio Flow MUST be selectable. Audio Map and Sound Fx MUST be visible but not selectable until
+  each of them is built. TODO(AUDIO_MAP): Audio Map is specified after a usable version is running.
 
 **Grid**
 
@@ -268,7 +268,8 @@ on the whole page.
   text in their name, in any case and also from folded sections.
 - **FR-008j**: While A1 plays on an ASIO device, its window MUST show, below that device, which ASIO input the left and right channel of
   Hardware In 1-5 hear. Each click MUST go to the next one: 1, 2, none, as in Voicemeeter. An input Voicemeeter does not accept MUST end in
-  an error and the reported value.
+  an error and the reported value. While a strip uses an ASIO input, the window MUST name the strips that lose theirs if
+  A1 gets another kind of device.
 - **FR-008a**: A double-click on a fader MUST reset it to 0 dB.
 - **FR-008c**: The faders of strips, cells and buses MUST NOT move each other. A strip's level in a bus is the
   sum of the strip's and the cell's fader in dB. The positions MUST survive a restart, and restoring them MUST
@@ -308,14 +309,18 @@ on the whole page.
 **Staying correct and safe**
 
 - **FR-009a**: Each strip MUST have a button that shows and hides what plays into it, below its heading. All strips MUST be
-  closed when the page is opened; which ones are open is not saved. A strip MUST slide open and closed within 0.2 seconds,
+  closed when the page is opened, also when the user comes back from another page; which ones are open is not saved. A strip MUST slide open and closed within 0.2 seconds,
   together with its cells and the strips below, or change at once if animations are switched off in Windows.
 - **FR-009b**: An open strip MUST list its input device or ASIO inputs (Hardware In 1-5) and the applications that play into
   its Windows device, without the user adding them. An application is listed where it is heard. While it is silent,
   it is listed where Windows would play it: at the device chosen for it, where it played last, or at the default device.
+  An application that names its streams after itself ("Reader alerts" of "Reader") MUST stay listed at every device where
+  it was heard and at the one chosen for it, whichever stream plays. A stream name used at one device only is shown there.
   An application that only records another one there, as Discord does for its clips, MUST NOT be listed for that.
 - **FR-009c**: Each of them MUST have a mute button and a volume slider from 0 to 100%, which are the ones Windows has for the
   application or device. One without a volume in Windows, such as an ASIO input, MUST say so instead.
+  So MUST a KS microphone, because KS passes by the volume in Windows. A double-click on an application's slider MUST set
+  it to 100%, where Windows starts it. A device has no such volume, and 100% could be far too loud, so its slider MUST NOT.
 - **FR-009d**: A button below the list MUST open a window with a search, the applications that have a window or play sound,
   a text box and a "Browse" button for any other application, and for Hardware In 1-5 the input devices and ASIO inputs.
   Voicemeeter's own outputs are not offered, because they can cause feedback.

@@ -189,6 +189,12 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
   same moment does not count.
 - **Cost**: Reading 45 sessions took 18 ms, and it is only done after a notification. Peaks are read every 20 ms, but only
   while a strip is open.
+- **Decision**: An application whose sessions have a name that begins with its own has several streams, and stays at every
+  device where it was heard. Without that, it jumped between their strips, because only the stream that played counted.
+  Other names are no use: a video player uses the title of the video.
+- **Limit**: The name does not always tell the streams apart. On the user's computer, one application gives the same name
+  to two streams on two devices (recorded on 2026-12-30), so both strips show the name of the application.
+- **Limit**: Windows chooses a device for a whole application, so its streams cannot be moved one by one.
 - **Decision**: An application is known by its file name, not its folder, because Discord changes its folder with updates.
 - **Decision**: No slider for ASIO inputs. ASIO passes by the Windows volume, and Voicemeeter has no volume for a
   single input of a strip.

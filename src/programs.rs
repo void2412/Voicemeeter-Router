@@ -1,5 +1,5 @@
-//! The programs that play sound and the microphones, as the Windows volume mixer has them: the interface, Windows
-//! and a fake for tests.
+//! The programs that play sound, the microphones and the playback devices, as the Windows volume mixer has them: the
+//! interface, Windows and a fake for tests.
 
 use crate::device_names::{application_device, enumerator, set_application_device};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -11,12 +11,15 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY, S_OK};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, HBITMAP, ReleaseDC,
 };
-use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl, IAudioMeterInformation,
+};
 use windows::Win32::Media::Audio::{
-    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE,
-    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
-    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
-    IMMDevice, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, eCapture, eMultimedia, eRender,
+    AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
+    AudioSessionStateExpired, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl,
+    IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice, IMMNotificationClient,
+    IMMNotificationClient_Impl, ISimpleAudioVolume, eCapture, eMultimedia, eRender,
 };
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoIncrementMTAUsage, CoTaskMemFree, STGM_READ};
@@ -60,13 +63,16 @@ pub struct Session {
     pub file: PathBuf,
     /// The id of the playback device.
     pub device: String,
+    /// What the program calls this connection, see `stream`. Empty for most.
+    pub stream: String,
     /// It plays right now.
     pub active: bool,
     pub volume: Volume,
 }
 
+/// A microphone or a playback device.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Microphone {
+pub struct Endpoint {
     pub id: String,
     pub name: String,
     pub volume: Volume,
@@ -75,7 +81,8 @@ pub struct Microphone {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
     pub sessions: Vec<Session>,
-    pub microphones: Vec<Microphone>,
+    pub microphones: Vec<Endpoint>,
+    pub outputs: Vec<Endpoint>,
     /// The device chosen for a program in Windows, if there is one.
     pub chosen: HashMap<String, String>,
     /// The device of all other programs.
@@ -85,8 +92,19 @@ pub struct Listing {
 /// What a volume belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
-    Program { program: String, device: String },
-    Microphone(String),
+    Program {
+        program: String,
+        device: String,
+    },
+    /// A microphone or a playback device, by its id.
+    Device(String),
+}
+
+/// A new volume or mute. Only what is there is written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    pub level: Option<f32>,
+    pub mute: Option<bool>,
 }
 
 pub trait Programs: Send + Sync {
@@ -96,7 +114,7 @@ pub trait Programs: Send + Sync {
     /// The program's own icon as a BMP file.
     fn icon(&self, file: &Path) -> Option<Vec<u8>>;
     fn title(&self, file: &Path) -> String;
-    fn set_volume(&self, item: &Item, volume: Volume) -> std::result::Result<(), String>;
+    fn set_volume(&self, item: &Item, change: Change) -> std::result::Result<(), String>;
     /// The loudest sample each of them has now, from 0 to 1, before its volume and mute.
     fn peaks(&self, items: &[Item]) -> Vec<f32>;
     /// The same for every active connection of every program. One with several connections to a device is there several times.
@@ -118,6 +136,7 @@ struct Watching {
     devices: IMMNotificationClient,
     created: IAudioSessionNotification,
     events: IAudioSessionEvents,
+    volumes: IAudioEndpointVolumeCallback,
 }
 
 /// Windows reports changes only for what is held here.
@@ -127,8 +146,13 @@ struct Held {
     managers: HashMap<String, IAudioSessionManager2>,
     /// By instance.
     sessions: HashMap<String, Known>,
-    /// Of the microphones, by device.
-    meters: HashMap<String, IAudioMeterInformation>,
+    /// The microphones and playback devices.
+    endpoints: HashMap<String, KnownEndpoint>,
+}
+
+struct KnownEndpoint {
+    volume: IAudioEndpointVolume,
+    meter: IAudioMeterInformation,
 }
 
 struct Known {
@@ -154,6 +178,7 @@ impl Windows {
             devices: Watcher(changed.clone()).into(),
             created: Watcher(changed.clone()).into(),
             events: Watcher(changed.clone()).into(),
+            volumes: Watcher(changed.clone()).into(),
         };
         let start = || unsafe {
             // Lets every thread use COM for as long as the program runs.
@@ -170,7 +195,7 @@ impl Windows {
 }
 
 /// Windows calls this on its own threads and must not be kept waiting.
-#[implement(IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents)]
+#[implement(IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents, IAudioEndpointVolumeCallback)]
 struct Watcher(Arc<AtomicBool>);
 
 impl Watcher {
@@ -194,7 +219,13 @@ impl IMMNotificationClient_Impl for Watcher_Impl {
         self.report()
     }
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
-        // Also the volume of a microphone.
+        self.report()
+    }
+}
+
+/// The other notifications do not tell that the volume of a device has changed.
+impl IAudioEndpointVolumeCallback_Impl for Watcher_Impl {
+    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         self.report()
     }
 }
@@ -207,7 +238,7 @@ impl IAudioSessionNotification_Impl for Watcher_Impl {
 
 impl IAudioSessionEvents_Impl for Watcher_Impl {
     fn OnDisplayNameChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
-        Ok(())
+        self.report()
     }
     fn OnIconPathChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
         Ok(())
@@ -257,21 +288,27 @@ impl Programs for Windows {
         titles.entry(file.to_owned()).or_insert_with(|| description(file).unwrap_or_else(|| stem(file))).clone()
     }
 
-    fn set_volume(&self, item: &Item, volume: Volume) -> std::result::Result<(), String> {
+    fn set_volume(&self, item: &Item, change: Change) -> std::result::Result<(), String> {
         let held = self.held.lock().unwrap();
-        let level = volume.level.clamp(0.0, 1.0);
+        let level = change.level.map(|level| level.clamp(0.0, 1.0));
         let set = || unsafe {
             match item {
-                Item::Microphone(id) => {
+                Item::Device(id) => {
                     let endpoint = endpoint_volume(&enumerator()?.GetDevice(&HSTRING::from(id))?)?;
-                    endpoint.SetMasterVolumeLevelScalar(level, std::ptr::null())?;
-                    endpoint.SetMute(volume.mute, std::ptr::null())
+                    if let Some(level) = level {
+                        endpoint.SetMasterVolumeLevelScalar(level, std::ptr::null())?;
+                    }
+                    change.mute.map_or(Ok(()), |mute| endpoint.SetMute(mute, std::ptr::null()))
                 }
                 Item::Program { program, device } => {
                     for session in held.sessions.values().filter(|s| (&s.program, &s.device) == (program, device)) {
                         let simple: ISimpleAudioVolume = session.control.cast()?;
-                        simple.SetMasterVolume(level, std::ptr::null())?;
-                        simple.SetMute(volume.mute, std::ptr::null())?;
+                        if let Some(level) = level {
+                            simple.SetMasterVolume(level, std::ptr::null())?;
+                        }
+                        if let Some(mute) = change.mute {
+                            simple.SetMute(mute, std::ptr::null())?;
+                        }
                     }
                     Ok(())
                 }
@@ -283,7 +320,7 @@ impl Programs for Windows {
     fn peaks(&self, items: &[Item]) -> Vec<f32> {
         let held = self.held.lock().unwrap();
         let loudest = |item: &Item| match item {
-            Item::Microphone(id) => held.meters.get(id).map_or(0.0, peak),
+            Item::Device(id) => held.endpoints.get(id).map_or(0.0, |device| peak(&device.meter)),
             Item::Program { program, device } => {
                 let sessions = held.sessions.values().filter(|s| (&s.program, &s.device) == (program, device));
                 sessions.map(|session| peak(&session.meter)).fold(0.0, f32::max)
@@ -338,6 +375,7 @@ impl Windows {
                 if let Err(e) = self.read_sessions(&device, &id, held, &mut instances, &mut listing) {
                     log::warn!("the programs on a playback device cannot be read: {}", e.message());
                 }
+                listing.outputs.extend(self.read_endpoint(&device, &id, held));
                 devices.insert(id);
             }
             held.managers.retain(|id, manager| {
@@ -361,24 +399,55 @@ impl Windows {
                     listing.chosen.insert(session.program.clone(), device);
                 }
             }
-            held.meters.clear();
             let found = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
             for i in 0..found.GetCount()? {
                 let device = found.Item(i)?;
-                let Ok(volume) = endpoint_volume(&device) else { continue };
                 let id = owned(device.GetId()?);
-                if let Ok(meter) = device.Activate(CLSCTX_ALL, None) {
-                    held.meters.insert(id.clone(), meter);
-                }
-                listing.microphones.push(Microphone {
-                    id,
-                    name: device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string(),
-                    volume: Volume { level: volume.GetMasterVolumeLevelScalar()?, mute: volume.GetMute()?.as_bool() },
-                });
+                listing.microphones.extend(self.read_endpoint(&device, &id, held));
+                devices.insert(id);
             }
+            held.endpoints.retain(|id, endpoint| {
+                let keep = devices.contains(id);
+                if !keep {
+                    endpoint.volume.UnregisterControlChangeNotify(&self.watcher.volumes).ok();
+                }
+                keep
+            });
         }
         listing.sessions.sort_by(|a, b| (&a.program, &a.device).cmp(&(&b.program, &b.device)));
         Ok(listing)
+    }
+
+    /// One that cannot be read, because it has just gone or has no volume, must not hide the others.
+    unsafe fn read_endpoint(&self, device: &IMMDevice, id: &str, held: &mut Held) -> Option<Endpoint> {
+        let now = |volume: &IAudioEndpointVolume| unsafe {
+            Ok::<_, windows::core::Error>(Volume {
+                level: volume.GetMasterVolumeLevelScalar()?,
+                mute: volume.GetMute()?.as_bool(),
+            })
+        };
+        let hold = || unsafe {
+            let endpoint =
+                KnownEndpoint { volume: endpoint_volume(device)?, meter: device.Activate(CLSCTX_ALL, None)? };
+            endpoint.volume.RegisterControlChangeNotify(&self.watcher.volumes)?;
+            Ok::<_, windows::core::Error>(endpoint)
+        };
+        // What is held no longer works if the device was gone for a moment.
+        let known = held.endpoints.get(id).and_then(|endpoint| now(&endpoint.volume).ok());
+        let volume = match known {
+            Some(volume) => volume,
+            None => {
+                let endpoint = hold().ok()?;
+                let volume = now(&endpoint.volume);
+                let old = held.endpoints.insert(id.to_owned(), endpoint);
+                if let Some(old) = old {
+                    unsafe { old.volume.UnregisterControlChangeNotify(&self.watcher.volumes) }.ok();
+                }
+                volume.ok()?
+            }
+        };
+        let name = || unsafe { device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName) };
+        Some(Endpoint { id: id.to_owned(), name: name().ok()?.to_string(), volume })
     }
 
     unsafe fn read_sessions(
@@ -421,11 +490,13 @@ impl Windows {
                 let known = held.sessions.get_mut(&instance).unwrap();
                 known.active = state == AudioSessionStateActive;
                 let simple: ISimpleAudioVolume = control.cast()?;
+                let name = control.GetDisplayName().map(|name| owned(name)).unwrap_or_default();
                 listing.sessions.push(Session {
                     program: known.program.clone(),
                     title: known.title.clone(),
                     file: known.file.clone(),
                     device: id.to_owned(),
+                    stream: stream(&known.title, name),
                     active: known.active,
                     volume: Volume { level: simple.GetMasterVolume()?, mute: simple.GetMute()?.as_bool() },
                 });
@@ -475,6 +546,13 @@ fn file(process: u32) -> Option<PathBuf> {
         read.ok()?;
     }
     Some(String::from_utf16_lossy(&path[..length as usize]).into())
+}
+
+/// The name of a connection, if it says which part of its program it is: "Reader alerts" of "Reader". Others are no use,
+/// such as the title of the video that plays.
+fn stream(title: &str, name: String) -> String {
+    let is_part = !title.is_empty() && name.strip_prefix(title).is_some_and(|part| part.starts_with(' '));
+    if is_part { name } else { String::new() }
 }
 
 fn stem(file: &Path) -> String {
@@ -617,7 +695,8 @@ pub mod fake {
             let volume = Volume { level: 1.0, mute: false };
             let title = if program == SYSTEM_SOUNDS { "System sounds".into() } else { stem(Path::new(program)) };
             let file = program.into();
-            let session = Session { program: program.into(), title, file, device: device.into(), active, volume };
+            let (program, device, stream) = (program.into(), device.into(), String::new());
+            let session = Session { program, title, file, device, stream, active, volume };
             self.change(|listing| listing.sessions.push(session));
         }
 
@@ -625,6 +704,12 @@ pub mod fake {
         pub fn change(&self, change: impl FnOnce(&mut Listing)) {
             change(&mut self.listing.lock().unwrap());
             self.changed.store(true, Ordering::Release);
+        }
+
+        pub fn add_device(&self, name: &str, playback: bool, level: f32) {
+            let id = format!("{} {name}", if playback { "output" } else { "input" });
+            let device = Endpoint { id, name: name.into(), volume: Volume { level, mute: false } };
+            self.change(|listing| if playback { &mut listing.outputs } else { &mut listing.microphones }.push(device));
         }
 
         pub fn take_writes(&self) -> Vec<String> {
@@ -657,21 +742,27 @@ pub mod fake {
             stem(file)
         }
 
-        fn set_volume(&self, item: &Item, volume: Volume) -> std::result::Result<(), String> {
+        fn set_volume(&self, item: &Item, change: Change) -> std::result::Result<(), String> {
             let what = match item {
                 Item::Program { program, device } => format!("{program} on {device}"),
-                Item::Microphone(id) => id.clone(),
+                Item::Device(id) => id.clone(),
             };
-            let muted = if volume.mute { ", muted" } else { "" };
-            self.write(format!("{what}: {:.0}%{muted}", volume.level * 100.))?;
+            let level = change.level.map(|level| format!("{:.0}%", level * 100.));
+            let mute = change.mute.map(|mute| if mute { "muted" } else { "not muted" }.to_owned());
+            self.write(format!("{what}: {}", level.into_iter().chain(mute).collect::<Vec<_>>().join(", ")))?;
+            let set = |volume: &mut Volume| {
+                volume.level = change.level.unwrap_or(volume.level);
+                volume.mute = change.mute.unwrap_or(volume.mute);
+            };
             self.change(|listing| match item {
-                Item::Program { program, device } => listing
-                    .sessions
-                    .iter_mut()
-                    .filter(|s| (&s.program, &s.device) == (program, device))
-                    .for_each(|s| s.volume = volume),
-                Item::Microphone(id) => {
-                    listing.microphones.iter_mut().filter(|m| m.id == *id).for_each(|m| m.volume = volume);
+                Item::Program { program, device } => {
+                    let sessions = listing.sessions.iter_mut();
+                    let sessions = sessions.filter(|s| (&s.program, &s.device) == (program, device));
+                    sessions.for_each(|session| set(&mut session.volume));
+                }
+                Item::Device(id) => {
+                    let devices = listing.microphones.iter_mut().chain(&mut listing.outputs);
+                    devices.filter(|device| device.id == *id).for_each(|device| set(&mut device.volume));
                 }
             });
             Ok(())
@@ -716,6 +807,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_connection_is_named_only_after_its_program() {
+        let name = |name: &str| stream("Reader", name.into());
+        assert_eq!(name("Reader alerts"), "Reader alerts");
+        for other in ["", "Reader", "Readers", "A video - Reader", "@%SystemRoot%\\AudioSrv.Dll,-202"] {
+            assert_eq!(name(other), "", "{other}");
+        }
+        assert_eq!(stream("", " x".into()), "");
+    }
+
+    #[test]
     fn a_program_has_its_own_icon() {
         let folder = PathBuf::from(std::env::var_os("WINDIR").unwrap());
         let file = icon(&folder.join("explorer.exe")).unwrap();
@@ -734,6 +835,70 @@ mod tests {
 mod live {
     use super::*;
 
+    /// Lowers the volume of one playback device by 1% and restores it, three times.
+    /// Without `TEST_OUTPUT`, the id of a device that is not in use, it only lists the devices.
+    #[test]
+    #[ignore = "changes the volume of a playback device for a moment"]
+    fn live_output_volume_is_noticed() {
+        use std::time::{Duration, Instant};
+        let windows = Windows::new().unwrap();
+        let listing = windows.list().unwrap();
+        let Ok(id) = std::env::var("TEST_OUTPUT") else {
+            for output in &listing.outputs {
+                let sessions = listing.sessions.iter().filter(|session| session.active);
+                let playing = sessions.filter(|session| session.device == output.id).count();
+                let default = listing.default == output.id;
+                println!(
+                    "{} | {} | {:?} | playing {playing}, default {default}",
+                    output.id, output.name, output.volume
+                );
+            }
+            return;
+        };
+        let volume = |windows: &Windows| {
+            let outputs = windows.list().unwrap().outputs;
+            outputs.into_iter().find(|output| output.id == id).expect("the device exists").volume
+        };
+        let old = volume(&windows);
+        assert!(old.level > 0.02 && !listing.sessions.iter().any(|s| s.active && s.device == id), "in use, or too low");
+        let set = |level: f32| {
+            windows.set_volume(&Item::Device(id.clone()), Change { level: Some(level), mute: None }).unwrap();
+        };
+        /// Also if a check fails.
+        struct Restore<F: Fn()>(F);
+        impl<F: Fn()> Drop for Restore<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let restore = Restore(|| set(old.level));
+        let noticed = |level: f32| {
+            // Whatever else happens in Windows must not count.
+            let mut quiet = Instant::now();
+            let start = Instant::now();
+            while quiet.elapsed() < Duration::from_secs(1) {
+                assert!(start.elapsed() < Duration::from_secs(30), "Windows reports something else all the time");
+                if windows.changed.swap(false, Ordering::AcqRel) {
+                    quiet = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let start = Instant::now();
+            set(level);
+            while !windows.changed.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let noticed = windows.changed.load(Ordering::Acquire).then(|| start.elapsed());
+            println!("{:.3} -> noticed after {noticed:?}, now {:?}", level, volume(&windows));
+            noticed.is_some()
+        };
+        let results: Vec<bool> = (0..3).flat_map(|_| [old.level - 0.01, old.level]).map(noticed).collect();
+        drop(restore);
+        let now = volume(&windows);
+        assert!((now.level - old.level).abs() < 0.001 && now.mute == old.mute, "{old:?}, now {now:?}");
+        assert!(results.iter().all(|noticed| *noticed), "{results:?}");
+    }
+
     #[test]
     #[ignore = "needs audio devices; only reads"]
     fn live_programs() {
@@ -747,16 +912,20 @@ mod live {
         assert_eq!(first.sessions.len(), listing.sessions.len());
         let programs: BTreeMap<_, _> = listing.sessions.iter().map(|s| (&s.program, &s.title)).collect();
         println!("programs {programs:?}");
+        for session in listing.sessions.iter().filter(|s| !s.stream.is_empty()) {
+            println!("stream: {:?} on {}", session.stream, session.device);
+        }
         for session in listing.sessions.iter().filter(|s| s.active) {
             println!("plays: {} on {} {:?}", session.program, session.device, session.volume);
         }
         println!("chosen {:?}, default {}", listing.chosen, listing.default);
-        listing.microphones.iter().for_each(|m| println!("{} {:?}", m.name, m.volume));
+        let devices = || listing.microphones.iter().chain(&listing.outputs);
+        println!("{} microphones, then {} outputs", listing.microphones.len(), listing.outputs.len());
+        devices().for_each(|device| println!("{} {:?}", device.name, device.volume));
         println!("running {:?}", windows.running());
         let programs = listing.sessions.iter().filter(|s| s.active).map(|s| (s.program.clone(), s.device.clone()));
         let programs = programs.map(|(program, device)| Item::Program { program, device });
-        let items: Vec<Item> =
-            programs.chain(listing.microphones.iter().map(|m| Item::Microphone(m.id.clone()))).collect();
+        let items: Vec<Item> = programs.chain(devices().map(|device| Item::Device(device.id.clone()))).collect();
         let (mut loudest, start) = (vec![0.0; items.len()], std::time::Instant::now());
         for _ in 0..100 {
             loudest = windows.peaks(&items).into_iter().zip(loudest).map(|(a, b)| f32::max(a, b)).collect();

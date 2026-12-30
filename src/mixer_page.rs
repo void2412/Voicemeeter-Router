@@ -1,10 +1,14 @@
 //! The Mixer page: a grid of strips by buses.
 
+use crate::controls::{
+    Bigger, Control, Dragged, Fader, GREEN, KNOB, MUTED_TRACK, Meters, THUMB, Tracks, message_page, part, percent,
+    show_volume, speaker, tile, unavailable, volume_controls, volume_slider, with_track,
+};
 use crate::device_names::{DeviceNames, Format, VirtualDevice};
 use crate::effects::{self, Effects};
-use crate::mixer::{Cell, Connection, DEVICE_BUSES, Line, MAX_LEVEL, METER_FALL, MIN_LEVEL, Mixer};
+use crate::mixer::{Cell, DEVICE_BUSES, Line, MAX_LEVEL, MIN_LEVEL, Mixer};
 use crate::outputs::{Applications, Outputs, program_icon};
-use crate::programs::{Item, Programs, SYSTEM_SOUNDS, Volume};
+use crate::programs::{Item, Programs, SYSTEM_SOUNDS};
 use crate::properties::{self, Properties};
 use crate::settings::Settings;
 use crate::sources::{Source, Sources, add_program};
@@ -18,14 +22,11 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ContentMask, Context, DragMoveEvent, Element, ElementId,
-    Entity, FocusHandle, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    Pixels, Point, Role, ScrollEvent, ScrollHandle, SharedString, Window, canvas, div, fill, point, px, rgb, size,
-    white,
+    AnyElement, AnyWindowHandle, App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollEvent, ScrollHandle, SharedString, Window, div, point, px,
+    rgb,
 };
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,36 +37,13 @@ const BUS_HEIGHT: Pixels = px(176.);
 /// One line under an open strip, and the button below them.
 const SOURCE_HEIGHT: Pixels = px(32.);
 const ADD_HEIGHT: Pixels = px(40.);
+/// The mute button and fader of a strip or bus, on the Audio Flow page.
+const CONTROLS_WIDTH: Pixels = px(130.);
 /// How long a strip takes to open or close.
 const SLIDE: Duration = Duration::from_millis(150);
-/// How much bigger the sliders are than the usual ones.
-const SLIDER_SCALE: f32 = 1.25;
-/// The width of the knob at that scale.
-const KNOB: Pixels = px(20.);
-const GREEN: u32 = 0x4caf50;
-const METER: u32 = 0x69df6f;
-const THUMB: u32 = 0x6fbbf5;
-const MUTED_TILE: u32 = 0x341d19;
 /// Cells under the mouse.
 const TILE_HOVER: u32 = 0x363636;
 const MUTED_HOVER: u32 = 0x4d2a24;
-const MUTED_TRACK: u32 = 0x6a4a45;
-
-#[derive(Clone, Copy)]
-enum Fader {
-    Cell(usize, usize),
-    Heading(Line),
-}
-
-impl Fader {
-    fn set(self, mixer: &mut Mixer, level: f32) {
-        match self {
-            Self::Cell(strip, bus) => mixer.set_level(strip, bus, level),
-            Self::Heading(Line::Strip(i)) => mixer.set_strip_level(i, level),
-            Self::Heading(Line::Bus(i)) => mixer.set_bus_level(i, level),
-        }
-    }
-}
 
 /// The windows a strip or bus can have.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -74,99 +52,6 @@ enum Extra {
     Effects,
     Output,
     Sources,
-}
-
-/// What a slider is for.
-#[derive(Clone)]
-enum Control {
-    Fader(Fader),
-    Source(Item),
-}
-
-/// Where the page has drawn a slider.
-struct Track {
-    control: Control,
-    /// Where its knob is, from 0 to 1.
-    place: f32,
-    knob: Pixels,
-    bounds: Bounds<Pixels>,
-    /// The rest is scrolled out of sight.
-    visible: Bounds<Pixels>,
-}
-
-type Tracks = Rc<RefCell<Vec<Track>>>;
-
-/// The bars that move with the sound, on the scale of the sliders. They lie over the page, so that it is not
-/// drawn again for each movement.
-pub struct Meters {
-    mixer: Entity<Mixer>,
-    tracks: Tracks,
-    /// How loud the sources are, from 0 to 1.
-    sources: HashMap<Item, f32>,
-}
-
-impl Meters {
-    /// The sources whose sliders are on the page.
-    pub fn sources(&self) -> Vec<Item> {
-        let tracks = self.tracks.borrow();
-        let sources = tracks.iter().filter_map(|track| match &track.control {
-            Control::Source(item) => Some(item.clone()),
-            Control::Fader(_) => None,
-        });
-        sources.collect()
-    }
-
-    /// Takes over the peaks of the sources that are shown. Call it every 20 ms. Returns whether a bar moved.
-    /// They rise at once and fall slowly, as those of the strips do.
-    pub fn hear(&mut self, peaks: Vec<(Item, f32)>) -> bool {
-        let loudness = |(item, peak): (Item, f32)| {
-            // From -60 to 0 dB.
-            let now = (1.0 - 20.0 * peak.log10() / MIN_LEVEL).clamp(0.0, 1.0);
-            let before = self.sources.get(&item).copied().unwrap_or(0.0);
-            (item, now.max(before + METER_FALL / MIN_LEVEL))
-        };
-        let heard = peaks.into_iter().map(loudness).collect();
-        std::mem::replace(&mut self.sources, heard) != self.sources
-    }
-
-    /// The bars to draw, and the part of the window each may cover.
-    pub fn bars(&self, cx: &App) -> Vec<(Bounds<Pixels>, Bounds<Pixels>)> {
-        let mixer = self.mixer.read(cx);
-        let mut bars = Vec::new();
-        for Track { control, place, knob: thumb, bounds, visible } in &*self.tracks.borrow() {
-            let end = match control {
-                Control::Fader(Fader::Cell(strip, bus)) => part(mixer.cell_meter(*strip, *bus)),
-                Control::Fader(Fader::Heading(Line::Strip(i))) => part(mixer.strip_meter(*i)),
-                Control::Fader(Fader::Heading(Line::Bus(i))) => part(mixer.bus_meter(*i)),
-                // Windows measures before the volume: the loudest sound reaches the knob.
-                Control::Source(item) => place * self.sources.get(item).copied().unwrap_or(0.0),
-            };
-            let (end, knob) = (bounds.size.width * end, bounds.size.width * *place);
-            // On both sides of the knob, not over it.
-            for (from, to) in [(px(0.), end.min(knob - *thumb / 2.)), (knob + *thumb / 2., end)] {
-                if to > from {
-                    let origin = bounds.origin + point(from, px(0.));
-                    bars.push((Bounds::new(origin, size(to - from, bounds.size.height)), *visible));
-                }
-            }
-        }
-        bars
-    }
-}
-
-impl Render for Meters {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity();
-        // Asked for only while painting: by then the page below has noted its sliders.
-        let paint = move |_, _, window: &mut Window, cx: &mut App| {
-            for (bar, visible) in this.read(cx).bars(cx) {
-                window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
-                    window.paint_quad(fill(bar, rgb(METER)));
-                });
-            }
-        };
-        canvas(|_, _, _| (), paint).absolute().size_full()
-    }
 }
 
 pub struct MixerPage {
@@ -185,8 +70,8 @@ pub struct MixerPage {
     volumes: HashMap<Item, Entity<SliderState>>,
     /// The formats of the Voicemeeter devices in Windows.
     formats: HashMap<Line, Format>,
-    /// The open windows of the strips and buses; `None` while one is opening.
-    windows: HashMap<(Line, Extra), Option<AnyWindowHandle>>,
+    /// The open windows of the strips and buses, and those without one; `None` while one is opening.
+    windows: HashMap<(Option<Line>, Extra), Option<AnyWindowHandle>>,
     scroll: ScrollHandle,
     name_focus: Vec<FocusHandle>,
     cell_focus: Vec<FocusHandle>,
@@ -243,8 +128,21 @@ impl MixerPage {
         !self.open_strips.is_empty()
     }
 
+    /// When the user goes to another page. The strips are closed when they come back.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.open_strips.clear();
+        self.sliding.clear();
+        self.tracks.borrow_mut().clear();
+        cx.notify();
+    }
+
     pub fn meters(&self) -> Meters {
-        Meters { mixer: self.mixer.clone(), tracks: self.tracks.clone(), sources: HashMap::new() }
+        Meters::new(self.mixer.clone(), self.tracks.clone())
+    }
+
+    /// Where sliders are noted for their bars. Both pages use the same.
+    pub fn tracks(&self) -> Tracks {
+        self.tracks.clone()
     }
 
     fn mixer_changed(&mut self, mixer: Entity<Mixer>, window: &mut Window, cx: &mut Context<Self>) {
@@ -391,20 +289,12 @@ impl MixerPage {
             for source in self.sources_of(strip, cx) {
                 let Ok((item, volume)) = source.volume else { continue };
                 let slider = self.volumes.entry(item.clone()).or_insert_with(|| {
-                    let slider = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.));
-                    cx.subscribe(&slider, move |this, _, event: &SliderEvent, cx| {
-                        if let SliderEvent::Change(level) = event {
-                            let (level, now) = (level.end() / 100., cx.background_executor().now());
-                            this.change_source(cx, |sources| sources.set_level(item.clone(), level, now));
-                        }
+                    volume_slider(cx, move |this: &mut Self, level, cx| {
+                        let now = cx.background_executor().now();
+                        this.change_source(cx, |sources| sources.set_level(item.clone(), level, now));
                     })
-                    .detach();
-                    slider
                 });
-                let level = (volume.level * 100.).round();
-                if slider.read(cx).value().end() != level {
-                    slider.update(cx, |slider, cx| slider.set_value(level, window, cx));
-                }
+                show_volume(slider, volume, window, cx);
             }
         }
     }
@@ -469,7 +359,7 @@ impl MixerPage {
             Some(program) => {
                 let (dragged, title) = (DraggedProgram { program, title: title.clone(), strip }, title.clone());
                 name.cursor_grab()
-                    .on_drag(dragged, move |_, mouse, _, cx| cx.new(|_| Dragged { name: title.clone(), mouse }))
+                    .on_drag(dragged, move |_, mouse, _, cx| cx.new(|_| Dragged::new(title.clone(), mouse)))
             }
             None => name,
         };
@@ -484,28 +374,17 @@ impl MixerPage {
             .gap_1()
             .px_2()
             .child(name);
-        let (item, Volume { level, mute }) = match source.volume {
+        let (item, volume) = match source.volume {
             Ok(volume) => volume,
             Err(note) => return row.child(div().flex_none().text_xs().text_color(grey).child(note)),
         };
-        let slider = self.volumes.get(&item).map(|slider| {
-            let slider = Slider::new(slider)
-                .accessibility_label(format!("{title}, volume"))
-                .bg(if mute { rgb(MUTED_TRACK) } else { rgb(GREEN).opacity(0.4) })
-                .text_color(rgb(THUMB));
-            self.with_track(slider, Control::Source(item.clone()), level, KNOB / SLIDER_SCALE, !mute)
-        });
-        let button = speaker(("source-mute", index), !mute, cx)
-            .toggled(mute)
-            .accessibility_label(format!("Mute {title}"))
-            .tooltip(if mute { "Unmute" } else { "Mute" })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let now = cx.background_executor().now();
-                this.change_source(cx, |sources| sources.set_mute(item.clone(), !mute, now));
-            }));
-        row.child(button)
-            .child(div().flex_none().w(px(92.)).px_1().children(slider))
-            .child(div().flex_none().w(px(34.)).h_flex().justify_end().text_xs().child(format!("{:.0}%", level * 100.)))
+        let (slider, id, items) = (self.volumes.get(&item), ("source-mute", index), vec![item.clone()]);
+        let (button, slider, percent) = volume_controls(&self.tracks, slider, id, &title, items, volume, cx);
+        let button = button.on_click(cx.listener(move |this, _, _, cx| {
+            let now = cx.background_executor().now();
+            this.change_source(cx, |sources| sources.set_mute(item.clone(), !volume.mute, now));
+        }));
+        row.child(button).child(div().flex_none().w(px(92.)).px_1().children(slider)).child(percent)
     }
 
     /// A line where the dragged strip or bus would go.
@@ -522,14 +401,14 @@ impl MixerPage {
     pub fn open_properties(&mut self, line: Line, cx: &mut Context<Self>) {
         let title = format!("{} · {}", self.word(line, cx), line.position());
         let (mixer, settings, devices) = (self.mixer.clone(), self.settings.clone(), self.devices.clone());
-        self.open(line, Extra::Properties, title.clone(), px(760.), cx, move |window, cx| {
+        self.open(Some(line), Extra::Properties, title.clone(), px(760.), cx, move |window, cx| {
             cx.new(|cx| Properties::new(line, title, mixer, settings, devices, window, cx))
         });
     }
 
     pub fn open_effects(&mut self, line: Line, cx: &mut Context<Self>) {
         let title = format!("{} · {} · Sound effects", self.word(line, cx), line.position());
-        self.open(line, Extra::Effects, title.clone(), effects::window_height(line), cx, move |_, cx| {
+        self.open(Some(line), Extra::Effects, title.clone(), effects::window_height(line), cx, move |_, cx| {
             cx.new(|_| Effects { line, title })
         });
     }
@@ -537,21 +416,39 @@ impl MixerPage {
     pub fn open_outputs(&mut self, bus: usize, cx: &mut Context<Self>) {
         let line = Line::Bus(bus);
         let title = format!("{} · {} · Output device", self.word(line, cx), line.position());
-        let mixer = self.mixer.clone();
+        self.open_devices(Some(line), title, cx);
+    }
+
+    /// For the Audio Flow page: puts output devices on it.
+    pub fn add_outputs(&mut self, cx: &mut Context<Self>) {
+        self.open_devices(None, "Add output device".into(), cx);
+    }
+
+    fn open_devices(&mut self, line: Option<Line>, title: String, cx: &mut Context<Self>) {
+        let (mixer, settings) = (self.mixer.clone(), self.settings.clone());
         self.open(line, Extra::Output, title.clone(), px(720.), cx, move |window, cx| {
-            cx.new(|cx| Outputs::new(line, title, mixer, None, window, cx))
+            cx.new(|cx| Outputs::new(line, title, mixer, settings, None, window, cx))
         });
     }
 
     pub fn open_sources(&mut self, strip: usize, cx: &mut Context<Self>) {
         let line = Line::Strip(strip);
         let title = format!("{} · {} · Add", self.word(line, cx), line.position());
+        self.open_applications(Some(line), title, cx);
+    }
+
+    /// For the Audio Flow page: puts applications and input devices on it.
+    pub fn add_sources(&mut self, cx: &mut Context<Self>) {
+        self.open_applications(None, "Add application or device".into(), cx);
+    }
+
+    fn open_applications(&mut self, line: Option<Line>, title: String, cx: &mut Context<Self>) {
         let (mixer, sources) = (self.mixer.clone(), self.sources.clone());
         let (settings, programs) = (self.settings.clone(), self.programs.clone());
         self.open(line, Extra::Sources, title.clone(), px(720.), cx, move |window, cx| {
             cx.new(|cx| {
-                let applications = Applications::new(sources, settings, programs, window, cx);
-                Outputs::new(line, title, mixer, Some(applications), window, cx)
+                let applications = Applications::new(sources, settings.clone(), programs, window, cx);
+                Outputs::new(line, title, mixer, settings, Some(applications), window, cx)
             })
         });
     }
@@ -571,7 +468,7 @@ impl MixerPage {
     /// Opens the window, or brings it to the front if it is already open.
     fn open<V: Render>(
         &mut self,
-        line: Line,
+        line: Option<Line>,
         extra: Extra,
         title: String,
         height: Pixels,
@@ -602,16 +499,11 @@ impl MixerPage {
 
     /// The name set in Voicemeeter, or the position if there is none.
     fn name(&self, line: Line, cx: &App) -> String {
-        let mixer = self.mixer.read(cx);
-        let name = match line {
-            Line::Strip(i) => mixer.strip(i).name,
-            Line::Bus(i) => mixer.bus(i).name,
-        };
-        if name.is_empty() { line.position().into() } else { name }
+        self.mixer.read(cx).title(line)
     }
 
     /// The icon the user chose.
-    fn icon(&self, line: Line, cx: &App) -> Option<impl IntoElement + use<>> {
+    pub fn icon(&self, line: Line, cx: &App) -> Option<impl IntoElement + use<>> {
         let icon = self.settings.read(cx).icon(line)?;
         let image = div()
             .id(("line-icon", line.index()))
@@ -622,7 +514,14 @@ impl MixerPage {
         Some(image)
     }
 
-    fn name_and_position(&self, line: Line, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// `controls` stand beside the position, or below it if there is no room. With them comes the output device, which
+    /// the Mixer page shows below.
+    pub fn name_and_position(
+        &self,
+        line: Line,
+        controls: Option<AnyElement>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let name = SharedString::from(self.name(line, cx));
         let position = format!("{} · {}", self.word(line, cx), line.position());
         let right_click = cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open_properties(line, cx));
@@ -643,12 +542,18 @@ impl MixerPage {
         let details = div()
             .v_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(if controls.is_some() { px(100.) } else { px(0.) })
             .px_2()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
             .child(div().truncate().child(position.clone()))
-            .children(format);
+            .children(format)
+            .children(match line {
+                Line::Bus(i) if i < DEVICE_BUSES && controls.is_some() => {
+                    Some(self.output_button(i, cx).xsmall().px_0().h(px(16.)))
+                }
+                _ => None,
+            });
         div()
             .v_flex()
             .min_w_0()
@@ -701,13 +606,15 @@ impl MixerPage {
             .child(
                 div()
                     .h_flex()
+                    .when(controls.is_some(), |this| this.flex_wrap())
                     .child(details)
-                    .when(matches!(line, Line::Bus(_)), |this| this.children(self.icon(line, cx)).pr_1()),
+                    .when(matches!(line, Line::Bus(_)), |this| this.children(self.icon(line, cx)).pr_1())
+                    .children(controls.map(|controls| div().flex_1().min_w(CONTROLS_WIDTH).px_1().child(controls))),
             )
     }
 
     /// The mute button, the overall fader and its level.
-    fn controls(&self, line: Line, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub fn controls(&self, line: Line, cx: &Context<Self>) -> impl IntoElement + use<> {
         let mixer = self.mixer.read(cx);
         let (mute, level) = match line {
             Line::Strip(i) => (mixer.strip(i).mute, mixer.strip(i).level),
@@ -739,7 +646,7 @@ impl MixerPage {
             .h(height)
             .id(("heading", line.index()))
             .cursor_grab()
-            .on_drag(line, move |_, mouse, _, cx| cx.new(|_| Dragged { name: name.clone(), mouse }))
+            .on_drag(line, move |_, mouse, _, cx| cx.new(|_| Dragged::new(name.clone(), mouse)))
     }
 
     fn strip_heading(&self, i: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -776,7 +683,7 @@ impl MixerPage {
                     .children(self.icon(line, cx))
                     .child(expand),
             )
-            .child(div().flex_1().min_w_0().child(self.name_and_position(line, cx)))
+            .child(div().flex_1().min_w_0().child(self.name_and_position(line, None, cx)))
             .child(div().flex_none().w(px(142.)).px_2().child(self.controls(line, cx)))
     }
 
@@ -789,28 +696,32 @@ impl MixerPage {
             .v_flex()
             .pt_1()
             .gap_1()
-            .child(self.name_and_position(line, cx))
+            .child(self.name_and_position(line, None, cx))
             .child(div().px_2().child(self.controls(line, cx)))
             .when(i < DEVICE_BUSES, |this| {
-                let device = SharedString::from(if bus.device.is_empty() { "None".into() } else { bus.device });
-                let right_click = cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open_outputs(i, cx));
-                let button = Button::new(("device", i))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .justify_start()
-                    .accessibility_label(format!("{}, output device: {device}", self.word(line, cx)))
-                    .tooltip(device.clone())
-                    // For the keyboard.
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !cx.has_active_drag() {
-                            this.open_outputs(i, cx);
-                        }
-                    }))
-                    .child(div().w_full().min_w_0().truncate().text_xs().child(device));
-                this.child(div().on_mouse_down(MouseButton::Right, right_click).child(button))
-                    .when(missing, |this| this.child(unavailable(cx)))
+                this.child(self.output_button(i, cx).small()).when(missing, |this| this.child(unavailable(cx)))
             })
+    }
+
+    /// The output device of A1-A5. A click with either button opens the window for choosing it.
+    fn output_button(&self, bus: usize, cx: &Context<Self>) -> Button {
+        let line = Line::Bus(bus);
+        let device = self.mixer.read(cx).device(line);
+        let device = SharedString::from(if device.is_empty() { "None".into() } else { device });
+        Button::new(("device", bus))
+            .ghost()
+            .w_full()
+            .justify_start()
+            .accessibility_label(format!("{}, output device: {device}", self.word(line, cx)))
+            .tooltip(device.clone())
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.open_outputs(bus, cx)))
+            // For the keyboard.
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !cx.has_active_drag() {
+                    this.open_outputs(bus, cx);
+                }
+            }))
+            .child(div().w_full().min_w_0().truncate().text_xs().child(device))
     }
 
     /// Empty while off. A click on it, but not on its controls, switches it on and off.
@@ -890,47 +801,14 @@ impl MixerPage {
                     // A press on or beside the controls must not also count as a click on the cell.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(button)
-                    .child(div().flex_1().min_w_0().pr_1().capture_any_mouse_down(press).child(Bigger(
-                        self.with_track(slider, Control::Fader(fader), part(level), KNOB, on).into_any_element(),
-                    ))),
+                    .child(
+                        div().flex_1().min_w_0().pr_1().capture_any_mouse_down(press).child(Bigger(
+                            with_track(&self.tracks, slider, Control::Fader(fader), part(level), KNOB, on)
+                                .into_any_element(),
+                        )),
+                    ),
             )
             .child(div().h_flex().justify_end().text_xs().child(percent(level)))
-    }
-
-    /// Notes where the slider is drawn, for its meter. While it is not `on`, no sound passes and it has none.
-    fn with_track(
-        &self,
-        slider: Slider,
-        control: Control,
-        place: f32,
-        knob: Pixels,
-        on: bool,
-    ) -> impl IntoElement + use<> {
-        let tracks = self.tracks.clone();
-        let note = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let visible = window.content_mask().bounds;
-                if on {
-                    tracks.borrow_mut().push(Track { control, place, knob, bounds, visible });
-                }
-            },
-        );
-        let track = div()
-            .w_full()
-            .h_1p5()
-            .rounded_full()
-            .bg(rgb(if on { GREEN } else { MUTED_TRACK }).opacity(0.2))
-            .child(note.size_full());
-        // Seen while the mouse is over the slider.
-        let light = div().absolute().inset_0().rounded_full().group_hover("slider", |s| s.bg(white().opacity(0.15)));
-        div()
-            .group("slider")
-            .relative()
-            .w_full()
-            .child(light)
-            .child(div().absolute().inset_0().flex().items_center().child(track))
-            .child(slider)
     }
 
     fn grid(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -1011,103 +889,12 @@ fn strip_group(strip: usize) -> SharedString {
     format!("strip-{strip}").into()
 }
 
-/// One rectangle of the grid, tinted red when muted.
-fn tile(muted: bool, cx: &App) -> gpui_kit::Div {
-    let theme = cx.theme();
-    div().flex_none().border_2().border_color(theme.background).bg(if muted {
-        rgb(MUTED_TILE).into()
-    } else {
-        theme.secondary
-    })
-}
-
 /// A program on its way to another strip.
 struct DraggedProgram {
     program: String,
     title: SharedString,
     /// Where it comes from.
     strip: usize,
-}
-
-/// The name beside the mouse while something is dragged. Small, so that the mark stays in sight.
-struct Dragged {
-    name: SharedString,
-    /// The mouse, seen from the corner of the heading.
-    mouse: Point<Pixels>,
-}
-
-impl Render for Dragged {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = div()
-            .id("dragged")
-            .test_support()
-            .max_w(CELL_WIDTH)
-            .truncate()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(THUMB))
-            .bg(cx.theme().secondary)
-            .text_color(cx.theme().foreground)
-            .font_semibold()
-            .child(self.name.clone());
-        div().pl(self.mouse.x + px(12.)).pt(self.mouse.y + px(12.)).child(name)
-    }
-}
-
-/// Draws a slider larger. Its sizes are fixed, but relative to the size of text.
-struct Bigger(AnyElement);
-
-impl Element for Bigger {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let size = window.rem_size() * SLIDER_SCALE;
-        (window.with_rem_size(Some(size), |window| self.0.request_layout(window, cx)), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let size = window.rem_size() * SLIDER_SCALE;
-        window.with_rem_size(Some(size), |window| self.0.prepaint(window, cx));
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let size = window.rem_size() * SLIDER_SCALE;
-        window.with_rem_size(Some(size), |window| self.0.paint(window, cx));
-    }
 }
 
 fn slider(cx: &mut Context<MixerPage>, fader: Fader) -> Entity<SliderState> {
@@ -1121,55 +908,6 @@ fn slider(cx: &mut Context<MixerPage>, fader: Fader) -> Entity<SliderState> {
     slider
 }
 
-/// A speaker while sound passes, a crossed-out one on red while it does not.
-fn speaker(id: (&'static str, usize), on: bool, cx: &App) -> Button {
-    let button = Button::new(id).small();
-    if on {
-        return button.ghost().icon(IconName::Volume2);
-    }
-    button.danger().bg(cx.theme().danger).text_color(white()).icon(Icon::new(IconName::VolumeX).text_color(white()))
-}
-
-/// Where a level is within the range, from 0 to 1.
-fn part(level: f32) -> f32 {
-    (level - MIN_LEVEL) / (MAX_LEVEL - MIN_LEVEL)
-}
-
-/// The whole range as 0 to 100 %, evenly spread over the decibels, so 0 dB is 83 %.
-fn percent(level: f32) -> String {
-    format!("{:.0}%", part(level) * 100.)
-}
-
-fn unavailable(cx: &App) -> impl IntoElement {
-    div().px_2().text_xs().text_color(cx.theme().danger).child("Unavailable")
-}
-
-/// What to show instead of the grid.
-fn message(connection: Connection) -> Option<String> {
-    Some(match connection {
-        Connection::Connected => return None,
-        Connection::NotInstalled => {
-            "Voicemeeter was not found on this computer. Install Voicemeeter Potato, then start this application again."
-                .into()
-        }
-        Connection::CannotConnect(code) => format!(
-            "Voicemeeter refused the connection ({code}). It accepts only 4 connected programs at a time. \
-             Close another one, then start this application again."
-        ),
-        Connection::Disconnected => {
-            "Voicemeeter is not running. The mixer appears here as soon as Voicemeeter Potato is started.".into()
-        }
-        Connection::Unsupported(edition) => {
-            let edition = match edition {
-                1 => "Voicemeeter Standard",
-                2 => "Voicemeeter Banana",
-                _ => "This edition of Voicemeeter",
-            };
-            format!("{edition} is not supported yet. Please start Voicemeeter Potato.")
-        }
-    })
-}
-
 impl Render for MixerPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tracks.borrow_mut().clear();
@@ -1179,26 +917,8 @@ impl Render for MixerPage {
             window.request_animation_frame();
         }
         self.update_volumes(window, cx);
-        let mixer = self.mixer.read(cx);
-        let restarting = "Voicemeeter is being restarted. The mixer returns in a few seconds.";
-        match if mixer.is_paused() { Some(restarting.into()) } else { message(mixer.connection()) } {
-            Some(text) => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_8()
-                .child(
-                    div()
-                        .id("message")
-                        .role(Role::Status)
-                        .aria_label(text.clone())
-                        .test_support()
-                        .max_w(px(520.))
-                        .text_center()
-                        .child(text),
-                )
-                .into_any_element(),
+        match message_page(self.mixer.read(cx)) {
+            Some(message) => message,
             None => self.grid(window, cx).into_any_element(),
         }
     }
@@ -1212,6 +932,8 @@ mod tests {
     use crate::remote::{Stage, fake::Fake};
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{MouseUpEvent, PlatformInput, ScrollDelta, TestAppContext};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     #[gpui_kit::test]
     fn cells_are_in_order_and_follow_voicemeeter(cx: &mut TestAppContext) {
@@ -1477,8 +1199,8 @@ mod tests {
                 let bars = shell.read(cx).meters.read(cx).bars(cx);
                 ["Strip 7, level", "Bus 1, level", "Strip 7 to Bus 1, level"].map(|slider| {
                     let slider = w.find_by_label(slider).bounds();
-                    let on_it = bars.iter().filter(|(bar, _)| slider.contains(&bar.origin));
-                    let end = on_it.map(|(bar, _)| bar.right()).fold(slider.left(), Pixels::max);
+                    let on_it = bars.iter().filter(|(bar, ..)| slider.contains(&bar.origin));
+                    let end = on_it.map(|(bar, ..)| bar.right()).fold(slider.left(), Pixels::max);
                     ((end - slider.left()) / slider.size.width * 72. - 60.).round()
                 })
             })
@@ -1703,25 +1425,5 @@ mod tests {
         assert_eq!(fake.number("Strip[2].GainLayer[7]"), -50.0);
         double_click(cx, "Bus 5, level");
         assert_eq!(fake.number("Bus[4].Gain"), 0.0);
-    }
-
-    #[test]
-    fn levels_are_shown_as_a_part_of_the_range() {
-        let shown = [-60.0, -24.0, -0.0, 12.0].map(percent);
-        assert_eq!(shown, ["0%", "50%", "83%", "100%"]);
-    }
-
-    #[test]
-    fn every_state_but_connected_has_its_own_message() {
-        let states = [
-            Connection::NotInstalled,
-            Connection::CannotConnect(-1),
-            Connection::Disconnected,
-            Connection::Unsupported(1),
-            Connection::Unsupported(2),
-        ];
-        let messages: std::collections::HashSet<_> = states.into_iter().map(|s| message(s).unwrap()).collect();
-        assert_eq!(messages.len(), states.len());
-        assert_eq!(message(Connection::Connected), None);
     }
 }

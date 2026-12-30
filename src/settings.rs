@@ -3,10 +3,12 @@
 use crate::buffers::CHOICES;
 use crate::icons::{self, LineIcon};
 use crate::mixer::{Line, MAX_LEVEL, MIN_LEVEL};
+use crate::remote::{Kind, Output};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,13 +84,14 @@ pub struct SavedFormat {
     pub rate: u32,
 }
 
-/// A program the user has put under a strip.
+/// A program the user has put under a strip, or only on the Audio Flow page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Application {
     pub title: String,
-    /// Counted from 1.
-    strip: usize,
+    /// Counted from 1. `None` if it is only on the Audio Flow page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strip: Option<usize>,
     /// Other strips to show it under, for a program that plays on several devices of its own choice. Counted from 1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     also: Vec<usize>,
@@ -105,13 +108,19 @@ fn no_file(file: &Path) -> bool {
 }
 
 impl Application {
-    pub fn new(title: String, strip: usize, waiting: bool) -> Self {
-        Self { title, strip: strip + 1, also: Vec::new(), waiting, file: PathBuf::new() }
+    pub fn new(title: String, strip: Option<usize>, waiting: bool) -> Self {
+        Self { title, strip: strip.map(|strip| strip + 1), also: Vec::new(), waiting, file: PathBuf::new() }
     }
 
     /// Counted from 0.
-    pub fn strip(&self) -> usize {
-        self.strip - 1
+    pub fn strip(&self) -> Option<usize> {
+        self.strip.map(|strip| strip - 1)
+    }
+
+    /// Keeps it only on the Audio Flow page and under the strips of `also`.
+    pub fn clear_strip(&mut self) {
+        self.strip = None;
+        self.waiting = false;
     }
 
     /// The other strips it is shown under, counted from 0.
@@ -159,6 +168,12 @@ pub struct Settings {
     formats: BTreeMap<String, SavedFormat>,
     /// By `programs::key`.
     pub applications: BTreeMap<String, Application>,
+    /// Output devices the user put on the Audio Flow page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<Output>,
+    /// The same for input devices. The name of an ASIO input is its number, from 1.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<Output>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -175,6 +190,8 @@ impl Default for Settings {
             buffers: BTreeMap::new(),
             formats: BTreeMap::new(),
             applications: BTreeMap::new(),
+            outputs: Vec::new(),
+            inputs: Vec::new(),
             path: PathBuf::new(),
         }
     }
@@ -218,13 +235,29 @@ impl Settings {
             }
         }
         for (name, application) in &settings.applications {
-            let strips = [&[application.strip], &*application.also].concat();
-            if strips.iter().any(|strip| !(1..=8).contains(strip))
+            let mut strips = application.strip.iter().chain(&application.also);
+            if strips.any(|strip| !(1..=8).contains(strip))
+                || (application.waiting && application.strip.is_none())
                 || *name != name.to_lowercase()
                 || !name.ends_with(".exe")
             {
                 let wrong = "needs a file name in small letters and a strip from 1 to 8";
                 return Err(format!("{}\n\napplications.{name:?}: {wrong}", path.display()));
+            }
+        }
+        for (entry, devices) in [("outputs", &settings.outputs), ("inputs", &settings.inputs)] {
+            for (i, Output { name, kind }) in devices.iter().enumerate() {
+                let is_number = name.parse().is_ok_and(|number: NonZeroUsize| number.to_string() == *name);
+                let wrong = if name.trim().is_empty() {
+                    "needs a name"
+                } else if devices[..i].contains(&devices[i]) {
+                    "is there twice"
+                } else if entry == "inputs" && *kind == Kind::Asio && !is_number {
+                    "needs the number of the ASIO input as its name, from 1"
+                } else {
+                    continue;
+                };
+                return Err(format!("{}\n\n{entry}: {name:?} {wrong}", path.display()));
             }
         }
         settings.words = settings.words.tidy();
@@ -365,14 +398,14 @@ mod tests {
                 s.set_icon(Line::Strip(5), icons::find("music"));
                 s.set_icon(Line::Bus(1), icons::find("game"));
                 s.set_icon(Line::Bus(1), None);
-                s.applications.insert("discord.exe".into(), Application::new("Discord".into(), 7, true));
+                s.applications.insert("discord.exe".into(), Application::new("Discord".into(), Some(7), true));
             })
             .unwrap();
         assert_eq!(settings.format(Line::Bus(0)), Some(SavedFormat { bits: 24, rate: 96000 }));
         assert_eq!(settings.format(Line::Strip(0)), None);
         assert_eq!((settings.buffer(5), settings.buffer(0)), (Some(3072), None));
         let discord = &settings.applications["discord.exe"];
-        assert_eq!((discord.strip(), discord.waiting), (7, true));
+        assert_eq!((discord.strip(), discord.waiting), (Some(7), true));
         let icon = |line| settings.icon(line).map(|icon| icon.title);
         assert_eq!((icon(Line::Strip(5)), icon(Line::Bus(1))), (Some("Music"), None));
         assert_eq!(settings.words, Words { strip: "Channel".into(), bus: "Bus".into() });
@@ -410,6 +443,41 @@ mod tests {
     }
 
     #[test]
+    fn what_was_added_without_a_route_is_kept() {
+        let folder = Folder::new("added");
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        settings.change(|_| ()).unwrap();
+        let text = fs::read_to_string(folder.file()).unwrap();
+        assert!(!text.contains("outputs") && !text.contains("inputs"), "{text}");
+
+        let device = |kind, name: &str| Output { name: name.into(), kind };
+        let mut player = Application::new("Player".into(), None, false);
+        player.show_also(2, true);
+        settings
+            .change(|s| {
+                s.applications.insert("player.exe".into(), player);
+                s.applications.insert("talk.exe".into(), Application::new("Talk".into(), Some(0), true));
+                s.set_buffer(5, 3072);
+                // The same name as another kind is another device.
+                let speakers = [Kind::Wdm, Kind::Ks, Kind::Mme].map(|kind| device(kind, "Speakers (Example)"));
+                s.outputs = [&speakers[..], &[device(Kind::Asio, "Interface")]].concat();
+                s.inputs = vec![device(Kind::Wdm, "Microphone (Example)"), device(Kind::Asio, "12")];
+            })
+            .unwrap();
+        assert_eq!(settings.applications["player.exe"].strip(), None);
+        assert_eq!(Settings::load(&folder.file()).unwrap(), settings);
+        // As in the contract.
+        let text = "[applications.\"player.exe\"]\ntitle = \"Player\"\n\n\
+                    [[outputs]]\nname = \"Speakers (Example)\"\nkind = \"wdm\"\n\n\
+                    [[inputs]]\nname = \"3\"\nkind = \"asio\"\n";
+        fs::write(folder.file(), text).unwrap();
+        let settings = Settings::load(&folder.file()).unwrap();
+        assert_eq!(settings.applications["player.exe"], Application::new("Player".into(), None, false));
+        assert_eq!(settings.outputs, [device(Kind::Wdm, "Speakers (Example)")]);
+        assert_eq!(settings.inputs, [device(Kind::Asio, "3")]);
+    }
+
+    #[test]
     fn wrong_entries_are_named_and_the_file_is_left_alone() {
         let folder = Folder::new("wrong");
         for (text, entry) in [
@@ -429,6 +497,21 @@ mod tests {
             ("[applications]\n\"a.exe\" = { title = \"A\", strip = 9 }", "applications.\"a.exe\""),
             ("[applications]\n\"a.exe\" = { title = \"A\", strip = 1, also = [0] }", "applications.\"a.exe\""),
             ("[applications]\n\"A.exe\" = { title = \"A\", strip = 1 }", "applications.\"A.exe\""),
+            ("[applications]\n\"a.exe\" = { title = \"A\", waiting = true }", "applications.\"a.exe\""),
+            ("[[outputs]]\nname = \"A\"\nkind = \"usb\"", "kind = \"usb\""),
+            ("[[outputs]]\nname = \"A\"", "[[outputs]]"),
+            ("[[outputs]]\nname = \" \"\nkind = \"wdm\"", "outputs: \" \" needs a name"),
+            (
+                "outputs = [{ name = \"A\", kind = \"ks\" }, { name = \"A\", kind = \"ks\" }]",
+                "outputs: \"A\" is there twice",
+            ),
+            (
+                "inputs = [{ name = \"2\", kind = \"asio\" }, { name = \"2\", kind = \"asio\" }]",
+                "inputs: \"2\" is there twice",
+            ),
+            ("[[inputs]]\nname = \"0\"\nkind = \"asio\"", "inputs: \"0\" needs the number"),
+            ("[[inputs]]\nname = \"02\"\nkind = \"asio\"", "inputs: \"02\" needs the number"),
+            ("[[inputs]]\nname = \"Interface\"\nkind = \"asio\"", "inputs: \"Interface\" needs the number"),
             ("[icons]\nstrip-9 = \"music\"", "icons.strip-9"),
             ("[icons]\nstrip-1 = \"musik\"", "icons.strip-1: \"musik\""),
             ("[buffers]\nvaio-9 = 7168", "buffers.vaio-9"),
