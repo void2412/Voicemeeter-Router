@@ -1,6 +1,7 @@
 //! Voicemeeter's Remote API: the interface, the real DLL and a fake for tests.
 //! What may be read and written: contracts/external-interfaces.md.
 
+use serde::{Deserialize, Serialize};
 use std::ffi::{CString, c_char, c_void};
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -14,7 +15,8 @@ pub type Code = i32;
 
 pub const POTATO: i32 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Mme = 1,
     Wdm = 3,
@@ -34,7 +36,8 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Output {
     pub name: String,
     pub kind: Kind,

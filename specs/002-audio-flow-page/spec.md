@@ -1,10 +1,10 @@
 # Feature Specification: Audio Flow Page
 
-**Feature Branch**: `002-audio-flow-page` (not created; no branch hook is configured)
+**Feature Branch**: `002-audio-flow-page`
 
 **Created**: 2026-12-29
 
-**Status**: Draft, clarified 2026-12-29
+**Status**: Clarified 2026-12-29, aligned with the finished Mixer page 2026-12-30
 
 **Input**: User description: "this image is for audio flow page. for each sections, item in the sections
 should be able to route to the next section by drag, it will then show a line and some animation showing
@@ -23,7 +23,7 @@ general words are defined in [spec 001](../001-mixer-page/spec.md) and apply her
 +------------------------------------------------------------------------------+
 | (title bar)                                                                  |
 +------------+-----------------------------------------------------------------+
-| Mixer      | [ Add Application ]                              [ Add Output ] |
+| Mixer      | [ Add application or device ]                    [ Add Output ] |
 | Audio Flow +--------------+    +----------+    +----------+    +-------------+
 | Audio Map  | Hardware Mic |    | Inputs   |    | Outputs  |    | Hardware    |
 |            | Applications | -> | (Strips) | -> | (Buses)  | -> | Output      |
@@ -33,7 +33,7 @@ general words are defined in [spec 001](../001-mixer-page/spec.md) and apply her
 
 - Four sections from left to right, in the order the audio travels, with space between them for lines.
 - A bar above the sections with an "Add Output" button on the right.
-- "Add Application" is not in the picture. The user asked for it afterwards, "at the top".
+- "Add application or device" is not in the picture. The user asked for it afterwards, "at the top".
 - "Audio Flow Page" above the window is read as a caption, not as something on screen.
 - The arrows in the picture join whole sections. The description says that lines join single items.
 
@@ -46,6 +46,46 @@ general words are defined in [spec 001](../001-mixer-page/spec.md) and apply her
 - Added by the user: each item has a mute button and one slider for the volume of that item.
 - Added by the user: applications are listed as in the Windows volume mixer, not all applications. A
   second button at the top, "Add Application", adds one that the Windows volume mixer does not show.
+
+### Session 2026-12-30: what was decided on the Mixer page after this was written
+
+- Strips and buses can be put in an order of the user's own. This page uses the same order (FR-004).
+- Applications can already be put on a strip there, by a window and by dragging. The same applications, waiting
+  routes and "Show here too" choices apply on both pages; there is one list, not two.
+- An application counts as playing where it is heard with a sound of its own. One that only records another
+  application there, as Discord does for its clips, gets no line for that (spec 001, FR-009b).
+- The VAIO extension of Hardware In 1-5 is always kept on while the application is open (spec 001, FR-012a).
+- Sliders look and behave as on the Mixer page, with the moving bar that shows the sound, and items have the same
+  icons. The bar was out of scope here before. Confirmed by the user on the same day.
+- The strips on the Mixer page are all closed again when the user comes back to it.
+
+### Session 2026-12-30: added by the user
+
+- Strips and buses show and do the same as their headings on the Mixer page: name, position, bit depth and sample rate,
+  and the Fx button. A click on the name opens the same window for renaming, and the Fx button the same window for
+  sound effects.
+- A click on the output device of A1-A5 opens the same window for choosing it.
+- "Add application or device" replaces "Add Application". It opens the same window as on the Mixer page, but what is chosen
+  is only put on the page. The user then drags it to a strip.
+- Every item has a volume slider with a moving bar.
+
+What follows from this:
+
+- Input devices are added like output devices, so the first section starts with only those in use. Before, it listed
+  every microphone, and adding one would have had no effect.
+- A click on a name is taken, so each item has a small connector on its right edge for making routes without dragging.
+
+Example of a strip and a bus:
+
+```text
++--------------------------------------+   +--------------------------------------+
+| (icon) Main PC                  [Fx] |   | PC Sound test            [Fx] (icon) |
+|        Strip 6 · Virtual In 1        o---o Bus 1 · A1                           o---
+|        24 bit, 192000 Hz             |   | 24 bit, 48000 Hz                     |
+| (mute) ========|====O---  83%        |   | (mute) ========|====O---  83%        |
++--------------------------------------+   | Speakers (Example)                   |
+                                           +--------------------------------------+
+```
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -71,8 +111,8 @@ confirm that there is a line for every route and none that does not exist.
 4. **Given** A1 plays on a device, **When** the page is shown, **Then** a line runs from A1 to that device.
 5. **Given** the page is open, **When** a send is changed in Voicemeeter's own window, **Then** its line
    appears or disappears within 1 second.
-6. **Given** many lines are shown, **When** the user points at or selects an item, **Then** the lines and
-   items connected to it, in both directions, stand out from the rest.
+6. **Given** many lines are shown, **When** the user points at or selects an item, **Then** everything that feeds
+   it and everything it feeds, over all sections, stands out from the rest.
 
 ---
 
@@ -81,7 +121,7 @@ confirm that there is a line for every route and none that does not exist.
 As a user, I drag an application or a microphone onto a strip, so that it plays through that strip
 without opening Windows sound settings or Voicemeeter's device menus.
 
-**Why this priority**: The Mixer page cannot do this, and it is the example the user gave.
+**Why this priority**: It is the example the user gave. The Mixer page can do it too, but one strip at a time.
 
 **Independent Test**: Drag one playing application and one microphone to the same hardware strip, then
 confirm in Windows and Voicemeeter that both arrive there.
@@ -214,31 +254,61 @@ be chosen on the Mixer page and then appears here.
    still on the page.
 4. **Given** an added device that no bus uses, **When** the user takes it off the page, **Then** it
    disappears and no route changes.
+4a. **Given** an output device that one or more buses use, **When** the user points at its ×, **Then** the page names the
+   buses that lose it. **When** the user clicks it, **Then** those buses have no output device and it disappears.
 5. **Given** every available device is on the page, **When** the user presses "Add Output", **Then** the page
    says that there is nothing left to add.
 
-### User Story 8 - Add an application (Priority: P8)
+### User Story 8 - Add an application or device (Priority: P8)
 
-As a user, I use "Add Application" to put an application on the page that is not in the Windows volume
-mixer, so I can choose its strip before it makes a sound.
+As a user, I use "Add application or device" to put an application or a microphone on the page that is not there yet, so
+I can then drag it to the strip I want.
 
-**Why this priority**: Applications that play sound are listed without it.
+**Why this priority**: Applications that play sound and microphones in use are listed without it.
 
-**Independent Test**: Add an application that has no audio open, drag it to a strip, make it play, and
-confirm that it plays through that strip.
+**Independent Test**: Add an application that has no audio open and a microphone that no strip uses. Confirm that no route
+changed, drag each to a strip, and confirm that both arrive there.
 
 **Acceptance Scenarios**:
 
 1. **Given** an application is not in the Windows volume mixer, **When** the page is shown, **Then** it is not
    listed.
-2. **Given** the user presses "Add Application", **When** the user picks a running application or chooses a
-   program file, **Then** it appears in the first section, marked as not playing.
+2. **Given** the user presses "Add application or device", **When** the user picks a running application or chooses a
+   program file, **Then** it appears in the first section, marked as not playing, without a line.
 3. **Given** an added application without audio, **When** the user drags it to strip 7, **Then** the line is
    shown as waiting, and once the application opens audio it plays through strip 7.
 4. **Given** an added application, **When** Voicemeeter Router is restarted, **Then** the application is still
    on the page, with its waiting line if it has one.
 5. **Given** an added application, **When** the user takes it off the page, **Then** any waiting line is
    dropped. If it has audio open, it stays listed for as long as the Windows volume mixer shows it.
+6. **Given** a microphone that no strip uses, **When** the user picks it in the same window, **Then** it appears in the
+   first section without a line, no strip's input device changes, and it is still there after a restart.
+7. **Given** the window was opened from this page, **When** it is shown, **Then** it has the same search, lists, text box and
+   "Browse" as on the Mixer page, names no strip, and marks what is already on the page.
+
+### User Story 9 - Work on a strip or bus without leaving the page (Priority: P9)
+
+As a user, I rename a strip, look at its effects or choose a bus's output device on this page, in the same way as on the
+Mixer page, so I do not have to switch pages or learn it twice.
+
+**Why this priority**: The Mixer page already offers all of it.
+
+**Independent Test**: On this page, rename a strip, open the effects of a bus and choose an output device for A2. Confirm that
+the windows are the same as on the Mixer page and that both pages show the result.
+
+**Acceptance Scenarios**:
+
+1. **Given** the page is shown, **When** the user looks at a strip or bus, **Then** it shows the same name, position, bit
+   depth, sample rate and icon as on the Mixer page.
+2. **Given** a strip or bus, **When** the user clicks its name, **Then** the window for its name, icon, format and buffer opens, as
+   on the Mixer page. A new name appears on both pages.
+3. **Given** a strip or bus, **When** the user presses its Fx button, **Then** the window with its sound effects opens.
+4. **Given** A1-A5, **When** the user clicks its output device, **Then** the window for choosing it opens. After a choice, the bus's
+   line goes to that device, which is on the page even if it was not before.
+5. **Given** B1-B3, **When** the page is shown, **Then** they have no output device to click.
+6. **Given** a window was opened on one page, **When** the user opens the same one from the other page, **Then** the open window comes to
+   the front instead of a second one.
+7. **Given** the user drags a strip by its name, **When** the drag ends, **Then** no window opens.
 
 ### Edge Cases
 
@@ -247,7 +317,8 @@ confirm that it plays through that strip.
 - An item is dropped on empty space, on its own section, or on a section that is not the next one:
   nothing changes.
 - A route is dropped that already exists: nothing changes.
-- An application closes: its item and line disappear, unless the user added it. An added application stays,
+- An application closes: its item and line disappear, unless the user added it. One that the user dragged to a strip
+  counts as added, as on the Mixer page (spec 001, FR-009e and FR-009h). An added application stays,
   marked as not playing. A device is unplugged: if Voicemeeter still has it
   selected, it stays on the page marked as unavailable.
 - An application opens or closes, or a device is plugged in, while the user is dragging: items do not jump
@@ -262,14 +333,19 @@ confirm that it plays through that strip.
 - Hardware strips have no virtual device because the VAIO Extension is missing: applications cannot
   be dropped on Hardware In 1-5, and the page says why.
 - A hardware strip's virtual input is switched off in Voicemeeter while an application plays into it: the
-  line is shown as blocked, with the reason.
+  application switches it on again (spec 001, FR-012a).
+- An application plays on several strips by its own choice: it has a line to each strip where it is heard or that
+  the user chose with "Show here too". Its one slider and mute act on all of them.
 - A strip gets a microphone through the ASIO device used by A1: it is shown like any other microphone.
-- The user moves A1 away from an ASIO device that also supplies microphones: the page warns, before the
-  change, which strips would lose their microphone.
+- The user moves A1 away from an ASIO device that also supplies microphones, or removes its line: the page warns,
+  before the change, which strips would lose their microphone.
+- The user added an ASIO input and A1 no longer uses ASIO: the input stays on the page marked as unavailable.
 - One of Voicemeeter's own outputs is selected as a strip's input: the item is shown because it is in use,
   but Voicemeeter's outputs are otherwise not offered, because they can cause feedback.
 - A bus stops using a device that the user did not add: the device leaves the page. An added device stays.
 - An added device is unplugged: it stays on the page marked as unavailable and cannot be dropped on.
+- An added microphone is unplugged: it stays on the page marked as unavailable and cannot be dragged.
+- A strip stops using a microphone that the user did not add: the microphone leaves the page. An added one stays.
 - More items than fit: each section scrolls. A line to an item outside the visible area leads to the
   edge of the section where that item is.
 
@@ -281,29 +357,37 @@ confirm that it plays through that strip.
 
 - **FR-001**: The Audio Flow page MUST be opened from the sidebar and show four sections, arranged as in
   the picture: Hardware Mic and Applications, Inputs (Strips), Outputs (Buses), Hardware Output Devices.
-- **FR-002**: The first section MUST list the available microphones and other recording devices, the inputs
-  of the ASIO device used by A1, the applications that the Windows volume mixer shows, and the
-  applications the user has added. It MUST NOT list any other application. Microphones and applications
-  MUST be recognisable as such.
+- **FR-002**: The first section MUST list the microphones, other recording devices and ASIO inputs that a strip uses, the
+  applications that the Windows volume mixer shows, and the applications and devices the user has added. It MUST NOT
+  list any other. Devices and applications MUST be recognisable as such.
 - **FR-003**: Voicemeeter's own outputs MUST NOT be listed as a microphone unless a strip already uses one.
-- **FR-004**: The middle sections MUST show all 8 strips and all 8 buses in Voicemeeter's order, with the
-  same names, positions and general words as the Mixer page. The words "Strips" and "Buses" in the
+- **FR-004**: The middle sections MUST show all 8 strips and all 8 buses in the order of the Mixer page, with the
+  same names, icons, positions and general words. The words "Strips" and "Buses" in the
   headings MUST follow the user's chosen general words.
+- **FR-004a**: Each strip and bus MUST show the bit depth and sample rate of its Voicemeeter device and have an Fx button, as on
+  the Mixer page (spec 001, FR-008d and FR-008g).
+- **FR-004b**: A click on the name of a strip or bus MUST open the window for its name, icon, format and buffer, and the Fx
+  button MUST open the one for its sound effects. They MUST be the same windows as on the Mixer page (spec 001, FR-008b,
+  FR-008g and FR-008k to FR-008o), and each MUST be open only once for both pages.
+- **FR-004c**: A1-A5 MUST show their output device. A click on it MUST open the window for choosing it that the Mixer page
+  has. Its result MUST be the same as dropping the bus on that device (FR-016). B1-B3 have none.
 - **FR-005**: The last section MUST show every output device that a bus uses and every device the user has
-  added, and no others. A device in use MUST NOT be removable from the page.
+  added, and no others. Every one MUST be removable from the page. For a device in use this MUST also clear it
+  from every bus that uses it, and the page MUST name those buses, and strips that lose their ASIO inputs, beforehand
+  (asked for by the user on 2026-12-30).
 - **FR-006**: The page MUST have an "Add Output" button, placed as in the picture, that lets the user choose
   an available output device to add to the last section. Added devices MUST be kept between restarts in
-  the application's settings file, and MUST be removable from the page while no bus uses them. Adding or
-  removing a device MUST NOT change any route.
+  the application's settings file. Adding a device, or removing one that no bus uses, MUST NOT change any route. In the
+  window of this button a device in use MUST be shown as such and cannot be switched off.
 
 **Lines**
 
 - **FR-007**: The page MUST show one line for each existing route, from one item to one item. It MUST NOT
   show a line for a route that does not exist, except a waiting line (FR-033), which MUST look different.
 - **FR-008**: A line from an application MUST show where the application really plays, not only where it was
-  told to play.
-- **FR-009**: Pointing at or selecting an item MUST make its connected lines and items, in both directions,
-  stand out.
+  told to play, by the same rules as on the Mixer page (spec 001, FR-009b and FR-009j).
+- **FR-009**: Pointing at or selecting an item MUST make its whole path stand out: everything that feeds it and everything
+  it feeds, over all sections.
 - **FR-010**: A line MUST show movement from left to right while its route carries sound, and MUST be still
   when it does not. A muted item passes no sound on. If Windows animation effects are off,
   the line MUST mark sound without movement.
@@ -313,9 +397,10 @@ confirm that it plays through that strip.
 - **FR-011**: The user MUST be able to create a route by dragging an item onto an item in the next section.
   While dragging, the page MUST show which items accept it.
 - **FR-012**: Dropping an application on a strip MUST make it play through that strip. An application has
-  one route at a time, so dropping it on another strip MUST move it.
-- **FR-013**: If a hardware strip's virtual input is switched off, dropping an application on that strip MUST
-  switch it on. No other setting of the strip MAY change.
+  one route at a time, so dropping it on another strip MUST move it. Only what it plays on a device of its own choice
+  stays.
+- **FR-013**: The virtual input of a hardware strip MUST be on when an application is dropped on it (spec 001,
+  FR-012a). No other setting of the strip MAY change.
 - **FR-014**: Dropping a microphone on Hardware In 1-5 MUST select it for that strip and replace the
   strip's previous microphone. It MUST NOT remove applications from the strip. Virtual In 1-3 MUST NOT
   accept microphones.
@@ -323,11 +408,16 @@ confirm that it plays through that strip.
 - **FR-016**: Dropping a bus on an output device MUST make A1-A5 play on that device and replace its
   previous one. B1-B3 MUST NOT accept an output device. An ASIO device MUST be accepted for A1 only.
 - **FR-017**: When a drop would replace something, the page MUST name what will be replaced before the
-  user lets go. When a drop is not possible, the page MUST say why.
+  user lets go. When a drop is not possible, the page MUST say why. The list for connecting without dragging (FR-019) MUST
+  say the same before the user chooses.
 - **FR-018**: The user MUST be able to remove any line. Removing an application's line MUST return it to the
-  Windows default output device; removing any other line MUST clear only that route.
+  Windows default output device; removing a "Show here too" line MUST only hide it; removing any other line MUST
+  clear only that route. The one exception is a line of an application that plays there by its own choice: the page MUST
+  say that this is changed in that application. If removing the line of A1 takes a microphone from a strip, the page MUST name
+  that strip before the line is removed.
 - **FR-019**: Every route that can be made or removed with the mouse MUST also be possible with the
-  keyboard, without dragging. Mute buttons, sliders and both "Add" buttons MUST work with the keyboard too.
+  keyboard, without dragging: each item MUST have a connector that opens a list of the next section, in which connections
+  can be switched on and off. All other controls MUST work with the keyboard too.
 
 **Staying correct and safe**
 
@@ -346,8 +436,12 @@ confirm that it plays through that strip.
 
 **Volume and mute**
 
-- **FR-026**: Every item in all four sections MUST have one mute button and one volume slider that shows its
-  value. The muted state MUST NOT be shown by colour alone.
+- **FR-026**: Every item in all four sections (application, input device, strip, bus, output device) MUST have one mute
+  button, one volume slider that shows its value, and a moving bar in the slider that shows how loud it is. The muted
+  state MUST NOT be shown by colour alone.
+- **FR-026a**: The sliders and bars MUST look, move and be used as on the Mixer page, including double-click: a strip or
+  bus goes to 0 dB, an application to 100%, and a device is not reset (spec 001, FR-009c). A muted item shows no bar. Where the sound of a single item cannot be measured, as for one ASIO input, there MUST be no bar rather
+  than a wrong one.
 - **FR-027**: An application's slider and mute MUST be the ones in the Windows volume mixer. A microphone's and
   an output device's MUST be that device's own volume and mute in Windows. All three range from 0 to 100%.
 - **FR-028**: A strip's and a bus's slider and mute MUST be the overall level and mute on the Mixer page, with
@@ -357,12 +451,18 @@ confirm that it plays through that strip.
 - **FR-030**: If an item has no volume that can be controlled, its mute button and slider MUST be shown as
   unavailable, with the reason and the place to change it. They MUST NOT look as if they work.
 
-**Added applications**
+**Added applications and input devices**
 
-- **FR-031**: The page MUST have an "Add Application" button in the bar above the sections. It MUST let the user
-  pick a running application or choose a program file.
-- **FR-032**: Added applications MUST be kept between restarts in the application's settings file, and MUST be
-  removable from the page.
+- **FR-031**: The page MUST have an "Add application or device" button in the bar above the sections. It MUST open the window
+  for adding that the Mixer page has (spec 001, FR-009d), with applications, input devices and ASIO inputs.
+- **FR-031a**: A choice in that window, opened from this page, MUST only put the item on the page. It MUST NOT route it to a strip
+  or change any route. The window MUST name no strip and MUST mark what is on the page. "Show here too" belongs to a strip
+  and MUST NOT be offered there.
+- **FR-032**: Added applications and devices MUST be kept between restarts in the application's settings file, and MUST be
+  removable from the page. For an input device or ASIO input in use this MUST also clear it from every strip that uses it,
+  and the page MUST name those strips beforehand (asked for by the user on 2026-12-30). In the window a device in use MUST
+  be shown as such and cannot be switched off. An application MUST be removable at any time, which changes no existing
+  route; one with audio open stays listed for as long as the Windows volume mixer shows it.
 - **FR-033**: The user MUST be able to route an added application that has no audio open. The line MUST be shown
   as waiting, not as an existing route. The route MUST be applied once, when the application next opens
   audio while Voicemeeter Router is running.
@@ -373,7 +473,9 @@ confirm that it plays through that strip.
 
 - The content of the Audio Map page. It becomes the third way to route audio, in its own specification, after
   a usable version is running (spec 001, TODO(AUDIO_MAP)).
-- Level meters, and a strip's separate level in each bus. The second is on the Mixer page.
+- A strip's separate level in each bus, which is on the Mixer page.
+- A2-A5 playing through extra channels of A1's ASIO device (Voicemeeter's ASIO patch for outputs). Such a bus has no
+  line to a device.
 - Choosing which microphone an application listens to, and showing which programs listen to B1-B3.
 - Forcing an application back to its strip each time it starts, if Windows or the application moved it.
 - Moving items by hand, hiding strips or buses, and saving presets of routes.
@@ -390,7 +492,8 @@ confirm that it plays through that strip.
   it or because the user added it.
 - **Volume**: what an item's slider sets. For applications and devices it belongs to Windows, for strips and
   buses to Voicemeeter.
-- **Added application**: an application the user put on the page. May have a waiting route.
+- **Added application or device**: an application or input device the user put on the page. An application may have a waiting
+  route.
 - **Route**: a connection from one item to one item in the next section. Exists or not, and carries sound
   or not.
 
@@ -409,8 +512,8 @@ confirm that it plays through that strip.
 - **SC-005**: A change on either page or in Voicemeeter is visible on the other page within 1 second.
 - **SC-006**: Each drag or removal changes exactly the intended route, and no level or mute, every time.
 - **SC-007**: Movement on a line starts and stops within half a second of the sound.
-- **SC-008**: With 20 sources and all 64 sends on, dragging and movement stay smooth and audio playback is
-  not disturbed.
+- **SC-008**: With 20 sources and all 64 sends on, dragging and movement never stop for more than 0.05 seconds, and
+  audio playback is not disturbed.
 - **SC-009**: Opening and closing the page without touching an item leaves all routes, volumes and mutes
   unchanged.
 - **SC-010**: Every slider and mute button matches the Windows volume mixer, the Windows device volume or
@@ -418,6 +521,9 @@ confirm that it plays through that strip.
 - **SC-011**: The applications listed are exactly those in the Windows volume mixer plus those the user added.
 - **SC-012**: A user can mute any item that can be muted with one click, and hear the result within half a
   second.
+- **SC-013**: Each window opened from a strip or bus on this page shows the same content as from the Mixer page, and a change made
+  in it is visible on both pages within 1 second.
+- **SC-014**: Adding any application or device changes no route, volume or mute, every time.
 
 ## Assumptions
 
@@ -433,20 +539,24 @@ confirm that it plays through that strip.
 - An application reaches Hardware In 1-5 through that strip's virtual device, which needs the VAIO
   Extension and has its own switch on each strip (Potato manual, page 57, and its list of settings).
 - A microphone and an application can be heard together on one hardware strip, as in the user's example.
-  VB-Audio states this for Banana; no source was found that states it for Potato, so it must be tested
-  before planning is finished.
+  The user tested this in Voicemeeter Potato on 2026-12-30.
 - A microphone's or output device's volume and mute in Windows affect every program that uses the device, not
   only Voicemeeter.
 - Audio that goes through an ASIO device does not follow the Windows volume. Such microphones and output
-  devices have no working slider here; the strip or bus slider next to them does the job. Planning must
-  confirm this with a real ASIO device.
-- "Add Application" sits at the left of the bar, above the section it adds to, as "Add Output" does.
+  devices have no working slider here; the strip or bus slider next to them does the job. This is how ASIO works; it is
+  confirmed with a real device in the manual check.
+- Clicking a name opens its window with either mouse button. On the Mixer page it is the right one; the user asked for a
+  click here.
+- What the Mixer page has below an opened strip is not repeated on the strips here, because the first section shows it.
+- "Add application or device" sits at the left of the bar, above the section it adds to, as "Add Output" does.
 - A waiting route is applied only once, because Windows then remembers it for that application.
 - Some applications, Discord among them, have their own output device setting that can override Windows. The
   page can only show this and tell the user.
 - Moving applications may need an undocumented part of Windows. The constitution requires the plan to
   isolate and justify it.
-- Planning must confirm how the number of ASIO inputs is found.
+- Voicemeeter does not report how many inputs an ASIO device has. As on the Mixer page, inputs 1 and 2 are offered, and
+  higher ones are shown while a strip uses them. Added inputs belong to whichever ASIO device A1 uses.
+- Dropping an ASIO input on a strip gives it to both sides, left and right. Separate sides are set on the Mixer page.
 - The page is called "Audio Flow", as in the picture. "AudioFlow" in the earlier sketch means the same page.
 - The title bar follows spec 001, although this picture leaves it empty.
 - The Mixer page is built first, because it provides the window, names and sends that this page uses.

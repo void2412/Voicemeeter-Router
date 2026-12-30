@@ -1,12 +1,14 @@
 //! The window: title bar, sidebar, and the two loops that keep the page up to date.
 
+use crate::controls::Meters;
 use crate::device_names::{self, DeviceNames, VirtualDevice, original_name};
+use crate::flow_page::{Dots, FlowPage, Lines};
 use crate::mixer::{Connection, Line, Mixer};
-use crate::mixer_page::{Meters, MixerPage};
+use crate::mixer_page::MixerPage;
 use crate::programs::Programs;
 use crate::remote::{ConnectError, Remote};
 use crate::settings::{SavedFormat, Settings, WindowsRename};
-use crate::sources::{Sources, read_icons};
+use crate::sources::{Sources, find_missing, read_icons};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollbarMode;
@@ -17,6 +19,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, StyleRefinement, Window, div, px, rgb};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -45,11 +48,22 @@ pub fn set_look(cx: &mut App) {
     });
 }
 
+/// The pages that can be chosen in the sidebar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Mixer,
+    AudioFlow,
+}
+
 pub struct Shell {
+    shown: Page,
     mixer: Entity<Mixer>,
     settings: Entity<Settings>,
     pub page: Entity<MixerPage>,
     pub meters: Entity<Meters>,
+    pub flow_page: Entity<FlowPage>,
+    pub lines: Entity<Lines>,
+    pub dots: Entity<Dots>,
     pub sources: Entity<Sources>,
     /// Voicemeeter's devices, as Windows last listed them.
     devices: Vec<VirtualDevice>,
@@ -159,11 +173,43 @@ impl Shell {
         }
         cx.observe_window_visibility(window, |this, visibility, _, _| this.visible = visibility.is_visible()).detach();
         let meters = cx.new(|cx| page.read(cx).meters());
+        let flow_page = cx.new(|cx| FlowPage::new(mixer.clone(), settings.clone(), sources.clone(), page.clone(), cx));
+        let lines = cx.new(|cx| {
+            // They are drawn again with the page, but not with every movement of the bars.
+            cx.observe(&flow_page, |_, _, cx| cx.notify()).detach();
+            flow_page.read(cx).lines()
+        });
+        let dots = cx.new(|cx| {
+            cx.observe(&flow_page, |_, _, cx| cx.notify()).detach();
+            flow_page.read(cx).dots(cx)
+        });
         let accelerated = settings.read(cx).hardware_acceleration;
-        Self { mixer, settings, page, meters, sources, devices: Vec::new(), visible: window.is_visible(), accelerated }
+        Self {
+            shown: Page::Mixer,
+            mixer,
+            settings,
+            page,
+            meters,
+            flow_page,
+            lines,
+            dots,
+            sources,
+            devices: Vec::new(),
+            visible: window.is_visible(),
+            accelerated,
+        }
     }
 
-    /// Reads the programs and microphones again whenever Windows reports a change.
+    pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.shown == page {
+            return;
+        }
+        self.page.update(cx, |page, cx| page.leave(cx));
+        self.shown = page;
+        cx.notify();
+    }
+
+    /// Reads the programs, microphones and playback devices again whenever Windows reports a change.
     fn read_programs(programs: Arc<dyn Programs>, window: &Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -192,41 +238,42 @@ impl Shell {
                         again
                     });
                     this.route_waiting(cx);
-                    (again, this.sources.read(cx).without_icon(this.settings.read(cx)))
+                    this.save_moved_files(cx);
+                    let (sources, settings) = (this.sources.read(cx), this.settings.read(cx));
+                    (again, sources.without_icon(settings), sources.closed_files(settings))
                 });
-                let (again, files) = match again {
-                    Ok((again, files)) => (Ok(again), files),
-                    Err(e) => (Err(e), Vec::new()),
-                };
-                if !files.is_empty() {
-                    let reader = programs.clone();
-                    let icons = cx.background_executor().spawn(async move { read_icons(&*reader, files) }).await;
-                    this.update(cx, |this, cx| {
-                        this.sources.update(cx, |sources, cx| {
-                            sources.add_icons(icons);
+                let Ok((again, files, closed)) = again else { break };
+                let reader = programs.clone();
+                let read = async move { (read_icons(&*reader, files), find_missing(closed)) };
+                let (icons, missing) = cx.background_executor().spawn(read).await;
+                let shown = this.update(cx, |this, cx| {
+                    this.sources.update(cx, |sources, cx| {
+                        let is_new = !icons.is_empty();
+                        sources.add_icons(icons);
+                        if sources.set_missing(missing) || is_new {
                             cx.notify();
-                        })
+                        }
                     })
-                    .ok();
+                });
+                if shown.is_err() {
+                    break;
                 }
-                match again {
-                    Ok(true) => programs.changed().store(true, Ordering::Release),
-                    Ok(false) => {}
-                    Err(_) => break,
+                if again {
+                    programs.changed().store(true, Ordering::Release);
                 }
             }
         })
         .detach();
     }
 
-    /// Moves the bars of the programs and microphones, and notes where each program is heard. Windows does not report
-    /// sound, so it is asked again and again, but only while the sources of a strip are shown.
+    /// Moves the bars of the programs, microphones and playback devices, and notes where each program is heard. Windows does not report
+    /// sound, so it is asked again and again, but only while applications are shown.
     fn listen_to_programs(programs: Arc<dyn Programs>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(STEP).await;
                 let items = this.read_with(cx, |this, cx| {
-                    let shown = this.visible && this.page.read(cx).shows_sources();
+                    let shown = this.visible && (this.shown == Page::AudioFlow || this.page.read(cx).shows_sources());
                     shown.then(|| this.meters.read(cx).sources())
                 });
                 let Ok(items) = items else { break };
@@ -236,8 +283,10 @@ impl Shell {
                 let (peaks, sounds) = cx.background_executor().spawn(read).await;
                 let heard = this.update(cx, |this, cx| {
                     let now = cx.background_executor().now();
+                    let peaks: HashMap<_, _> = peaks.map(|(peak, item)| (item, peak)).collect();
+                    this.dots.update(cx, |dots, _| dots.hear(peaks.clone()));
                     this.meters.update(cx, |meters, cx| {
-                        if meters.hear(peaks.map(|(peak, item)| (item, peak)).collect()) {
+                        if meters.hear(peaks) {
                             cx.notify();
                         }
                     });
@@ -260,10 +309,11 @@ impl Shell {
     fn route_waiting(&mut self, cx: &mut Context<Self>) {
         let sources = self.sources.read(cx);
         let applications = &self.settings.read(cx).applications;
-        let due = applications.iter().filter(|(program, application)| {
-            application.waiting && sources.is_open(program) && sources.has_device(application.strip())
+        let due = applications.iter().filter_map(|(program, application)| {
+            let strip = application.strip().filter(|strip| application.waiting && sources.has_device(*strip))?;
+            sources.is_open(program).then(|| (program.clone(), strip))
         });
-        let due: Vec<_> = due.map(|(program, application)| (program.clone(), application.strip())).collect();
+        let due: Vec<_> = due.collect();
         let now = cx.background_executor().now();
         for (program, strip) in due {
             self.sources.update(cx, |sources, _| sources.route(&program, Some(strip), now));
@@ -274,6 +324,22 @@ impl Shell {
             if let Err(e) = saved {
                 log::error!("the settings cannot be saved: {e}");
             }
+        }
+    }
+
+    /// So that a program is not taken for missing, or without its icon, after an update.
+    fn save_moved_files(&mut self, cx: &mut Context<Self>) {
+        let moved = self.sources.read(cx).moved_files(self.settings.read(cx));
+        if moved.is_empty() {
+            return;
+        }
+        let saved = self.settings.update(cx, |settings, _| {
+            settings.change(|s| {
+                moved.into_iter().for_each(|(program, file)| s.applications.get_mut(&program).unwrap().file = file)
+            })
+        });
+        if let Err(e) = saved {
+            log::error!("the settings cannot be saved: {e}");
         }
     }
 
@@ -421,6 +487,7 @@ impl Shell {
         if heard {
             self.meters.update(cx, |_, cx| cx.notify());
         }
+        self.dots.update(cx, |dots, cx| dots.step(self.visible && self.shown == Page::AudioFlow, cx));
         if let Some(faders) = moved
             && let Err(e) = self.settings.update(cx, |settings, _| settings.change(|s| s.faders = faders))
         {
@@ -463,8 +530,23 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = |name: &'static str, ready: bool| {
-            Button::new(name).ghost().w_full().justify_start().label(name).selected(ready).disabled(!ready)
+        let button = |name: &'static str| Button::new(name).ghost().w_full().justify_start().label(name);
+        let page = |name: &'static str, page: Page| {
+            let shown = self.shown == page;
+            let show = cx.listener(move |this, _, _, cx| this.show(page, cx));
+            button(name).selected(shown).toggled(shown).on_click(show)
+        };
+        // Not drawn again when only the layer over it moves.
+        let whole = StyleRefinement::default().size_full();
+        let above = || StyleRefinement::default().absolute().inset_0();
+        let area = div().relative().flex_1().min_w_0().h_full();
+        let area = match self.shown {
+            Page::Mixer => area.child(self.page.clone().cached(whole)).child(self.meters.clone()),
+            Page::AudioFlow => area
+                .child(self.flow_page.clone().cached(whole))
+                .child(self.lines.clone().cached(above()))
+                .child(self.dots.clone().cached(above()))
+                .child(self.meters.clone()),
         };
         div()
             .v_flex()
@@ -486,23 +568,14 @@ impl Render for Shell {
                             .gap_1()
                             .border_r_1()
                             .border_color(cx.theme().border)
-                            .child(page("Mixer", true))
-                            .child(page("Audio Flow", false))
-                            .child(page("Audio Map", false))
-                            .child(page("Sound Fx", false))
+                            .child(page("Mixer", Page::Mixer))
+                            .child(page("Audio Flow", Page::AudioFlow))
+                            .child(button("Audio Map").disabled(true))
+                            .child(button("Sound Fx").disabled(true))
                             .child(div().flex_1())
                             .child(self.acceleration(cx)),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            // Not drawn again when only the meters move.
-                            .child(self.page.clone().cached(StyleRefinement::default().size_full()))
-                            .child(self.meters.clone()),
-                    ),
+                    .child(area),
             )
     }
 }
@@ -615,6 +688,47 @@ pub mod tests {
             cx.executor().advance_clock(STEP);
             cx.run_until_parked();
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_sidebar_switches_between_the_pages(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::potato());
+        let window = open(cx, fake.clone(), 1900., 1000.);
+        let mut act = |action: &mut dyn FnMut(&mut Window, &mut App)| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                action(window, cx);
+            })
+            .unwrap();
+            advance(cx, 300);
+        };
+        // Which page is there, and which is marked as the current one.
+        let check = |w: &Window, flow: bool| {
+            assert_eq!(w.try_find(("cell", 0usize)).is_some(), !flow);
+            assert_eq!(w.try_find(("flow-section", 0usize)).is_some(), flow);
+            assert_eq!(["Mixer", "Audio Flow"].map(|page| w.find(page).checked()), [Some(!flow), Some(flow)]);
+            assert!(w.try_find(("add-source", 5usize)).is_none());
+        };
+        act(&mut |w, _| check(w, false));
+        act(&mut |w, cx| w.click(("expand", 5usize), cx));
+        act(&mut |w, cx| {
+            assert!(w.try_find(("add-source", 5usize)).is_some());
+            w.click("Audio Flow", cx);
+        });
+        act(&mut |w, _| check(w, true));
+        // The strip is closed again.
+        act(&mut |w, cx| press_on(w, "Mixer", "enter", cx));
+        act(&mut |w, _| check(w, false));
+        act(&mut |w, cx| press_on(w, "Audio Flow", "space", cx));
+        act(&mut |w, _| check(w, true));
+        for page in ["Audio Map", "Sound Fx"] {
+            act(&mut |w, cx| {
+                assert_eq!(w.find(page).disabled(), Some(true));
+                w.click(page, cx);
+            });
+            act(&mut |w, _| check(w, true));
+        }
+        assert_eq!(fake.take_writes(), [""; 0]);
     }
 
     #[gpui_kit::test]
@@ -816,10 +930,16 @@ pub mod tests {
         gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
             gpui_kit::init(cx);
             set_look(cx);
+            cx.set_reduce_motion(std::env::var_os("PREVIEW_STILL").is_some());
             crate::quit_when_replaced(request, cx);
             let options = crate::window_options(cx);
             gpui_kit::open_window(options, cx, |window, cx| {
-                let settings = Settings::default();
+                let mut settings = Settings::default();
+                settings.inputs = vec![Output { name: "Microphone (Example)".into(), kind: Kind::Wdm }];
+                let mut game = crate::settings::Application::new("Old game".into(), None, false);
+                game.file = "C:/no such folder/old.exe".into();
+                settings.applications.insert("old.exe".into(), game);
+                settings.outputs = vec![Output { name: "Headphones (Example)".into(), kind: Kind::Wdm }];
                 cx.new(|cx| {
                     let devices = Arc::new(FakeDevices::new(crate::device_names::original_name));
                     let programs = Arc::new(FakePrograms::new(&[
@@ -840,25 +960,41 @@ pub mod tests {
                     let browser = Item::Program { program: "Browser.exe".into(), device: "Strip(5)".into() };
                     let sounds =
                         Item::Program { program: crate::programs::SYSTEM_SOUNDS.into(), device: "Strip(5)".into() };
-                    programs.peaks.lock().unwrap().extend([(browser, 0.25), (sounds, 0.03)]);
-                    let shell = Shell::new(Ok(fake), Some(devices), Some(programs), settings, window, cx);
+                    programs.add_device("Microphone (Example)", false, 0.8);
+                    programs.add_device("Speakers (Example)", true, 0.5);
+                    let microphone = Item::Device("input Microphone (Example)".into());
+                    let speakers = Item::Device("output Speakers (Example)".into());
+                    let peaks = [(browser, 0.25), (sounds, 0.03), (microphone, 0.1), (speakers, 0.2)];
+                    programs.peaks.lock().unwrap().extend(peaks);
+                    let mut shell = Shell::new(Ok(fake), Some(devices), Some(programs), settings, window, cx);
                     shell.mixer.update(cx, |mixer, _| {
                         mixer.step(Instant::now());
                         mixer.set_cell(6, 0, crate::mixer::Cell::Muted);
                         mixer.set_cell(0, 6, crate::mixer::Cell::Muted);
                     });
                     if std::env::var_os("PREVIEW_SOURCES").is_some() {
+                        let on_flow = std::env::var_os("PREVIEW_FLOW").is_some();
                         shell.page.update(cx, |page, cx| {
+                            if on_flow {
+                                return page.add_sources(cx);
+                            }
                             page.toggle_sources(0, cx);
                             page.toggle_sources(5, cx);
                             page.open_sources(0, cx);
                         });
                     }
+                    if std::env::var_os("PREVIEW_FLOW").is_some() {
+                        shell.show(Page::AudioFlow, cx);
+                    }
                     if std::env::var_os("PREVIEW_EFFECTS").is_some() {
                         shell.page.update(cx, |page, cx| page.open_effects(crate::mixer::Line::Strip(0), cx));
                     }
                     if std::env::var_os("PREVIEW_OUTPUTS").is_some() {
-                        shell.page.update(cx, |page, cx| page.open_outputs(0, cx));
+                        let on_flow = shell.shown == Page::AudioFlow;
+                        shell.page.update(
+                            cx,
+                            |page, cx| if on_flow { page.add_outputs(cx) } else { page.open_outputs(0, cx) },
+                        );
                     }
                     if std::env::var_os("PREVIEW_PROPERTIES").is_some() {
                         shell.page.update(cx, |page, cx| page.open_properties(crate::mixer::Line::Strip(6), cx));

@@ -3,7 +3,7 @@
 
 use crate::remote::{Code, ConnectError, Kind, Output, POTATO, Remote, Stage};
 use crate::settings::Faders;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ const CONFIRM_DEVICE: Duration = Duration::from_secs(5);
 const MAX_JUMP: f32 = 6.0;
 /// The ASIO inputs the user can choose from.
 // shortcut: Voicemeeter does not tell how many the device has; raise it for devices with more than two
-const ASIO_INPUTS: usize = 2;
+pub const ASIO_INPUTS: usize = 2;
 /// How far a meter falls in one step, 40 dB in a second.
 pub const METER_FALL: f32 = 0.8;
 const FADE: Duration = Duration::from_millis(300);
@@ -146,6 +146,8 @@ pub struct Mixer {
     switched_on: HashSet<String>,
     /// How loud each strip is before its fader, and each bus, by `Line::index`, in dB.
     heard: [f32; 16],
+    /// The same without the slow fall.
+    loud: [f32; 16],
 }
 
 struct Change {
@@ -174,6 +176,12 @@ struct Written {
     value: f32,
     /// When Voicemeeter should have it: now, or at the end of a fade.
     due: Instant,
+}
+
+/// "A, B and C"; `None` for nothing.
+pub fn enumerate(mut names: Vec<String>) -> Option<String> {
+    let last = names.pop()?;
+    Some(if names.is_empty() { last } else { format!("{} and {last}", names.join(", ")) })
 }
 
 /// Voicemeeter may shorten a name.
@@ -246,6 +254,7 @@ impl Mixer {
             save_at: None,
             switched_on: HashSet::new(),
             heard: [MIN_LEVEL; 16],
+            loud: [MIN_LEVEL; 16],
         }
     }
 
@@ -282,9 +291,10 @@ impl Mixer {
             self.keep_vaio_on();
         }
         let finished = self.connection == Connection::Connected
-            && (self.work_on_pending(&*remote, now)
-                | self.work_on_names(&*remote, now)
-                | self.work_on_devices(&*remote, now));
+            // Devices first: a strip hears an ASIO input only without a device of its own.
+            && (self.work_on_devices(&*remote, now)
+                | self.work_on_pending(&*remote, now)
+                | self.work_on_names(&*remote, now));
         if self.connection != Connection::Connected {
             self.forget();
         } else {
@@ -325,6 +335,7 @@ impl Mixer {
         self.devices.clear();
         self.switched_on.clear();
         self.heard = [MIN_LEVEL; 16];
+        self.loud = [MIN_LEVEL; 16];
     }
 
     /// Whatever is not confirmed yet may have been ignored too.
@@ -493,11 +504,15 @@ impl Mixer {
         line == Line::Bus(0) || (line.vaio() < DEVICE_BUSES && kind != Kind::Asio)
     }
 
+    /// The devices a strip or bus can have, of every kind.
+    fn listed(&self, line: Line) -> &[Output] {
+        if matches!(line, Line::Strip(_)) { &self.inputs } else { &self.outputs }
+    }
+
     /// The devices of one kind. Voicemeeter's own ASIO devices would feed it into itself.
     pub fn choices(&self, line: Line, kind: Kind) -> Vec<Output> {
-        let devices = if matches!(line, Line::Strip(_)) { &self.inputs } else { &self.outputs };
         let own = |device: &Output| kind == Kind::Asio && device.name.starts_with("Voicemeeter");
-        devices.iter().filter(|device| device.kind == kind && !own(device)).cloned().collect()
+        self.listed(line).iter().filter(|device| device.kind == kind && !own(device)).cloned().collect()
     }
 
     /// Whether a strip or bus uses this device, or is about to.
@@ -526,6 +541,21 @@ impl Mixer {
         }
     }
 
+    /// The same device with its kind.
+    pub fn device_with_kind(&self, line: Line) -> Option<Output> {
+        if let Some(new) = self.devices.get(&line) {
+            return new.target.clone();
+        }
+        let name = Some(self.device(line)).filter(|name| !name.is_empty())?;
+        let reported = self.number(&format!("{}.device.type", line.parameter()));
+        let kinds = [Kind::Mme, Kind::Wdm, Kind::Ks, Kind::Asio];
+        let kind = kinds.into_iter().find(|kind| *kind as u8 as f32 == reported);
+        // Voicemeeter does not always tell the kind.
+        let listed = || self.listed(line).iter().find(|device| device.name == name).map(|device| device.kind);
+        let kind = kind.or_else(listed).unwrap_or(Kind::Wdm);
+        Some(Output { name, kind })
+    }
+
     /// Whether A1 plays on an ASIO device, whose inputs the strips can hear.
     pub fn uses_asio(&self) -> bool {
         match self.devices.get(&Line::Bus(0)) {
@@ -540,6 +570,38 @@ impl Mixer {
         self.number(&format!("patch.asio[{channel}]")) as usize
     }
 
+    /// The ASIO inputs a strip hears. None while it has a device of its own.
+    pub fn asio_inputs(&self, strip: usize) -> BTreeSet<usize> {
+        let line = Line::Strip(strip);
+        if !Self::allows(line, Kind::Wdm) || !self.uses_asio() || !self.device(line).is_empty() {
+            return BTreeSet::new();
+        }
+        [2 * strip, 2 * strip + 1].map(|channel| self.patch(channel)).into_iter().filter(|input| *input != 0).collect()
+    }
+
+    /// The names of the strips that hear ASIO inputs. They lose them when A1 leaves its ASIO device.
+    pub fn asio_strips(&self) -> Option<String> {
+        let strips = (0..DEVICE_BUSES).filter(|strip| !self.asio_inputs(*strip).is_empty());
+        enumerate(strips.map(|strip| self.title(Line::Strip(strip))).collect())
+    }
+
+    /// Lets both sides of a strip hear an ASIO input instead of its device.
+    pub fn set_asio_input(&mut self, strip: usize, input: usize) {
+        self.set_device(Line::Strip(strip), None);
+        for channel in [2 * strip, 2 * strip + 1] {
+            self.ask(format!("patch.asio[{channel}]"), input as f32);
+        }
+    }
+
+    /// Silences the sides of a strip that hear an ASIO input.
+    pub fn clear_asio_input(&mut self, strip: usize, input: usize) {
+        for channel in [2 * strip, 2 * strip + 1] {
+            if self.patch(channel) == input {
+                self.ask(format!("patch.asio[{channel}]"), 0.);
+            }
+        }
+    }
+
     /// Goes to the next input, and after the last one to none, like a click in Voicemeeter.
     pub fn next_patch(&mut self, channel: usize) {
         let input = self.patch(channel) + 1;
@@ -550,6 +612,11 @@ impl Mixer {
     /// The name set in Voicemeeter; empty if there is none.
     pub fn name(&self, line: Line) -> String {
         self.text(&format!("{}.Label", line.parameter()))
+    }
+
+    /// The name to show: the position if there is none.
+    pub fn title(&self, line: Line) -> String {
+        Some(self.name(line)).filter(|name| !name.is_empty()).unwrap_or_else(|| line.position().into())
     }
 
     /// The other strips and buses with this name, also if only the case of letters differs.
@@ -615,11 +682,31 @@ impl Mixer {
 
     /// Voicemeeter does not measure this, but it is what the strip has plus the level it gets there.
     pub fn cell_meter(&self, strip: usize, bus: usize) -> f32 {
+        self.in_bus(strip, bus, self.heard[strip])
+    }
+
+    /// What arrives in a bus if a strip is this loud.
+    fn in_bus(&self, strip: usize, bus: usize, level: f32) -> f32 {
         let is_on = |name: &str| self.number(&format!("Strip[{strip}].{name}")) != 0.0;
         if is_on("Mute") || !is_on(BUSES[bus]) {
             return MIN_LEVEL;
         }
-        sum(self.number(&format!("Strip[{strip}].GainLayer[{bus}]")), self.heard[strip])
+        sum(self.number(&format!("Strip[{strip}].GainLayer[{bus}]")), level)
+    }
+
+    /// Whether a strip hears something now, before its fader and mute.
+    pub fn hears(&self, strip: usize) -> bool {
+        self.loud[strip] > MIN_LEVEL
+    }
+
+    /// Whether a bus gets sound from a strip now.
+    pub fn feeds(&self, strip: usize, bus: usize) -> bool {
+        self.in_bus(strip, bus, self.loud[strip]) > MIN_LEVEL
+    }
+
+    /// Whether a bus plays something now.
+    pub fn plays(&self, bus: usize) -> bool {
+        !self.bus(bus).mute && self.loud[Line::Bus(bus).index()] > MIN_LEVEL
     }
 
     /// Call every 20 ms while the meters can be seen. Returns whether one of them moved.
@@ -633,8 +720,10 @@ impl Mixer {
         for line in Line::all() {
             let (stage, channels) = channels(line);
             let loudest = channels.filter_map(|channel| remote.level(stage, channel).ok()).fold(0.0, f32::max);
-            let heard = &mut self.heard[line.index()];
-            *heard = clamp(20.0 * loudest.log10()).max(clamp(*heard - METER_FALL));
+            let (loud, heard) = (&mut self.loud[line.index()], &mut self.heard[line.index()]);
+            *loud = clamp(20.0 * loudest.log10());
+            // Not a number: silence.
+            *heard = loud.max(clamp(*heard - METER_FALL));
         }
         self.heard != before
     }
@@ -807,8 +896,7 @@ impl Mixer {
     /// Whether the device of a strip or bus is still there. No device counts as available.
     pub fn device_available(&self, line: Line) -> bool {
         let name = self.device(line);
-        let devices = if matches!(line, Line::Strip(_)) { &self.inputs } else { &self.outputs };
-        name.is_empty() || devices.iter().any(|device| device.name == name)
+        name.is_empty() || self.listed(line).iter().any(|device| device.name == name)
     }
 }
 
@@ -982,6 +1070,25 @@ mod tests {
         rig.steps(5);
         assert_eq!(rig.fake.take_writes(), ["Bus[0].device.asio=Interface"]);
         assert_eq!(rig.mixer.take_errors(), [""; 0]);
+    }
+
+    #[test]
+    fn a_device_has_a_kind_even_if_voicemeeter_does_not_tell_it() {
+        let device = |kind| Output { name: "Speakers".into(), kind };
+        let mut rig = Rig::new(|f| {
+            f.put_text("Bus[1].device.name", "Speakers");
+            f.put("Bus[1].device.type", Kind::Mme as u8 as f32);
+            f.put_text("Bus[2].device.name", "Speakers");
+        });
+        let kind = |rig: &Rig, bus| rig.mixer.device_with_kind(Line::Bus(bus)).map(|device| device.kind);
+        rig.steps(1);
+        assert_eq!([1, 2, 3, 5].map(|bus| kind(&rig, bus)), [Some(Kind::Mme), Some(Kind::Wdm), None, None]);
+        rig.mixer.set_outputs(vec![device(Kind::Ks), device(Kind::Mme)]);
+        assert_eq!([1, 2].map(|bus| kind(&rig, bus)), [Some(Kind::Mme), Some(Kind::Ks)]);
+        // Before Voicemeeter confirms it.
+        rig.mixer.set_device(Line::Bus(3), Some(device(Kind::Mme)));
+        rig.mixer.set_device(Line::Bus(1), None);
+        assert_eq!([1, 3].map(|bus| kind(&rig, bus)), [None, Some(Kind::Mme)]);
     }
 
     #[test]
@@ -1352,6 +1459,13 @@ mod tests {
         assert!((85..95).contains(&steps), "{steps}");
         assert_eq!(rig.mixer.bus_meter(7), MIN_LEVEL);
         assert_eq!(rig.fake.take_writes(), NOTHING);
+        // Nothing plays without a connection.
+        rig.fake.state().levels.insert((Stage::Output, 63), 1.0);
+        rig.mixer.listen();
+        assert!(rig.mixer.plays(7));
+        rig.mixer.pause();
+        rig.mixer.listen();
+        assert!(!rig.mixer.plays(7) && rig.mixer.bus_meter(7) == MIN_LEVEL);
     }
 
     #[test]

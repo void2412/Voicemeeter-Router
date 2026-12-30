@@ -36,4 +36,7 @@
   user's request on 2026-12-29. The checklist was reviewed again afterwards.
 - For `/speckit-plan`: moving applications may need an undocumented Windows interface. The constitution
   requires that to be isolated in one module and justified in the plan.
-- To test before planning is finished: a microphone and an application together on one Potato hardware strip.
+- A microphone and an application together on one Potato hardware strip: tested by the user on 2026-12-30, both are heard.
+- Extended on 2026-12-30 at the user's request: strips and buses as on the Mixer page with its windows (FR-004a to FR-004c),
+  "Add application or device" (FR-031, FR-031a) and moving bars (FR-026). All items above were checked again and pass.
+- Aligned on 2026-12-30 with what was decided on the Mixer page after this specification was written.

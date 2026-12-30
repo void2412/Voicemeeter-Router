@@ -3,8 +3,11 @@
 
 mod app;
 mod buffers;
+mod controls;
 mod device_names;
 mod effects;
+mod flow;
+mod flow_page;
 mod icons;
 mod instance;
 mod logfile;
