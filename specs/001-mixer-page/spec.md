@@ -241,8 +241,8 @@ on the whole page.
   maximise and close controls, placed as in the sketch.
 - **FR-002**: The sidebar MUST list Mixer, Audio Flow, Audio Map and Sound Fx in that order and mark
   the current page. Mixer MUST be the page shown at start.
-- **FR-003**: Mixer and Audio Flow MUST be selectable. Audio Map and Sound Fx MUST be visible but not selectable until
-  each of them is built. TODO(AUDIO_MAP): Audio Map is specified after a usable version is running.
+- **FR-003**: Mixer, Audio Flow and Sound Fx MUST be selectable. Audio Map MUST be visible but not selectable until
+  it is built. TODO(AUDIO_MAP): Audio Map is specified after a usable version is running.
 
 **Grid**
 
@@ -298,8 +298,8 @@ on the whole page.
   by default, is remembered, and applies from the next start; until then the page says so.
 - **FR-008g**: Each strip and bus MUST have a small "Fx" button. It opens a window that lists, in plain words, the
   effects Voicemeeter has for that strip or bus, following [spec 003](../003-sound-fx-page/spec.md#proposed-kinds).
-  The window has an "Add effects" button for the Sound Fx page. Until that page exists, the button cannot be
-  pressed and the window says why. The window changes nothing in Voicemeeter.
+  It also switches the user's own effects on and off, and its "Add effects" button opens the Sound Fx page; both are
+  specified there.
 - **FR-008o**: The window MUST let the user choose one of 18 common coloured icons for the strip or bus, or none, which is the default.
   A chosen icon MUST be shown at once, on the left of a strip's heading and on the right of a bus's, MUST move with it, and
   MUST be saved. It changes nothing in Voicemeeter or Windows.
@@ -403,7 +403,7 @@ on the whole page.
 - The content of the Audio Flow ([spec 002](../002-audio-flow-page/spec.md)), Sound Fx
   ([spec 003](../003-sound-fx-page/spec.md)) and Audio Map pages.
 - Changing Voicemeeter's other strip and bus settings: equaliser, compressor, gate, effects, solo, mono,
-  panning. Effects are listed only.
+  panning. Effects are part of [spec 003](../003-sound-fx-page/spec.md).
 - Assigning applications to strips, and Windows per-application volume.
 - Presets.
 - Hiding or grouping strips and buses.

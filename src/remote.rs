@@ -263,6 +263,8 @@ impl Dll {
 #[cfg(test)]
 pub mod fake {
     use super::*;
+    use crate::fx::{self, Type};
+    use crate::mixer::Line;
     use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, MutexGuard};
 
@@ -328,6 +330,16 @@ pub mod fake {
                 }
             }
             numbers.extend((0..10).map(|i| (format!("patch.asio[{i}]"), 0.0)));
+            for (line, kind) in Line::all().flat_map(|line| Type::ALL.map(|kind| (line, kind))) {
+                if kind.fits(line) {
+                    let values = fx::tests::neutral(kind, line);
+                    numbers.extend(values.into_iter().map(|(name, value)| (fx::parameter(line, &name), value)));
+                }
+            }
+            for bus in 0..8 {
+                numbers.insert(format!("Bus[{bus}].ReturnReverb"), 0.0);
+                numbers.insert(format!("Bus[{bus}].ReturnDelay"), 0.0);
+            }
             Self(Mutex::new(State {
                 numbers,
                 texts,
@@ -419,6 +431,9 @@ pub mod fake {
                 match value {
                     Written::Number(value) => {
                         s.fades.remove(&parameter);
+                        for (parameter, value) in Self::effect(s, &parameter, value) {
+                            s.numbers.insert(parameter, value);
+                        }
                         s.numbers.insert(parameter, value);
                     }
                     Written::Text(text) => match parameter.rsplit_once('.').unwrap() {
@@ -450,6 +465,22 @@ pub mod fake {
                 s.dirty = true;
             }
             s.fades.retain(|_, (_, left)| *left > 0.0);
+        }
+
+        /// What else changes with this one, and the value itself if it is limited. See research.md of spec 003.
+        fn effect(s: &State, parameter: &str, value: f32) -> Vec<(String, f32)> {
+            let line = Line::all().find(|line| parameter.starts_with(&line.parameter()));
+            let Some((line, (_, name))) = line.zip(parameter.split_once("].")) else { return Vec::new() };
+            let mut others = match name {
+                "Comp" | "Gate" if s.numbers[parameter] != value => {
+                    let kind = if name == "Comp" { Type::Compressor } else { Type::NoiseGate };
+                    fx::details(kind, value)
+                }
+                "Denoiser" => [(fx::PITCH_ON.into(), 0.0)].into(),
+                _ => return Vec::new(),
+            };
+            others.insert(name.into(), fx::limit(line, name, value));
+            others.into_iter().map(|(name, value)| (fx::parameter(line, &name), value)).collect()
         }
 
         fn write(&self, parameter: &str, shown: String, value: Written) -> Result<(), Code> {

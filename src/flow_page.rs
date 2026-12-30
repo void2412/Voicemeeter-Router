@@ -989,7 +989,7 @@ mod tests {
             let size = size(px(width), px(height));
             let window = open_with_programs(cx, voicemeeter.clone(), devices.clone(), programs.clone(), settings, size);
             let shell = shell(cx, window);
-            shell.update(cx, |shell, cx| shell.show(Page::AudioFlow, cx));
+            shell.update(cx, |shell, cx| shell.go(Page::AudioFlow, cx));
             advance(cx, 300);
             Self { voicemeeter, programs, devices, window }
         }
@@ -1789,7 +1789,7 @@ mod tests {
             |cx: &mut TestAppContext| rig.act(cx, |w, _| w.find_by_label("Strip 2, level").numeric_value().unwrap());
         let here = level(cx);
         assert!(here < -10., "{here}");
-        shell(cx, rig.window).update(cx, |shell, cx| shell.show(Page::Mixer, cx));
+        shell(cx, rig.window).update(cx, |shell, cx| shell.go(Page::Mixer, cx));
         assert_eq!(level(cx), here);
     }
 
@@ -1798,7 +1798,7 @@ mod tests {
         let (path, settings) = saved("windows");
         let rig = Rig::with(cx, 1790., 830., settings);
         rig.plug_in(cx, &["Headphones"]);
-        let show = |cx: &mut TestAppContext, page| shell(cx, rig.window).update(cx, |shell, cx| shell.show(page, cx));
+        let show = |cx: &mut TestAppContext, page| shell(cx, rig.window).update(cx, |shell, cx| shell.go(page, cx));
         // The window that opens, or the one that is there already.
         let mut known = vec![rig.window];
         let mut opened = |cx: &mut TestAppContext| {
@@ -1990,7 +1990,7 @@ mod tests {
         advance(cx, 200);
         assert!(reads() > 5);
         // The sliders of this page are forgotten on the other one.
-        shell.update(cx, |shell, cx| shell.show(Page::Mixer, cx));
+        shell.update(cx, |shell, cx| shell.go(Page::Mixer, cx));
         rig.act(cx, |_, _| ());
         advance(cx, 40);
         reads();
@@ -2047,10 +2047,10 @@ mod tests {
         assert_eq!((pictures(cx), moving(cx)), (0, vec![]), "minimized");
         shell.update(cx, |shell, _| shell.visible = true);
         assert!(about_30.contains(&pictures(cx)));
-        shell.update(cx, |shell, cx| shell.show(Page::Mixer, cx));
+        shell.update(cx, |shell, cx| shell.go(Page::Mixer, cx));
         rig.wait(cx, 100);
         assert_eq!(pictures(cx), 0, "the other page");
-        shell.update(cx, |shell, cx| shell.show(Page::AudioFlow, cx));
+        shell.update(cx, |shell, cx| shell.go(Page::AudioFlow, cx));
         assert!(about_30.contains(&pictures(cx)));
 
         rig.voicemeeter.put("Strip[0].Mute", 1.0);

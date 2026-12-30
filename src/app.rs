@@ -3,8 +3,10 @@
 use crate::controls::Meters;
 use crate::device_names::{self, DeviceNames, VirtualDevice, original_name};
 use crate::flow_page::{Dots, FlowPage, Lines};
+use crate::fx;
+use crate::fx_page::FxPage;
 use crate::mixer::{Connection, Line, Mixer};
-use crate::mixer_page::MixerPage;
+use crate::mixer_page::{AddEffects, MixerPage};
 use crate::programs::Programs;
 use crate::remote::{ConnectError, Remote};
 use crate::settings::{SavedFormat, Settings, WindowsRename};
@@ -53,17 +55,19 @@ pub fn set_look(cx: &mut App) {
 pub enum Page {
     Mixer,
     AudioFlow,
+    SoundFx,
 }
 
 pub struct Shell {
     shown: Page,
     mixer: Entity<Mixer>,
-    settings: Entity<Settings>,
+    pub settings: Entity<Settings>,
     pub page: Entity<MixerPage>,
     pub meters: Entity<Meters>,
     pub flow_page: Entity<FlowPage>,
     pub lines: Entity<Lines>,
     pub dots: Entity<Dots>,
+    pub fx_page: Entity<FxPage>,
     pub sources: Entity<Sources>,
     /// Voicemeeter's devices, as Windows last listed them.
     devices: Vec<VirtualDevice>,
@@ -183,6 +187,16 @@ impl Shell {
             cx.observe(&flow_page, |_, _, cx| cx.notify()).detach();
             flow_page.read(cx).dots(cx)
         });
+        let fx_page = cx.new(|cx| FxPage::new(mixer.clone(), settings.clone(), cx));
+        cx.subscribe_in(&page, window, |this, _, _: &AddEffects, window, cx| {
+            this.show(Page::SoundFx, window, cx);
+            window.activate_window();
+        })
+        .detach();
+        let effects = fx_page.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            effects.update(cx, |page, cx| page.may_close(window, cx)).unwrap_or(true)
+        });
         let accelerated = settings.read(cx).hardware_acceleration;
         Self {
             shown: Page::Mixer,
@@ -193,6 +207,7 @@ impl Shell {
             flow_page,
             lines,
             dots,
+            fx_page,
             sources,
             devices: Vec::new(),
             visible: window.is_visible(),
@@ -200,10 +215,20 @@ impl Shell {
         }
     }
 
-    pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+    /// The Sound Fx page may have to ask about unsaved changes first.
+    pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown == page {
             return;
         }
+        if self.shown == Page::SoundFx {
+            let shell = cx.entity();
+            let go = move |_: &mut Window, cx: &mut App| shell.update(cx, |shell, cx| shell.go(page, cx));
+            return self.fx_page.update(cx, |effects, cx| effects.leave(go, window, cx));
+        }
+        self.go(page, cx);
+    }
+
+    pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page.update(cx, |page, cx| page.leave(cx));
         self.shown = page;
         cx.notify();
@@ -478,11 +503,19 @@ impl Shell {
 
     fn step(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
+        let effects = fx::places(self.settings.read(cx));
         let (heard, moved) = self.mixer.update(cx, |mixer, cx| {
+            mixer.watch(effects);
             if mixer.step(now) {
                 cx.notify();
             }
             (self.visible && mixer.listen(), mixer.faders_to_save(now))
+        });
+        let mixer = self.mixer.clone();
+        self.settings.update(cx, |settings, cx| match mixer.update(cx, |mixer, _| fx::settle(settings, mixer)) {
+            Ok(true) => cx.notify(),
+            Ok(false) => (),
+            Err(e) => log::error!("an effect that was switched off cannot be taken out of the settings: {e}"),
         });
         if heard {
             self.meters.update(cx, |_, cx| cx.notify());
@@ -492,6 +525,33 @@ impl Shell {
             && let Err(e) = self.settings.update(cx, |settings, _| settings.change(|s| s.faders = faders))
         {
             log::error!("the positions of the faders cannot be saved: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+impl Shell {
+    /// Every type, 100 items in all, an equalizer on for all buses, and more on for the first strip.
+    fn preview_effects(&mut self, kind: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::mixer::Line;
+        let examples = fx::tests::examples();
+        self.settings.update(cx, |settings, cx| {
+            let items = (0..100).map(|i| {
+                let effect = examples[i % examples.len()].clone();
+                (format!("{} {}", effect.kind.title(), i / examples.len() + 1), effect)
+            });
+            settings.change(|s| s.effects.extend(items)).unwrap();
+            self.mixer.update(cx, |mixer, _| {
+                let buses = (0..8).map(|bus| (Line::Bus(bus), "6 bands 1"));
+                let strip = ["Reverb 1", "Delay 1", "Noise Gate 1", "Limiter 1"].map(|name| (Line::Strip(0), name));
+                for (line, name) in buses.chain(strip) {
+                    fx::switch_on(settings, mixer, line, name).unwrap();
+                }
+            });
+        });
+        if kind < fx::Group::ALL.len() {
+            self.go(Page::SoundFx, cx);
+            self.fx_page.update(cx, |page, cx| page.preview(kind, window, cx));
         }
     }
 }
@@ -533,7 +593,7 @@ impl Render for Shell {
         let button = |name: &'static str| Button::new(name).ghost().w_full().justify_start().label(name);
         let page = |name: &'static str, page: Page| {
             let shown = self.shown == page;
-            let show = cx.listener(move |this, _, _, cx| this.show(page, cx));
+            let show = cx.listener(move |this, _, window, cx| this.show(page, window, cx));
             button(name).selected(shown).toggled(shown).on_click(show)
         };
         // Not drawn again when only the layer over it moves.
@@ -547,6 +607,7 @@ impl Render for Shell {
                 .child(self.lines.clone().cached(above()))
                 .child(self.dots.clone().cached(above()))
                 .child(self.meters.clone()),
+            Page::SoundFx => area.child(self.fx_page.clone().cached(whole)),
         };
         div()
             .v_flex()
@@ -571,7 +632,7 @@ impl Render for Shell {
                             .child(page("Mixer", Page::Mixer))
                             .child(page("Audio Flow", Page::AudioFlow))
                             .child(button("Audio Map").disabled(true))
-                            .child(button("Sound Fx").disabled(true))
+                            .child(page("Sound Fx", Page::SoundFx))
                             .child(div().flex_1())
                             .child(self.acceleration(cx)),
                     )
@@ -721,13 +782,26 @@ pub mod tests {
         act(&mut |w, _| check(w, false));
         act(&mut |w, cx| press_on(w, "Audio Flow", "space", cx));
         act(&mut |w, _| check(w, true));
-        for page in ["Audio Map", "Sound Fx"] {
+        act(&mut |w, cx| {
+            assert_eq!(w.find("Audio Map").disabled(), Some(true));
+            w.click("Audio Map", cx);
+        });
+        act(&mut |w, _| check(w, true));
+        for keyboard in [false, true] {
             act(&mut |w, cx| {
-                assert_eq!(w.find(page).disabled(), Some(true));
-                w.click(page, cx);
+                if keyboard { press_on(w, "Sound Fx", "enter", cx) } else { w.click("Sound Fx", cx) }
+            });
+            act(&mut |w, cx| {
+                assert!(w.try_find("fx-page").is_some() && w.try_find(("flow-section", 0usize)).is_none());
+                assert_eq!(["Audio Flow", "Sound Fx"].map(|page| w.find(page).checked()), [Some(false), Some(true)]);
+                w.click("Audio Flow", cx);
             });
             act(&mut |w, _| check(w, true));
         }
+        // It needs no Voicemeeter.
+        fake.state().online = false;
+        act(&mut |w, cx| w.click("Sound Fx", cx));
+        act(&mut |w, _| assert!(w.try_find("fx-page").is_some() && w.try_find("message").is_none()));
         assert_eq!(fake.take_writes(), [""; 0]);
     }
 
@@ -934,7 +1008,9 @@ pub mod tests {
             crate::quit_when_replaced(request, cx);
             let options = crate::window_options(cx);
             gpui_kit::open_window(options, cx, |window, cx| {
-                let mut settings = Settings::default();
+                // In a file of its own, so that effects can be switched on.
+                let file = std::env::temp_dir().join(format!("vmr-preview-{}.toml", std::process::id()));
+                let mut settings = Settings::load(&file).unwrap();
                 settings.inputs = vec![Output { name: "Microphone (Example)".into(), kind: Kind::Wdm }];
                 let mut game = crate::settings::Application::new("Old game".into(), None, false);
                 game.file = "C:/no such folder/old.exe".into();
@@ -984,7 +1060,11 @@ pub mod tests {
                         });
                     }
                     if std::env::var_os("PREVIEW_FLOW").is_some() {
-                        shell.show(Page::AudioFlow, cx);
+                        shell.go(Page::AudioFlow, cx);
+                    }
+                    // The number of a kind: its list with 100 items, the first one opened. A higher one stays on the page.
+                    if let Some(kind) = std::env::var("PREVIEW_FX").ok().and_then(|kind| kind.parse::<usize>().ok()) {
+                        shell.preview_effects(kind, window, cx);
                     }
                     if std::env::var_os("PREVIEW_EFFECTS").is_some() {
                         shell.page.update(cx, |page, cx| page.open_effects(crate::mixer::Line::Strip(0), cx));

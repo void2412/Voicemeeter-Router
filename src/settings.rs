@@ -1,6 +1,7 @@
 //! The settings file. Format: contracts/settings-and-log.md.
 
 use crate::buffers::CHOICES;
+use crate::fx::{self, Effect, Type, Values};
 use crate::icons::{self, LineIcon};
 use crate::mixer::{Line, MAX_LEVEL, MIN_LEVEL};
 use crate::remote::{Kind, Output};
@@ -138,6 +139,26 @@ impl Application {
     }
 }
 
+/// An effect that the user has switched on for a strip or bus.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Use {
+    /// The name of the item.
+    pub effect: String,
+    /// What Voicemeeter gets back when it is switched off, without equal channels.
+    before: Values,
+}
+
+/// A bus for which the user has chosen how much of the shared reverb or delay it plays.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Return {
+    /// From 0, which is off, to 10. The same for `before`.
+    pub amount: f32,
+    /// What Voicemeeter gets back when the last effect of that kind is switched off.
+    pub before: f32,
+}
+
 /// The entry of a strip or bus in `Settings::formats`.
 fn entry(line: Line) -> String {
     match line {
@@ -174,6 +195,18 @@ pub struct Settings {
     /// The same for input devices. The name of an ASIO input is its number, from 1.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<Output>,
+    /// The items of the Sound Fx page, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub effects: BTreeMap<String, Effect>,
+    /// Which of them are on, by strip or bus.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    uses: BTreeMap<String, BTreeMap<Type, Use>>,
+    /// By `Type::Reverb` or `Type::Delay` and by bus. It is kept for the next time one is switched on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    returns: BTreeMap<Type, BTreeMap<String, Return>>,
+    /// The item that is being edited, with its unsaved values.
+    #[serde(skip)]
+    pub draft: Option<(String, Effect)>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -192,6 +225,10 @@ impl Default for Settings {
             applications: BTreeMap::new(),
             outputs: Vec::new(),
             inputs: Vec::new(),
+            effects: BTreeMap::new(),
+            uses: BTreeMap::new(),
+            returns: BTreeMap::new(),
+            draft: None,
             path: PathBuf::new(),
         }
     }
@@ -260,9 +297,131 @@ impl Settings {
                 return Err(format!("{}\n\n{entry}: {name:?} {wrong}", path.display()));
             }
         }
+        settings.check_effects().map_err(|e| format!("{}\n\n{e}", path.display()))?;
         settings.words = settings.words.tidy();
         settings.path = path.to_owned();
         Ok(settings)
+    }
+
+    fn check_effects(&self) -> Result<(), String> {
+        for name in self.effects.keys() {
+            let wrong = if name.trim().is_empty() {
+                "needs a name"
+            } else if name.trim() != name {
+                "has spaces around its name"
+            } else if self.find_effect(name) != Some(name) {
+                "has the name of another one"
+            } else {
+                continue;
+            };
+            return Err(format!("effects.{name:?} {wrong}"));
+        }
+        for (place, uses) in &self.uses {
+            let line = Line::all().find(|line| entry(*line) == *place);
+            let line = line.ok_or_else(|| format!("uses.{place}: there is no such strip or bus"))?;
+            for (kind, Use { effect, before }) in uses {
+                let wrong = match self.effects.get(effect) {
+                    None => Some(format!("there is no effect {effect:?}")),
+                    Some(item) if item.kind != *kind => Some(format!("{effect:?} is another kind of effect")),
+                    Some(item) if !item.fits(line) => Some(format!("{effect:?} cannot be used there")),
+                    Some(_) => fx::expand(*kind, line, before).err().map(|e| format!("before: {e}")),
+                };
+                if let Some(wrong) = wrong {
+                    return Err(format!("uses.{place}.{}: {wrong}", kind.key()));
+                }
+            }
+        }
+        for (kind, buses) in &self.returns {
+            for (place, choice) in buses {
+                let wrong = if kind.shared().is_none() {
+                    "only reverb and delay have buses"
+                } else if !(0..8).any(|bus| entry(Line::Bus(bus)) == *place) {
+                    "there is no such bus"
+                } else if ![choice.amount, choice.before].iter().all(|value| (0.0..=10.0).contains(value)) {
+                    "amount and before must be between 0 and 10"
+                } else {
+                    continue;
+                };
+                return Err(format!("returns.{}.{place}: {wrong}", kind.key()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The item that has this name, also if only the case of letters differs.
+    pub fn find_effect(&self, name: &str) -> Option<&str> {
+        let name = name.trim().to_lowercase();
+        self.effects.keys().find(|other| other.to_lowercase() == name).map(String::as_str)
+    }
+
+    /// An item with the values it has on the page.
+    pub fn effect(&self, name: &str) -> Option<&Effect> {
+        match &self.draft {
+            Some((edited, effect)) if edited == name => Some(effect),
+            _ => self.effects.get(name),
+        }
+    }
+
+    pub fn rename_effect(&mut self, old: &str, new: &str) {
+        if let Some(effect) = self.effects.remove(old) {
+            self.effects.insert(new.into(), effect);
+        }
+        for one in self.uses.values_mut().flat_map(BTreeMap::values_mut).filter(|one| one.effect == old) {
+            one.effect = new.into();
+        }
+        if let Some((name, _)) = self.draft.as_mut().filter(|(name, _)| name == old) {
+            *name = new.into();
+        }
+    }
+
+    /// What is on, with the names of the items.
+    pub fn uses(&self) -> impl Iterator<Item = (Line, Type, &str)> {
+        Line::all().flat_map(|line| {
+            let uses = self.uses.get(&entry(line)).into_iter().flatten();
+            uses.map(move |(kind, one)| (line, *kind, one.effect.as_str()))
+        })
+    }
+
+    /// Where an item is on.
+    pub fn places(&self, name: &str) -> Vec<Line> {
+        self.uses().filter(|(_, _, effect)| *effect == name).map(|(line, ..)| line).collect()
+    }
+
+    pub fn used(&self, line: Line, kind: Type) -> Option<&str> {
+        self.uses.get(&entry(line))?.get(&kind).map(|one| one.effect.as_str())
+    }
+
+    /// What Voicemeeter gets back when the item there is switched off.
+    pub fn before(&self, line: Line, kind: Type) -> Option<Values> {
+        fx::expand(kind, line, &self.uses.get(&entry(line))?.get(&kind)?.before).ok()
+    }
+
+    pub fn set_use(&mut self, line: Line, kind: Type, effect: &str, before: &Values) {
+        let one = Use { effect: effect.into(), before: fx::compact(before) };
+        self.uses.entry(entry(line)).or_default().insert(kind, one);
+    }
+
+    pub fn remove_use(&mut self, line: Line, kind: Type) {
+        if let Some(uses) = self.uses.get_mut(&entry(line)) {
+            uses.remove(&kind);
+        }
+        self.uses.retain(|_, uses| !uses.is_empty());
+    }
+
+    /// The buses with a choice for the shared reverb or delay.
+    pub fn returns(&self, kind: Type) -> Vec<(usize, Return)> {
+        let chosen = |bus| Some((bus, self.returns.get(&kind)?.get(&entry(Line::Bus(bus)))?.clone()));
+        (0..8).filter_map(chosen).collect()
+    }
+
+    /// `None` forgets the choice.
+    pub fn set_return(&mut self, kind: Type, bus: usize, choice: Option<Return>) {
+        let (buses, bus) = (self.returns.entry(kind).or_default(), entry(Line::Bus(bus)));
+        match choice {
+            Some(choice) => _ = buses.insert(bus, choice),
+            None => _ = buses.remove(&bus),
+        }
+        self.returns.retain(|_, buses| !buses.is_empty());
     }
 
     /// The strips as the page shows them.
@@ -475,6 +634,87 @@ mod tests {
         assert_eq!(settings.applications["player.exe"], Application::new("Player".into(), None, false));
         assert_eq!(settings.outputs, [device(Kind::Wdm, "Speakers (Example)")]);
         assert_eq!(settings.inputs, [device(Kind::Asio, "3")]);
+    }
+
+    #[test]
+    fn effects_and_their_uses_are_kept() {
+        let folder = Folder::new("effects");
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        settings.change(|_| ()).unwrap();
+        let text = fs::read_to_string(folder.file()).unwrap();
+        assert!(!text.contains("effects") && !text.contains("[uses") && !text.contains("returns"), "{text}");
+
+        let examples = fx::tests::examples();
+        settings
+            .change(|s| {
+                for (i, effect) in examples.iter().enumerate() {
+                    let name = format!("Effect \"{i}\"");
+                    s.effects.insert(name.clone(), effect.clone());
+                    for line in Line::all().filter(|line| effect.fits(*line)) {
+                        s.set_use(line, effect.kind, &name, &fx::tests::neutral(effect.kind, line));
+                    }
+                }
+                s.set_return(Type::Delay, 7, Some(Return { amount: 7.3, before: 2.5 }));
+            })
+            .unwrap();
+        assert_eq!(Settings::load(&folder.file()).unwrap(), settings);
+        assert_eq!(settings.before(Line::Bus(3), Type::Equalizer).unwrap().len(), 241);
+        assert!(!fs::read_to_string(folder.file()).unwrap().contains("EQ.channel[1]"));
+
+        let name = settings.used(Line::Strip(6), Type::VocalRemover).unwrap().to_owned();
+        assert_eq!(settings.places(&name), [Line::Strip(6)]);
+        settings.draft = Some((name.clone(), Effect::new(Type::VocalRemover)));
+        assert_ne!(settings.effect(&name), settings.effects.get(&name));
+        settings.change(|s| s.rename_effect(&name, "Singing")).unwrap();
+        assert_eq!((settings.places("Singing"), settings.places(&name)), (vec![Line::Strip(6)], vec![]));
+        assert_eq!(settings.effect("Singing"), Some(&Effect::new(Type::VocalRemover)));
+        assert_eq!((settings.find_effect(" SINGING "), settings.find_effect("Sing")), (Some("Singing"), None));
+        settings.change(|s| s.remove_use(Line::Strip(6), Type::VocalRemover)).unwrap();
+        assert_eq!(settings.used(Line::Strip(6), Type::VocalRemover), None);
+        // The unsaved values stay out of the file.
+        let loaded = Settings::load(&folder.file()).unwrap();
+        assert_eq!(loaded.effects["Singing"], examples[4]);
+    }
+
+    #[test]
+    fn wrong_effects_are_named() {
+        let folder = Folder::new("wrong-effects");
+        let limiter = "[effects.Soft]\nkind = \"limiter\"\nlevel = -30\n";
+        let with = |more: &str| format!("{limiter}{more}");
+        let used = |place: &str, before: &str| with(&format!("[uses.{place}]\neffect = \"Soft\"\nbefore = {before}"));
+        // As in the contract.
+        fs::write(folder.file(), used("strip-1.limiter", "{ Limit = 12.0 }")).unwrap();
+        let settings = Settings::load(&folder.file()).unwrap();
+        assert_eq!(settings.before(Line::Strip(0), Type::Limiter), Some(Values::from([("Limit".into(), 12.)])));
+        for (text, entry) in [
+            (limiter.replace("Soft", "\" \""), "effects.\" \" needs a name"),
+            (limiter.replace("Soft", "\"Soft \""), "effects.\"Soft \" has spaces"),
+            (with(&limiter.replace("Soft", "sOFT")), "has the name of another one"),
+            (limiter.replace("limiter", "limitter"), "limitter"),
+            (limiter.replace("-30", "-41"), "level: -41"),
+            (used("strip-9.limiter", "{ Limit = 12.0 }"), "uses.strip-9"),
+            (used("strip-1.limitter", "{ Limit = 12.0 }"), "limitter"),
+            (used("strip-1.compressor", "{ Limit = 12.0 }"), "uses.strip-1.compressor: \"Soft\" is another kind"),
+            (used("bus-1.limiter", "{ Limit = 12.0 }"), "uses.bus-1.limiter: \"Soft\" cannot be used there"),
+            (used("strip-1.limiter", "{}"), "uses.strip-1.limiter: before: \"Limit\" is missing"),
+            (used("strip-1.limiter", "{ Limit = 12.0, Gain = 1 }"), "\"Gain\" is not known"),
+            (used("strip-1.limiter", "{ Limit = nan }"), "\"Limit\" is not a number"),
+            ("[returns.limiter]\nbus-1 = { amount = 3.0, before = 0.0 }".into(), "returns.limiter.bus-1"),
+            ("[returns.reverb]\nstrip-1 = { amount = 3.0, before = 0.0 }".into(), "returns.reverb.strip-1"),
+            (
+                "[returns.reverb]\nbus-1 = { amount = 3.0, before = 11.0 }".into(),
+                "returns.reverb.bus-1: amount and before",
+            ),
+            (
+                "[returns.reverb]\nbus-1 = { amount = nan, before = 0.0 }".into(),
+                "returns.reverb.bus-1: amount and before",
+            ),
+            (used("strip-1.limiter", "{ Limit = 1 }").replace("\"Soft\"", "\"Hard\""), "there is no effect \"Hard\""),
+        ] {
+            fs::write(folder.file(), &text).unwrap();
+            let error = Settings::load(&folder.file()).unwrap_err();
+            assert!(error.contains(entry) && error.contains("settings.toml"), "{text}\n{error}");
+        }
     }
 
     #[test]
