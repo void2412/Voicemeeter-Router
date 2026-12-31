@@ -13,7 +13,7 @@ Nothing here is a copy of Voicemeeter's or Windows' state, except "added", which
 ## Window
 
 ```text
-              ×, if the icon is added
+              ×, if the icon is added (and, since spec 005, `keep_in_tray` is on)
    ┌───────┐ ─────────────────────────► ┌────────┐ ◄── start with --hidden
    │ shown │                            │ hidden │
    └───────┘ ◄───────────────────────── └────────┘
@@ -21,7 +21,7 @@ Nothing here is a copy of Voicemeeter's or Windows' state, except "added", which
        │      "Exit" with unsaved changes,   │
        │      30 s without an icon           │
        ▼                                     ▼
-   "Exit"; × without an icon; a second start; signing out  ──►  ended
+   "Exit"; × otherwise; a second start; signing out  ──►  ended
 ```
 
 - Minimised counts as shown. A click on the icon opens a minimised window too.

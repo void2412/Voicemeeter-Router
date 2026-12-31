@@ -52,8 +52,8 @@ general words are defined in [spec 001](../001-mixer-page/spec.md) and apply her
 - Strips and buses can be put in an order of the user's own. This page uses the same order (FR-004).
 - Applications can already be put on a strip there, by a window and by dragging. The same applications, waiting
   routes and "Show here too" choices apply on both pages; there is one list, not two.
-- An application counts as playing where it is heard with a sound of its own. One that only records another
-  application there, as Discord does for its clips, gets no line for that (spec 001, FR-009b).
+- An application has a line to each strip it is connected to, also while it is silent or only records another
+  application there, as Discord does for its clips (spec 001, FR-009b; changed by the user on 2027-01-01).
 - The VAIO extension of Hardware In 1-5 is always kept on while the application is open (spec 001, FR-012a).
 - Sliders look and behave as on the Mixer page, with the moving bar that shows the sound, and items have the same
   icons. The bar was out of scope here before. Confirmed by the user on the same day.
@@ -334,7 +334,7 @@ the windows are the same as on the Mixer page and that both pages show the resul
   be dropped on Hardware In 1-5, and the page says why.
 - A hardware strip's virtual input is switched off in Voicemeeter while an application plays into it: the
   application switches it on again (spec 001, FR-012a).
-- An application plays on several strips by its own choice: it has a line to each strip where it is heard or that
+- An application plays on several strips by its own choice: it has a line to each strip it is connected to or that
   the user chose with "Show here too". Its one slider and mute act on all of them.
 - A strip gets a microphone through the ASIO device used by A1: it is shown like any other microphone.
 - The user moves A1 away from an ASIO device that also supplies microphones, or removes its line: the page warns,

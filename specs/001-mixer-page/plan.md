@@ -162,7 +162,7 @@ has logged out of Voicemeeter and saved its settings.
   found after a rename.
 - Renaming writes the Voicemeeter name first, waits until Voicemeeter reports it, then gives Windows the
   reported name. If Voicemeeter shortens a long name, both places still match.
-- The properties window says that programs may need their device selected again, and has a checkbox for keeping the
+- The properties window says that programs may need their device selected again, and has a switch for keeping the
   names in Windows the same. It applies to all strips and buses and is stored at once.
 - `Shell::keep_names_equal` compares both names once a second and renames in Windows what has differed in two
   comparisons in a row. This covers a rename in Voicemeeter, one in Windows, and the first seconds after the start.

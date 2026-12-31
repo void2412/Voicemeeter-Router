@@ -32,7 +32,7 @@ The user chose on 2026-12-30:
 | Can the application start with Windows? | Yes, as a tick in the menu, off at first, starting hidden (FR-012) |
 
 They added: "but these should be in the settings page later as well". So the settings window (item 4 of the to-do list) gets what ×
-does and "Start with Windows" when it is built. Until then × always hides.
+does and "Start with Windows" when it is built. Until then × always hides. Built since: [spec 005](../005-settings-window/spec.md).
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -151,7 +151,7 @@ The user ticks "Start with Windows" in the tray menu. From then on the applicati
 **Closing and exiting**
 
 - **FR-005**: Closing the window MUST hide it and keep the application running. This applies to ×, Alt+F4 and "Close window"
-  on the taskbar.
+  on the taskbar. Since [spec 005](../005-settings-window/spec.md), the user can choose that it ends the application instead.
 - **FR-006**: While hidden, the application MUST keep doing everything it does without the user's action: names, formats and
   the VAIO extension. It MUST NOT draw, or read levels that nothing shows.
 - **FR-007**: The first time the window is hidden, one notification MUST say that the application still runs in the tray and
@@ -178,7 +178,7 @@ The user ticks "Start with Windows" in the tray menu. From then on the applicati
 
 - Tray icons for microphones, their overlay and sounds (MicTray, items 2 and 5 of the to-do list).
 - Hotkeys (item 3).
-- The settings window (item 4), and with it a choice of what × does.
+- The settings window (item 4), and with it a choice of what × does. Built in [spec 005](../005-settings-window/spec.md).
 
 ## Success Criteria *(mandatory)*
 

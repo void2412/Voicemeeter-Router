@@ -9,6 +9,8 @@ Both are in `%APPDATA%\Voicemeeter Router\`.
 windows_rename = "ask"
 # Draw with the graphics card. Read at start.
 hardware_acceleration = true
+# Whether closing the window hides it in the tray. false: it ends the application.
+keep_in_tray = true
 # The notification that the application is still running in the tray was shown. Missing until then.
 tray_notice_shown = true
 

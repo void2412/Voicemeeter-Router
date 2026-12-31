@@ -182,6 +182,9 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
 - **Decision**: List the audio sessions of each playback device. An application belongs to the devices where it is heard
   with a sound of its own. While it is silent, it belongs to the device chosen for it, else to where it was heard last,
   else to where it has an active session, else to the default.
+- **Changed on 2027-01-01**: The user wants to see every session, as Voicemeeter's Windows Audio Map does, also those of Discord's
+  clips. An application is now listed at each device where it has one. What is heard still decides whether it has moved completely.
+- **Limit**: Which connections are from before a move is only known until this application closes. After that they are listed again.
 - **Rationale**: On the user's computer, Steam has a silent session on all 17 playback devices, and Discord has an active
   one wherever a game plays, because it records that game for its clips. Such a session looks like any other in
   Windows, but its peak is exactly that of the recorded game (measured: 0.055475872 for both, in every sample but the
@@ -192,6 +195,7 @@ Voicemeeter Potato 3.1.3.4, VAIO driver 3.5.2.0. Only reading was done there; no
 - **Decision**: An application whose sessions have a name that begins with its own has several streams, and stays at every
   device where it was heard. Without that, it jumped between their strips, because only the stream that played counted.
   Other names are no use: a video player uses the title of the video.
+- **Limit**: Steam is listed under every strip, as in the audio map. The user knows this; it is for later.
 - **Limit**: The name does not always tell the streams apart. On the user's computer, one application gives the same name
   to two streams on two devices (recorded on 2026-12-30), so both strips show the name of the application.
 - **Limit**: Windows chooses a device for a whole application, so its streams cannot be moved one by one.

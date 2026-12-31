@@ -1178,7 +1178,7 @@ mod tests {
     }
 
     #[test]
-    fn an_application_that_only_records_another_one_has_no_line_for_that() {
+    fn an_application_that_records_another_one_has_a_line_for_that_too() {
         let mut rig =
             Rig::new(&[("game.exe", "Strip(5)", true), ("talk.exe", "Strip(5)", true), ("talk.exe", "Strip(6)", true)]);
         rig.flow();
@@ -1191,7 +1191,7 @@ mod tests {
         for _ in 0..20 {
             rig.sources.hear(&[sound("game.exe", "Strip(5)"), sound("talk.exe", "Strip(5)")], rig.now);
         }
-        assert_eq!(lines(&rig.flow()), ["game → Virtual In 1", "talk → Virtual In 2"]);
+        assert_eq!(lines(&rig.flow()), ["game → Virtual In 1", "talk → Virtual In 1", "talk → Virtual In 2"]);
     }
 
     #[test]
