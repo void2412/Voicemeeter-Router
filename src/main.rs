@@ -21,6 +21,8 @@ mod properties;
 mod remote;
 mod settings;
 mod sources;
+mod startup;
+mod tray;
 
 use app::{Problem, Shell};
 use device_names::{DeviceNames, Windows};
@@ -31,6 +33,7 @@ use programs::Programs;
 use remote::{Dll, Remote};
 use settings::Settings;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +55,14 @@ fn main() {
         unsafe { std::env::set_var("VOICEMEETER_ROUTER_SOFTWARE_DRAWING", "1") };
     }
 
+    // With a problem in the settings there is nothing to keep running.
+    let tray = settings.is_ok().then(tray::Windows::start).and_then(|started| {
+        started.inspect_err(|e| log::error!("no tray icon, so closing the window ends the application: {e}")).ok()
+    });
+    let (tray, events) = tray.map(|(tray, events)| (Rc::new(tray), events)).unzip();
+    let icon = tray.clone();
+    let hidden = tray.is_some() && starts_hidden(std::env::args());
+
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         app::set_look(cx);
@@ -60,7 +71,7 @@ fn main() {
             quit_when_replaced(request, cx);
         }
 
-        let options = window_options(cx);
+        let options = WindowOptions { show: !hidden, ..window_options(cx) };
         match settings {
             Err(problem) => gpui_kit::open_window(options, cx, |window, cx| {
                 quit_with(window, cx);
@@ -77,15 +88,30 @@ fn main() {
                     .map(|windows| Arc::new(windows) as Arc<dyn Programs>)
                     .inspect_err(|e| log::error!("no notifications about programs that play sound: {e}"))
                     .ok();
-                gpui_kit::open_window(options, cx, |window, cx| {
+                gpui_kit::open_window(options, cx, move |window, cx| {
                     quit_with(window, cx);
-                    cx.new(|cx| Shell::new(remote, devices, programs, settings, window, cx))
+                    cx.new(|cx| {
+                        let mut shell = Shell::new(remote, devices, programs, settings, window, cx);
+                        if let Some((tray, events)) = icon.zip(events) {
+                            shell.use_tray(tray, hidden);
+                            Shell::follow_tray(events, window, cx);
+                        }
+                        shell
+                    })
                 })
                 .detach();
             }
         }
     });
+    if let Some(tray) = tray {
+        tray.remove();
+    }
     buffers::wait_until_done();
+}
+
+/// Windows starts it like that when the user signs in.
+fn starts_hidden(arguments: impl Iterator<Item = String>) -> bool {
+    arguments.skip(1).any(|argument| argument == startup::HIDDEN)
 }
 
 fn claim_instance() -> Result<CloseRequest, String> {
@@ -135,4 +161,16 @@ fn animations() -> bool {
     // SAFETY: Windows writes one BOOL for this question.
     let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, Default::default()) };
     read.is_err() || on.as_bool()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_argument_starts_it_hidden() {
+        let starts = |arguments: &[&str]| starts_hidden(arguments.iter().map(|argument| argument.to_string()));
+        assert!(starts(&["voicemeeter-router.exe", "--hidden"]));
+        assert!(!starts(&["voicemeeter-router.exe"]) && !starts(&["--hidden"]) && !starts(&["a.exe", "hidden"]));
+    }
 }

@@ -130,7 +130,7 @@ src/
 
 ### Unsaved changes
 
-- Leaving the page, choosing another kind or item, and closing the window ask "Save", "Discard" or "Cancel" if there is something
+- Leaving the page, choosing another kind or item, and "Exit" in the tray menu (closing the window, if there is no icon) ask "Save", "Discard" or "Cancel" if there is something
   unsaved. Discarding also brings the saved values back where the item is on; the window closes when they are confirmed, or after
   2 seconds.
 - Starting the application a second time closes the first one without a question, because the second one waits only 5 seconds for it.

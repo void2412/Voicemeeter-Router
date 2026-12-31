@@ -238,7 +238,8 @@ on the whole page.
 **Window and pages**
 
 - **FR-001**: The window MUST have a title bar with the application title and working minimise,
-  maximise and close controls, placed as in the sketch.
+  maximise and close controls, placed as in the sketch. Since [spec 004](../004-system-tray/spec.md), close hides the window in the tray;
+  "Exit" there ends the application.
 - **FR-002**: The sidebar MUST list Mixer, Audio Flow, Audio Map and Sound Fx in that order and mark
   the current page. Mixer MUST be the page shown at start.
 - **FR-003**: Mixer, Audio Flow and Sound Fx MUST be selectable. Audio Map MUST be visible but not selectable until
@@ -335,7 +336,8 @@ on the whole page.
   result as adding it there. The strip under the mouse MUST be marked. System sounds cannot be moved.
 - **FR-009i**: The slider of each application and microphone MUST show how loud it is with a moving bar, as the other sliders
   do. Windows measures this before the volume, so the bar goes from the left end (-60 dB) to the knob (0 dB).
-  A muted one shows none. Windows MUST be asked for it only while a strip is open and the window is not minimized.
+  A muted one shows none. Windows MUST be asked for it only while a strip is open and the window is neither
+  minimized nor hidden.
 - **FR-009j**: An application that has opened the devices of several strips by its own choice MUST be showable under each of
   them. The window for adding offers this ("Show here too") for a strip whose device it has opened. It MUST NOT move the
   application, MUST be saved, and each strip shows the volume it has there. It is not automatic, because Windows keeps

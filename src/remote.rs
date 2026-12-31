@@ -277,6 +277,7 @@ pub mod fake {
         pub texts: HashMap<String, String>,
         /// What each channel plays; silence if missing.
         pub levels: HashMap<(Stage, usize), f32>,
+        pub level_reads: usize,
         pub outputs: Vec<Output>,
         pub inputs: Vec<Output>,
         pub edition: i32,
@@ -344,6 +345,7 @@ pub mod fake {
                 numbers,
                 texts,
                 levels: HashMap::new(),
+                level_reads: 0,
                 outputs: Vec::new(),
                 inputs: Vec::new(),
                 edition: POTATO,
@@ -534,7 +536,9 @@ pub mod fake {
         }
 
         fn level(&self, stage: Stage, channel: usize) -> Result<f32, Code> {
-            Ok(self.state().levels.get(&(stage, channel)).copied().unwrap_or(0.0))
+            let mut s = self.state();
+            s.level_reads += 1;
+            Ok(s.levels.get(&(stage, channel)).copied().unwrap_or(0.0))
         }
 
         fn get_text(&self, parameter: &str) -> Result<String, Code> {

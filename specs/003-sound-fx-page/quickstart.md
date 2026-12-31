@@ -21,7 +21,7 @@ Build, run and log: see [the Mixer page](../001-mixer-page/quickstart.md). `carg
 | 7 | Switch each type on and off once, at the places named beside it | Only that part of Voicemeeter changes, and all of it comes back | SC-005, SC-009 |
 | 8 | Listen while switching a strong compressor and an equalizer with +12 dB on and off | The sound rises gradually; no jump, no crackling | SC-010 |
 | 9 | Change a value in Voicemeeter while an item is on | "Changed in Voicemeeter" within a second; nothing is written | SC-011 |
-| 10 | Edit an item that is on in two places. Drag a band, then cancel; again, then save | Heard at once in both; back after cancel; kept after save. The same after "Discard" while closing the window | SC-013 |
+| 10 | Edit an item that is on in two places. Drag a band, then cancel; again, then save | Heard at once in both; back after cancel; kept after save. The same after "Discard" with "Exit" in the tray menu | SC-013 |
 | 11 | Switch a Reverb on for a strip. Choose one bus | A warning while none is chosen; then it is heard on that bus only | US6 |
 | 12 | Switch a Delay on while all echoes are off in Voicemeeter's delay, then switch one on there | Silent, and the note beside the item says why; then it is heard | US6 |
 | 13 | Close Voicemeeter and open an Fx window. Start it again | Switches unavailable, with the reason; afterwards everything is as before, and nothing was written | FR-023 |

@@ -185,7 +185,7 @@ impl FxPage {
         })
     }
 
-    fn is_unsaved(&self, cx: &App) -> bool {
+    pub fn is_unsaved(&self, cx: &App) -> bool {
         let Some(editor) = &self.editor else { return false };
         let name = editor.name.read(cx).value();
         match &editor.task {
@@ -546,6 +546,12 @@ impl FxPage {
 
 #[cfg(test)]
 impl FxPage {
+    /// An item with a name that is not saved.
+    pub fn start_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Task::New, Effect::new(Type::Limiter), window, cx);
+        self.editor.as_ref().unwrap().name.update(cx, |name, cx| name.set_value("New", window, cx));
+    }
+
     pub fn preview(&mut self, kind: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.group = Group::ALL[kind];
         let settings = self.settings.read(cx);

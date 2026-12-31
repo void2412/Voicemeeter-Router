@@ -144,4 +144,4 @@ One item at a time on the page. Not stored.
 | Field | Rule |
 |---|---|
 | Name, values | A copy of the item, or neutral values for a new one |
-| Unsaved | They differ from the stored item. Then leaving the page, choosing another kind or item, or closing the window asks: "Save", "Discard" or "Cancel" |
+| Unsaved | They differ from the stored item. Then leaving the page, choosing another kind or item, or "Exit" in the tray menu asks: "Save", "Discard" or "Cancel" |

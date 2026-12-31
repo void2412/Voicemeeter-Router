@@ -7541,8 +7541,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "voicemeeter-router"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "log",
+ "raw-window-handle",
  "serde",
  "toml 1.2.3+spec-1.1.0",
  "windows 0.101.0",
