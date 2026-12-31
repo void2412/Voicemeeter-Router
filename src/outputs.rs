@@ -298,6 +298,12 @@ impl Outputs {
         if settings.applications.get(program).is_some_and(|saved| saved.also().any(|also| also == strip)) {
             return self.show_also(program, title, false, cx);
         }
+        // It would leave the strip where it belongs, and stay here.
+        let sources = applications.sources.read(cx);
+        if sources.is_open(program) && !sources.is_sent_to(program, strip) {
+            self.problem = Some(format!("Change it in the settings of {title}."));
+            return cx.notify();
+        }
         cx.notify();
         let saved = applications.settings.update(cx, |settings, cx| {
             cx.notify();

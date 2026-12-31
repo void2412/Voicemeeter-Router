@@ -114,6 +114,9 @@ pub struct Sources {
     writes: Vec<Write>,
     /// Programs that were sent to another device.
     moves: Vec<Move>,
+    /// When programs were sent away from devices. Windows keeps those connections until the program closes, so they do not
+    /// count while they are silent.
+    left: HashMap<(String, String), Instant>,
     /// `None` for a program without one.
     icons: HashMap<String, Option<Arc<Image>>>,
     /// Saved programs whose file is gone.
@@ -274,6 +277,11 @@ impl Sources {
         let changed = self.listing != listing;
         self.listing = listing;
         self.heard.retain(|program, _| self.listing.sessions.iter().any(|session| session.program == *program));
+        // One that still plays after the move, or again, is there by the program's own choice.
+        self.left.retain(|(program, device), at| {
+            let mut sessions = self.listing.sessions.iter().filter(|s| (&s.program, &s.device) == (program, device));
+            now < *at + MOVE || !sessions.any(|session| session.active)
+        });
         let mut asked = std::mem::take(&mut self.asked);
         asked.retain(|item, asked| self.reported(item) != Some(asked.volume) && now < asked.at + CONFIRM);
         self.asked = asked;
@@ -331,10 +339,18 @@ impl Sources {
         (is_only && !name.is_empty()).then_some(name)
     }
 
-    /// The devices of a program. An active connection alone says little, see `hear`, and Steam opens every device.
+    /// The devices of a program: each one it is connected to, as in Voicemeeter's audio map, also if it is silent or only
+    /// records another program there; and the one where it belongs.
+    // shortcut: a program that opens every device, as Steam does, is at all of them, leave out the silent ones if that is
+    // too much
     fn devices_of(&self, program: &str) -> BTreeSet<String> {
         let sessions = self.listing.sessions.iter().filter(|s| s.program == program && s.active);
         let active: BTreeSet<String> = sessions.map(|session| session.device.clone()).collect();
+        // Windows' own sounds have a connection to every device.
+        let is_old =
+            |device: &String| program == SYSTEM_SOUNDS || self.left.contains_key(&(program.to_owned(), device.clone()));
+        let connected = self.listing.sessions.iter().filter(|s| s.program == program);
+        let connected = connected.filter(|s| s.active || !is_old(&s.device)).map(|session| session.device.clone());
         let heard = self.heard_on(program);
         let chosen: BTreeSet<String> = self.listing.chosen.get(program).cloned().into_iter().collect();
         // One that names its streams has several, so one that plays says nothing about the others: it stays at each.
@@ -342,15 +358,19 @@ impl Sources {
         // closes or is moved, forget it earlier if programs give each stream a name of its own
         if self.listing.sessions.iter().any(|session| session.program == program && !session.stream.is_empty()) {
             let ever = self.heard.get(program).into_iter().flat_map(|heard| heard.keys().cloned());
-            let all: BTreeSet<String> = ever.chain(chosen.clone()).collect();
+            let all: BTreeSet<String> = ever.chain(chosen.clone()).chain(connected.clone()).collect();
             if !all.is_empty() {
                 return all;
             }
         }
         let playing: BTreeSet<String> = heard.intersection(&active).cloned().collect();
-        let default = [self.listing.default.clone()].into();
         // The best evidence first.
-        [playing, chosen, heard, active, default].into_iter().find(|devices| !devices.is_empty()).unwrap()
+        let belongs = [playing, chosen, heard].into_iter().find(|devices| !devices.is_empty());
+        let mut devices: BTreeSet<String> = belongs.into_iter().flatten().chain(connected).collect();
+        if devices.is_empty() {
+            devices.insert(self.listing.default.clone());
+        }
+        devices
     }
 
     /// The programs that have opened a device, with their titles.
@@ -542,6 +562,9 @@ impl Sources {
             let (program, title, device) = (program.to_owned(), title.clone(), device.clone());
             self.moves.push(Move { program, title, device, at: now + MOVE });
         }
+        let from = self.listing.chosen.get(program).unwrap_or(&self.listing.default).clone();
+        self.left.insert((program.into(), from), now);
+        self.left.remove(&(program.into(), device.as_ref().unwrap_or(&self.listing.default).clone()));
         let old = self.place(self.listing.chosen.get(program).map(String::as_str));
         let new = self.place(device.as_deref());
         self.writes.push(Write::Route { program: program.into(), title, device, old, new });
@@ -686,12 +709,13 @@ mod tests {
         sources
     }
 
+    /// As in Voicemeeter's audio map.
     #[test]
-    fn a_program_is_where_it_is_heard() {
+    fn a_program_is_at_every_device_it_is_connected_to() {
         let programs = FakePrograms::new(&[
             ("talk.exe", "7", true),
             ("talk.exe", "5", false),
-            ("store.exe", "5", false),
+            ("store.exe", "4", false),
             ("store.exe", "6", false),
         ]);
         let now = Instant::now();
@@ -705,40 +729,76 @@ mod tests {
             assert_eq!(sources.strips_of("talk.exe", &settings), talk);
             assert_eq!(sources.strips_of("store.exe", &settings), store);
         };
-        // One that only opens devices is on the default one. An active one that is silent is where it is active.
+        // Whether they play or not.
         read(&mut sources);
-        check(&sources, &[7], &[5]);
-        // Once it was heard, it stays there while it is silent.
-        assert!(!talks(&mut sources, "7", now));
+        check(&sources, &[5, 7], &[4, 6]);
         programs.change(|listing| listing.sessions[0].active = false);
         read(&mut sources);
-        check(&sources, &[7], &[5]);
-        // It plays on two, then on another one only.
-        programs.change(|listing| listing.sessions[..2].iter_mut().for_each(|s| s.active = true));
-        read(&mut sources);
-        assert!(talks(&mut sources, "5", now));
-        check(&sources, &[5, 7], &[5]);
-        programs.change(|listing| listing.sessions[0].active = false);
-        read(&mut sources);
-        check(&sources, &[5], &[5]);
-        // The choice in Windows counts while it is silent, but not against what is heard.
+        check(&sources, &[5, 7], &[4, 6]);
+        // Also where Windows sends it, until it plays elsewhere by its own choice.
         programs.change(|listing| {
-            listing.chosen = ["talk.exe", "store.exe"].map(|program| (program.into(), "6".into())).into();
+            listing.chosen = [("talk.exe", "3"), ("store.exe", "speakers")].map(|(p, d)| (p.into(), d.into())).into();
         });
         read(&mut sources);
-        check(&sources, &[5], &[6]);
-        programs.change(|listing| listing.sessions[1].active = false);
+        check(&sources, &[3, 5, 7], &[4, 6]);
+        programs.change(|listing| listing.sessions[0].active = true);
         read(&mut sources);
-        check(&sources, &[6], &[6]);
-        // On a device that belongs to no strip.
-        programs.change(|listing| listing.chosen.insert("store.exe".into(), "speakers".into()).map(drop).unwrap());
+        check(&sources, &[3, 5, 7], &[4, 6]);
+        assert!(talks(&mut sources, "7", now));
+        check(&sources, &[5, 7], &[4, 6]);
+        // Windows' own sounds are connected to every device.
+        (0..8).for_each(|strip| programs.open(SYSTEM_SOUNDS, &strip.to_string(), false));
         read(&mut sources);
-        check(&sources, &[6], &[]);
+        assert_eq!(sources.strips_of(SYSTEM_SOUNDS, &settings), [5]);
+        // It closes a connection.
+        programs.change(|listing| drop(listing.sessions.remove(1)));
+        read(&mut sources);
+        check(&sources, &[7], &[4, 6]);
     }
 
-    /// The game is recorded by talk.exe, which has a connection beside it.
+    /// Windows keeps the old connection until the program closes.
     #[test]
-    fn a_program_that_records_another_one_is_not_there() {
+    fn a_program_that_was_moved_is_no_longer_at_the_old_device() {
+        let start = Instant::now();
+        let settings = Settings::default();
+        for (to, new) in [(Some(6), 6), (None, 5)] {
+            let programs = FakePrograms::new(&[("talk.exe", "7", true), ("talk.exe", "2", false)]);
+            programs.change(|listing| {
+                listing.default = "5".into();
+                listing.chosen.insert("talk.exe".into(), "7".into());
+            });
+            let mut sources = with_strips();
+            let read = |sources: &mut Sources, active: [bool; 3], after: Duration| {
+                programs.change(|listing| listing.sessions.iter_mut().zip(active).for_each(|(s, on)| s.active = on));
+                sources.update(programs.list().unwrap(), start + after);
+                sources.strips_of("talk.exe", &settings)
+            };
+            let sorted = |mut strips: Vec<usize>| {
+                strips.sort();
+                strips
+            };
+            assert_eq!(read(&mut sources, [true, false, false], Duration::ZERO), [2, 7]);
+            assert!(sources.route("talk.exe", to, start));
+            programs.open("talk.exe", &new.to_string(), true);
+            programs.change(|listing| {
+                match to {
+                    Some(_) => listing.chosen.insert("talk.exe".into(), "6".into()),
+                    None => listing.chosen.remove("talk.exe"),
+                };
+            });
+            // The old one plays for a moment longer. The one it chose itself stays.
+            assert_eq!(read(&mut sources, [true, false, true], LEAVE), sorted(vec![2, 7, new]));
+            assert_eq!(read(&mut sources, [false, false, true], LEAVE * 2), sorted(vec![2, new]));
+            assert_eq!(read(&mut sources, [false; 3], MOVE * 2), sorted(vec![2, new]));
+            // It plays there again, so it does so by its own choice.
+            assert_eq!(read(&mut sources, [true, false, true], MOVE * 3), sorted(vec![2, 7, new]));
+            assert_eq!(read(&mut sources, [false; 3], MOVE * 4), sorted(vec![2, 7, new]));
+        }
+    }
+
+    /// The game is recorded by talk.exe, which has a connection beside it. It is listed there too, but not as heard there.
+    #[test]
+    fn a_program_that_records_another_one_is_listed_beside_it() {
         let programs = FakePrograms::new(&[("game.exe", "7", true), ("talk.exe", "7", true), ("talk.exe", "6", true)]);
         let now = Instant::now();
         let mut sources = with_strips();
@@ -746,7 +806,7 @@ mod tests {
         let strips = |sources: &Sources| ["game.exe", "talk.exe"].map(|p| sources.strips_of(p, &settings));
         sources.update(programs.list().unwrap(), now);
         talks(&mut sources, "6", now);
-        assert_eq!(strips(&sources), [vec![7], vec![6]]);
+        assert_eq!(strips(&sources), [vec![7], vec![6, 7]]);
         // At first the peaks differ, then they are the same. Another window of the game is heard as well.
         let record = |sources: &mut Sources, device: &str, at: Instant| {
             for i in 0..200 {
@@ -757,18 +817,23 @@ mod tests {
             }
         };
         record(&mut sources, "7", now);
-        assert_eq!(strips(&sources), [vec![7], vec![6]]);
+        assert_eq!(strips(&sources), [vec![7], vec![6, 7]]);
+        assert_eq!(sources.heard_on("talk.exe"), ["6".to_owned()].into());
         // The game goes to another strip, and the recording with it.
         programs.change(|listing| listing.sessions[..2].iter_mut().for_each(|s| s.device = "5".into()));
         sources.update(programs.list().unwrap(), now);
         record(&mut sources, "5", now);
-        assert_eq!(strips(&sources), [vec![5], vec![6]]);
-        // It really talks beside the game.
-        assert!(talks(&mut sources, "5", now));
         assert_eq!(strips(&sources), [vec![5], vec![5, 6]]);
-        // It was changed to strip 7 only, and goes on recording.
-        assert!(talks(&mut sources, "6", now + RECENT));
-        assert_eq!(strips(&sources), [vec![5], vec![6]]);
+        // It is silent where Windows sends it, and goes on recording.
+        programs.change(|listing| {
+            listing.chosen.insert("talk.exe".into(), "6".into());
+            listing.sessions.iter_mut().for_each(|s| s.active = s.device == "5");
+        });
+        sources.update(programs.list().unwrap(), now);
+        assert_eq!(strips(&sources), [vec![5], vec![5, 6]]);
+        // It really talks beside the game.
+        assert!(!talks(&mut sources, "5", now), "listed already");
+        assert_eq!(strips(&sources), [vec![5], vec![5, 6]]);
         // Even a recorded game that was never heard by itself is where it plays.
         let mut sources = with_strips();
         sources.update(programs.list().unwrap(), now);
@@ -800,9 +865,9 @@ mod tests {
         // Some programs give all their streams the same name.
         name(["talk reader"; 2]);
         play(&mut sources, None);
-        assert_eq!(strips(&sources), [1]);
+        assert_eq!(strips(&sources), [1, 3]);
         play(&mut sources, Some(1));
-        assert!(talks(&mut sources, "3", now));
+        assert!(!talks(&mut sources, "3", now), "listed already");
         assert_eq!(strips(&sources), [1, 3], "it does not leave the other strip");
         play(&mut sources, None);
         assert_eq!(strips(&sources), [1, 3], "nor this one when it is silent");
@@ -1281,10 +1346,18 @@ mod tests {
             ("alerts.exe", "Strip(1)", false),
             ("talk.exe", "Strip(5)", true),
         ]);
-        programs
-            .change(|listing| listing.chosen.insert("alerts.exe".into(), "Strip(3)".into()).map(drop).unwrap_or(()));
+        programs.change(|listing| drop(listing.chosen.insert("alerts.exe".into(), "Strip(1)".into())));
+        programs.stubborn.lock().unwrap().insert("alerts.exe".into());
         let rig = Rig::new(cx, "several", programs);
         [1, 3, 4].into_iter().for_each(|strip| rig.toggle(cx, strip));
+        assert_eq!((rig.shown(cx, 1), rig.shown(cx, 3)), (vec!["alerts".into()], vec!["alerts".into()]));
+        // Moved away from one of them, it keeps a silent connection there.
+        act(cx, rig.main, |w, cx| {
+            let from = w.find(("source-title", 100usize)).bounds().center();
+            w.drag(from, w.find(("name", 3usize)).bounds().center(), cx);
+        });
+        advance(cx, 300);
+        assert_eq!(rig.programs.take_writes(), ["alerts.exe → Strip(3)"]);
         assert_eq!((rig.shown(cx, 1), rig.shown(cx, 3)), (vec![], vec!["alerts".into()]));
         let window = rig.adding(cx, 1);
         // Offered only for a program that has opened the device of this strip.
@@ -1319,6 +1392,33 @@ mod tests {
         act(cx, window, |w, cx| w.click("application-alerts.exe", cx));
         assert_eq!((rig.shown(cx, 1), rig.shown(cx, 4)), (vec![], vec!["alerts".into()]));
         assert_eq!(rig.programs.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn a_program_is_not_removed_where_it_only_has_a_connection(cx: &mut TestAppContext) {
+        let programs = FakePrograms::new(&[
+            ("game.exe", "Strip(7)", true),
+            ("talk.exe", "Strip(6)", false),
+            ("talk.exe", "Strip(7)", true),
+        ]);
+        programs.change(|listing| {
+            listing.chosen =
+                [("game.exe", "Strip(7)"), ("talk.exe", "Strip(6)")].map(|(p, d)| (p.into(), d.into())).into();
+        });
+        let rig = Rig::new(cx, "connected", programs);
+        [6, 7].into_iter().for_each(|strip| rig.toggle(cx, strip));
+        assert_eq!((rig.shown(cx, 6), rig.shown(cx, 7)), (vec!["talk".into()], vec!["game".into(), "talk".into()]));
+        let window = rig.adding(cx, 7);
+        act(cx, window, |w, cx| w.click("application-talk.exe", cx));
+        advance(cx, 300);
+        assert_eq!(rig.programs.take_writes(), [""; 0], "it left the strip where it talks");
+        act(cx, window, |w, _| {
+            assert_eq!(w.find("problem").label(), Some("Change it in the settings of talk."));
+        });
+        // The game itself can go.
+        act(cx, window, |w, cx| w.click("application-game.exe", cx));
+        advance(cx, 300);
+        assert_eq!(rig.programs.take_writes(), ["game.exe → default"]);
     }
 
     #[gpui_kit::test]
@@ -1415,8 +1515,7 @@ mod live {
             for (item, _) in sounds.into_iter().filter(|(_, peak)| *peak > SOUND) {
                 *loud.entry(format!("{item:?}")).or_insert(0) += 1;
             }
-            let active = sources.listing.sessions.iter().filter(|s| s.active).map(|s| s.program.clone());
-            let programs: BTreeSet<String> = active.collect();
+            let programs: BTreeSet<String> = sources.listing.sessions.iter().map(|s| s.program.clone()).collect();
             let now: Vec<_> =
                 programs.iter().map(|p| (p.clone(), sources.heard_on(p), sources.devices_of(p))).collect();
             if now != shown {

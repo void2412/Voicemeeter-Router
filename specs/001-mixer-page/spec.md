@@ -239,7 +239,7 @@ on the whole page.
 
 - **FR-001**: The window MUST have a title bar with the application title and working minimise,
   maximise and close controls, placed as in the sketch. Since [spec 004](../004-system-tray/spec.md), close hides the window in the tray;
-  "Exit" there ends the application.
+  "Exit" there ends the application. Since [spec 005](../005-settings-window/spec.md), the user can choose that close ends it.
 - **FR-002**: The sidebar MUST list Mixer, Audio Flow, Audio Map and Sound Fx in that order and mark
   the current page. Mixer MUST be the page shown at start.
 - **FR-003**: Mixer, Audio Flow and Sound Fx MUST be selectable. Audio Map MUST be visible but not selectable until
@@ -313,11 +313,15 @@ on the whole page.
   closed when the page is opened, also when the user comes back from another page; which ones are open is not saved. A strip MUST slide open and closed within 0.2 seconds,
   together with its cells and the strips below, or change at once if animations are switched off in Windows.
 - **FR-009b**: An open strip MUST list its input device or ASIO inputs (Hardware In 1-5) and the applications that play into
-  its Windows device, without the user adding them. An application is listed where it is heard. While it is silent,
-  it is listed where Windows would play it: at the device chosen for it, where it played last, or at the default device.
+  its Windows device, without the user adding them. An application MUST be listed at every device it is connected
+  to, as in Voicemeeter's Windows Audio Map: also while it is silent, and where it only records another application, as Discord does for
+  its clips (user, 2027-01-01). It is also listed at the device chosen for it in Windows, until it is heard elsewhere. Windows keeps the
+  connection from before a move; the application MUST NOT stay listed for that unless it plays there again.
+  Windows' own sounds are connected to every device, so they are listed only where they play, or at the default device.
   An application that names its streams after itself ("Reader alerts" of "Reader") MUST stay listed at every device where
   it was heard and at the one chosen for it, whichever stream plays. A stream name used at one device only is shown there.
-  An application that only records another one there, as Discord does for its clips, MUST NOT be listed for that.
+  Removing an application from a strip to which Windows does not send it MUST change nothing and say that this is changed in the
+  application itself.
 - **FR-009c**: Each of them MUST have a mute button and a volume slider from 0 to 100%, which are the ones Windows has for the
   application or device. One without a volume in Windows, such as an ASIO input, MUST say so instead.
   So MUST a KS microphone, because KS passes by the volume in Windows. A double-click on an application's slider MUST set
@@ -340,8 +344,8 @@ on the whole page.
   minimized nor hidden.
 - **FR-009j**: An application that has opened the devices of several strips by its own choice MUST be showable under each of
   them. The window for adding offers this ("Show here too") for a strip whose device it has opened. It MUST NOT move the
-  application, MUST be saved, and each strip shows the volume it has there. It is not automatic, because Windows keeps
-  the connections from before a move, and they look the same.
+  application, MUST be saved, and each strip shows the volume it has there. Since FR-009b lists every connection, this is
+  only needed for one from before a move.
 - **FR-010**: Changes made outside the application MUST appear on the page within 1 second. A control the
   user is moving at that moment shows them once the user's own change has ended.
 - **FR-011**: If a change fails, the application MUST show an error and then show Voicemeeter's actual
