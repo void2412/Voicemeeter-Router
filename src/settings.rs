@@ -178,6 +178,8 @@ pub struct Settings {
     pub windows_rename: WindowsRename,
     /// Draw with the graphics card. Read once, at start.
     pub hardware_acceleration: bool,
+    /// Whether closing the window hides it. Otherwise it ends the application.
+    pub keep_in_tray: bool,
     /// Whether the user was told that the application goes on in the tray.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tray_notice_shown: bool,
@@ -219,6 +221,7 @@ impl Default for Settings {
         Self {
             windows_rename: WindowsRename::default(),
             hardware_acceleration: true,
+            keep_in_tray: true,
             tray_notice_shown: false,
             words: Words::default(),
             faders: Faders::default(),
@@ -554,6 +557,7 @@ mod tests {
                 s.words = Words { strip: "  Channel ".into(), bus: "  ".into() };
                 s.windows_rename = WindowsRename::VoicemeeterOnly;
                 s.hardware_acceleration = false;
+                s.keep_in_tray = false;
                 s.tray_notice_shown = true;
                 s.faders.strips[2] = -7.5;
                 s.faders.cells[7][3] = -28.100002;
@@ -679,6 +683,17 @@ mod tests {
         // The unsaved values stay out of the file.
         let loaded = Settings::load(&folder.file()).unwrap();
         assert_eq!(loaded.effects["Singing"], examples[4]);
+    }
+
+    #[test]
+    fn closing_hides_unless_the_file_says_otherwise() {
+        let folder = Folder::new("keep-in-tray");
+        for (text, keep) in [("hardware_acceleration = true", true), ("keep_in_tray = false", false)] {
+            fs::write(folder.file(), text).unwrap();
+            assert_eq!(Settings::load(&folder.file()).unwrap().keep_in_tray, keep);
+        }
+        fs::write(folder.file(), "keep_in_tray = \"no\"").unwrap();
+        assert!(Settings::load(&folder.file()).unwrap_err().contains("keep_in_tray"));
     }
 
     #[test]

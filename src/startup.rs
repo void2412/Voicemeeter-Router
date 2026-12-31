@@ -90,13 +90,23 @@ fn read(key: &HSTRING, kind: u32) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use windows::Win32::System::Registry::{REG_BINARY, REG_VALUE_TYPE, RegDeleteTreeW};
     use windows::core::PCWSTR;
 
     /// A key of its own instead of the one that Windows uses.
-    struct Key(String);
+    pub struct Key(String);
+
+    impl Key {
+        pub fn new(test: &str) -> Self {
+            Self(format!(r"Software\Voicemeeter Router test {} {test}", std::process::id()))
+        }
+
+        pub fn startup(&self) -> Startup {
+            Startup::at(&self.0, Path::new(r"C:\Some folder\voicemeeter-router.exe"))
+        }
+    }
 
     impl Drop for Key {
         fn drop(&mut self) {
@@ -122,9 +132,8 @@ mod tests {
 
     #[test]
     fn the_tick_shows_what_windows_does() {
-        let key = Key(format!(r"Software\Voicemeeter Router test {}", std::process::id()));
-        let program = Path::new(r"C:\Some folder\voicemeeter-router.exe");
-        let startup = Startup::at(&key.0, program);
+        let key = Key::new("tick");
+        let startup = key.startup();
         let command = r#""C:\Some folder\voicemeeter-router.exe" --hidden"#;
         assert!(!startup.is_on());
         assert_eq!(startup.switch(false), Ok(()), "off already");
@@ -170,5 +179,17 @@ mod tests {
                 unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("Other"), any, Some(&mut found), None, None) };
             assert_eq!((result, found), (ERROR_SUCCESS, kind));
         }
+    }
+
+    #[test]
+    fn a_refused_change_has_a_reason() {
+        let startup = refused();
+        assert!(!startup.switch(true).unwrap_err().is_empty());
+        assert!(!startup.is_on());
+    }
+
+    /// Windows allows no names of that length.
+    pub fn refused() -> Startup {
+        Startup::at(&format!(r"Software\{}", "x".repeat(300)), Path::new("a.exe"))
     }
 }

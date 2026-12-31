@@ -542,6 +542,7 @@ impl MixerPage {
                 .id(("heading-format", line.index()))
                 .role(Role::Label)
                 .aria_label(text.clone())
+                .aria_value(text.clone())
                 .test_support()
                 .truncate()
                 .child(text)

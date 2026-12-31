@@ -7,9 +7,9 @@ use crate::mixer::{Connection, Line, Mixer, is_name_accepted};
 use crate::settings::{SavedFormat, Settings, WindowsRename, Words};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, StyledExt as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -173,7 +173,7 @@ impl Properties {
             return self.finish(Err("Voicemeeter is not running.".into()), cx);
         }
         let device = self.device.clone().filter(|_| self.in_windows(cx));
-        // The checkbox was shown and left as it is.
+        // The switch was shown and left as it is.
         if device.is_some() && self.settings.read(cx).windows_rename == WindowsRename::Ask {
             self.set_in_windows(true, cx);
             if self.settings.read(cx).windows_rename == WindowsRename::Ask {
@@ -384,7 +384,7 @@ impl Render for Properties {
                     .child(text)
             }))
             .children(self.device.as_ref().map(|_| {
-                Checkbox::new("in-windows")
+                Switch::new("in-windows")
                     .label("Keep all names in Windows the same as in Voicemeeter")
                     .checked(self.in_windows(cx))
                     .on_change(cx.listener(|this, checked: &bool, _, cx| this.set_in_windows(*checked, cx)))

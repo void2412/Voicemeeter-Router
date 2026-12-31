@@ -58,7 +58,7 @@ A bus's device is **available** if its name is in Voicemeeter's list under any k
 names differ for a second, Windows gets the wanted one.
 
 **Writing to Windows**: only if the wanted and current names differ, only with `windows_rename` = `"both"`, and only
-while Voicemeeter is connected. `"ask"` becomes `"both"` when the user renames with the checkbox left on. Each
+while Voicemeeter is connected. `"ask"` becomes `"both"` when the user renames with the switch left on. Each
 combination of old and wanted name is tried once.
 
 ## Pending change

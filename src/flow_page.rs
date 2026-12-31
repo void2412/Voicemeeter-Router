@@ -635,6 +635,7 @@ impl FlowPage {
                     .id(("no-volume", index))
                     .role(Role::Label)
                     .aria_label(reason)
+                    .aria_value(reason)
                     .test_support()
                     .flex_1()
                     .min_w_0()

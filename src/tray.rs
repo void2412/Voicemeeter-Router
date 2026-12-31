@@ -29,6 +29,8 @@ pub const STILL_RUNNING: &str = "Voicemeeter Router is still running. Its icon i
 pub enum Event {
     Open,
     Exit,
+    /// Has changed "Start with Windows".
+    Startup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,7 +360,10 @@ impl Icon {
         match self.choose(x, y) {
             Ok(OPEN) => self.send(Event::Open),
             Ok(EXIT) => self.send(Event::Exit),
-            Ok(STARTUP) => self.switch_startup(),
+            Ok(STARTUP) => {
+                self.switch_startup();
+                self.send(Event::Startup);
+            }
             Ok(_) => (),
             Err(e) => log::error!("the menu of the tray icon cannot be opened: {e}"),
         }

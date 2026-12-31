@@ -20,6 +20,7 @@ mod programs;
 mod properties;
 mod remote;
 mod settings;
+mod settings_window;
 mod sources;
 mod startup;
 mod tray;

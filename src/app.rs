@@ -8,20 +8,20 @@ use crate::fx_page::FxPage;
 use crate::mixer::{Connection, Line, Mixer};
 use crate::mixer_page::{AddEffects, MixerPage};
 use crate::programs::Programs;
+use crate::properties;
 use crate::remote::{ConnectError, Remote};
 use crate::settings::{SavedFormat, Settings, WindowsRename};
+use crate::settings_window::{self, SettingsWindow};
 use crate::sources::{Sources, find_missing, read_icons};
 use crate::tray::{Event, Look, STILL_RUNNING, Tray};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollbarMode;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, Theme, ThemeMode, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, StyledExt as _, Theme, ThemeMode, TitleBar, WindowExt as _,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyView, AnyWindowHandle, App, Context, Entity, StyleRefinement, Window, div, px, rgb};
+use gpui_kit::{AnyView, AnyWindowHandle, App, Context, Entity, StyleRefinement, WeakEntity, Window, div, px, rgb};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -103,6 +103,9 @@ pub struct Shell {
     /// Shown as soon as the user can see it.
     warning: Option<String>,
     window: AnyWindowHandle,
+    settings_window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
+    /// While Windows is making it.
+    opening_settings: bool,
 }
 
 impl Shell {
@@ -246,6 +249,8 @@ impl Shell {
             unseen: None,
             warning,
             window: window.window_handle(),
+            settings_window: None,
+            opening_settings: false,
         }
     }
 
@@ -269,6 +274,7 @@ impl Shell {
                 let done = this.update_in(cx, |this, window, cx| match event {
                     Ok(Event::Open) => this.open(window, cx),
                     Ok(Event::Exit) => this.exit(window, cx),
+                    Ok(Event::Startup) => this.startup_changed(cx),
                     Err(_) => (),
                 });
                 if event.is_err() || done.is_err() {
@@ -279,10 +285,13 @@ impl Shell {
         .detach();
     }
 
-    /// Whether the window may be closed. With an icon in the tray, it is hidden instead.
+    /// Whether the window may be closed, which ends the application. It is hidden instead if the user wants that and there is
+    /// an icon in the tray.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(tray) = self.tray.clone().filter(|tray| tray.is_added()) else {
-            return self.fx_page.update(cx, |effects, cx| effects.may_close(window, cx));
+        let keep = self.settings.read(cx).keep_in_tray;
+        let Some(tray) = self.tray.clone().filter(|tray| keep && tray.is_added()) else {
+            log::info!("exit with ×");
+            return self.may_end(window, cx);
         };
         for other in cx.windows().into_iter().filter(|other| *other != self.window) {
             other.update(cx, |_, window, _| window.remove_window()).ok();
@@ -309,15 +318,56 @@ impl Shell {
         }
     }
 
-    /// Ends the application, after a question about unsaved changes if there are any.
     fn exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         log::info!("exit from the tray");
+        if self.may_end(window, cx) {
+            window.remove_window();
+        }
+    }
+
+    /// Whether the application may end now. If not, it ends by itself after a change that has begun, or after a question about
+    /// unsaved changes, which the user must be able to see.
+    fn may_end(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // An open question keeps the page from ending by itself.
         let asks = self.fx_page.read(cx).is_unsaved(cx) || window.has_active_dialog(cx);
-        if self.fx_page.update(cx, |effects, cx| effects.may_close(window, cx)) {
-            window.remove_window();
-        } else if asks {
-            self.open(window, cx);
+        let may = self.fx_page.update(cx, |effects, cx| effects.may_close(window, cx));
+        if asks && !may {
+            match self.tray {
+                Some(_) => self.open(window, cx),
+                None => window.activate_window(),
+            }
+        }
+        may
+    }
+
+    /// Opens the window, or brings it to the front if it is already open.
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        let to_front = |_: AnyView, window: &mut Window, _: &mut App| window.activate_window();
+        let is_open = self.settings_window.as_ref().is_some_and(|(window, _)| window.update(cx, to_front).is_ok());
+        if is_open || self.opening_settings {
+            return;
+        }
+        self.opening_settings = true;
+        let (settings, running) = (self.settings.clone(), self.accelerated);
+        let options = properties::window_options(settings_window::TITLE, px(340.), cx);
+        let window = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| SettingsWindow::new(settings, running, window, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            let opened = window.await.inspect_err(|e| log::error!("the settings window does not open: {e}"));
+            this.update(cx, |this, _| {
+                this.opening_settings = false;
+                this.settings_window = opened.ok().map(|(window, view)| (window, view.downgrade()));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The user has changed "Start with Windows" in the menu of the icon.
+    fn startup_changed(&self, cx: &mut Context<Self>) {
+        if let Some((_, view)) = &self.settings_window {
+            view.update(cx, |view, cx| view.read_startup(cx)).ok();
         }
     }
 
@@ -665,38 +715,6 @@ impl Shell {
     }
 }
 
-impl Shell {
-    /// Takes effect at the next start, because the drawing cannot be moved while windows are open.
-    fn acceleration(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let wanted = self.settings.read(cx).hardware_acceleration;
-        div()
-            .v_flex()
-            .gap_1()
-            .text_xs()
-            .child("Hardware acceleration")
-            .child(
-                Switch::new("hardware-acceleration")
-                    .small()
-                    .checked(wanted)
-                    .label(if wanted { "On" } else { "Off" })
-                    .accessibility_label("Hardware acceleration")
-                    .tooltip("Draw with the graphics card instead of the processor")
-                    .on_click(cx.listener(|this, on: &bool, window, cx| {
-                        let on = *on;
-                        let saved = this.settings.update(cx, |s, _| s.change(|s| s.hardware_acceleration = on));
-                        if let Err(e) = saved {
-                            log::error!("the settings cannot be saved: {e}");
-                            window.push_notification(Notification::error(e), cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .when(wanted != self.accelerated, |this| {
-                this.child(div().text_color(cx.theme().muted_foreground).child("Close and reopen the app to apply."))
-            })
-    }
-}
-
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let button = |name: &'static str| Button::new(name).ghost().w_full().justify_start().label(name);
@@ -743,7 +761,10 @@ impl Render for Shell {
                             .child(button("Audio Map").disabled(true))
                             .child(page("Sound Fx", Page::SoundFx))
                             .child(div().flex_1())
-                            .child(self.acceleration(cx)),
+                            .child(
+                                button(settings_window::TITLE)
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                            ),
                     )
                     .child(area),
             )
@@ -779,6 +800,7 @@ pub mod tests {
     use crate::programs::{Item, fake::Fake as FakePrograms};
     use crate::remote::fake::Fake;
     use crate::remote::{Kind, Output, Stage};
+    use crate::startup::tests::Key;
     use crate::tray::fake::Fake as FakeTray;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{TestAppContext, VisualTestContext, WindowVisibility, base::Root, size};
@@ -820,26 +842,6 @@ pub mod tests {
     pub fn shell(cx: &mut TestAppContext, window: AnyWindowHandle) -> Entity<Shell> {
         let root = window.downcast::<Root>().unwrap();
         root.read_with(cx, |root, _| root.view().clone().downcast().unwrap()).unwrap()
-    }
-
-    #[gpui_kit::test]
-    fn acceleration_is_saved_and_asks_for_a_restart(cx: &mut TestAppContext) {
-        let path = std::env::temp_dir().join(format!("vmr-acceleration-{}.toml", std::process::id()));
-        let settings = Settings::load(&path).unwrap();
-        let devices = Arc::new(FakeDevices::new(|_| String::new()));
-        let window = open_with(cx, Arc::new(Fake::potato()), devices, settings, 1500., 900.);
-        let shell = shell(cx, window);
-        for on in [false, true] {
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window.click("hardware-acceleration", cx);
-            })
-            .unwrap();
-            advance(cx, 20);
-            assert_eq!(Settings::load(&path).unwrap().hardware_acceleration, on);
-            assert!(shell.read_with(cx, |shell, _| shell.accelerated), "it must not change while running");
-        }
-        std::fs::remove_file(path).unwrap();
     }
 
     /// Presses `key` on a control after reaching it with the Tab key.
@@ -1292,6 +1294,91 @@ pub mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_settings_have_one_window(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "settings", false, |_| ());
+        app.leave_unsaved(cx);
+        app.act(cx, |shell, _, cx| shell.startup_changed(cx));
+        assert!(!app.finds(cx, "Hardware acceleration"));
+        app.act(cx, |shell, _, cx| {
+            shell.open_settings(cx);
+            shell.open_settings(cx);
+        });
+        advance(cx, 100);
+        app.click(cx, "Settings");
+        assert_eq!(cx.windows().len(), 2);
+        assert!(app.unsaved(cx) && app.act(cx, |shell, _, _| shell.shown == Page::SoundFx), "the page has changed");
+        let (window, view) = app.shell.read_with(cx, |shell, _| shell.settings_window.clone()).unwrap();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(window));
+
+        // The menu of the icon changes the same setting.
+        let key = Key::new("menu");
+        view.update(cx, |view, cx| view.use_list(key.startup(), cx)).unwrap();
+        for on in [true, false] {
+            key.startup().switch(on).unwrap();
+            app.act(cx, |shell, _, cx| shell.startup_changed(cx));
+            assert_eq!(view.read_with(cx, |view, _| view.startup()).unwrap(), on);
+        }
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Hardware acceleration", cx);
+        })
+        .unwrap();
+        advance(cx, 100);
+        assert!(!Settings::load(&app.path).unwrap().hardware_acceleration);
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+        assert_eq!(*app.devices.renames.lock().unwrap(), [""; 0]);
+
+        assert!(!app.close(cx));
+        assert_eq!(cx.windows(), [app.window], "it stays without the main window");
+        app.open(cx);
+        app.click(cx, "Settings");
+        assert_eq!(cx.windows().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn closing_does_what_the_user_chose(cx: &mut TestAppContext) {
+        for (icon, keep) in [(true, true), (true, false), (false, true), (false, false)] {
+            let app = WithTray::new(cx, "choice", false, |s| s.keep_in_tray = keep);
+            app.tray.added.set(icon);
+            app.tray.take();
+            let hides = icon && keep;
+            assert_eq!(app.close(cx), !hides, "icon {icon}, keep {keep}");
+            assert_eq!(app.tray.take(), if hides { vec!["hide", STILL] } else { vec![] });
+        }
+        // The next × follows a change.
+        let app = WithTray::new(cx, "next", false, |s| s.tray_notice_shown = true);
+        for keep in [true, false, true] {
+            app.act(cx, |shell, _, cx| {
+                shell.settings.update(cx, |settings, _| settings.change(|s| s.keep_in_tray = keep)).unwrap()
+            });
+            assert_eq!(app.close(cx), !keep);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn closing_for_good_asks_about_unsaved_changes(cx: &mut TestAppContext) {
+        for icon in [true, false] {
+            for (answer, ends) in [("save-changes", true), ("discard-changes", true), ("keep-editing", false)] {
+                let app = WithTray::new(cx, &format!("ask-{answer}"), false, |s| s.keep_in_tray = false);
+                app.tray.added.set(icon);
+                app.leave_unsaved(cx);
+                // Minimized, and closed from the taskbar.
+                app.see(cx, false);
+                app.tray.take();
+                assert!(!app.close(cx));
+                assert_eq!(app.tray.take(), ["show"], "{answer}: the question cannot be seen");
+                app.see(cx, true);
+                app.click(cx, answer);
+                advance(cx, 600);
+                assert_eq!(!cx.windows().contains(&app.window), ends, "{answer}");
+                if !ends {
+                    assert!(app.unsaved(cx));
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
     fn exit_ends_the_application(cx: &mut TestAppContext) {
         for hidden in [false, true] {
             let app = WithTray::new(cx, "exit", false, |_| ());
@@ -1330,18 +1417,31 @@ pub mod tests {
 
     #[gpui_kit::test]
     fn exit_finishes_a_change_that_has_begun(cx: &mut TestAppContext) {
+        for by_closing in [false, true] {
+            finishes_a_change(cx, by_closing);
+        }
+    }
+
+    fn finishes_a_change(cx: &mut TestAppContext, by_closing: bool) {
         let app = WithTray::new(cx, "finish", false, |s| {
             s.tray_notice_shown = true;
+            s.keep_in_tray = !by_closing;
             let loud = fx::Effect { values: vec![12., 12., 12.], ..fx::Effect::new(fx::Type::Tone) };
             s.effects.insert("Loud".into(), loud);
         });
-        assert!(!app.close(cx));
+        if !by_closing {
+            assert!(!app.close(cx));
+        }
         app.act(cx, |shell, _, cx| {
             shell.settings.update(cx, |settings, cx| {
                 shell.mixer.update(cx, |mixer, _| fx::switch_on(settings, mixer, Line::Strip(5), "Loud")).unwrap();
             })
         });
-        app.act(cx, |shell, window, cx| shell.exit(window, cx));
+        if by_closing {
+            assert!(!app.close(cx));
+        } else {
+            app.act(cx, |shell, window, cx| shell.exit(window, cx));
+        }
         assert!(cx.windows().contains(&app.window) && app.fake.number("Strip[5].EQGain1") < 12.);
         for _ in 0..50 {
             app.fake.tick(20);

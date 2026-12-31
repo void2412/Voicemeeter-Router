@@ -577,18 +577,25 @@ impl Editor {
 }
 
 /// A text that explains something. A screen reader reads it, and a test finds it by its words.
-fn words<T: Into<SharedString>>(text: T) -> impl ParentElement + Styled + IntoElement {
+/// Windows takes the name of a `Role::Label` from its value, and tests from its label.
+pub fn words<T: Into<SharedString>>(text: T) -> impl ParentElement + Styled + IntoElement {
     let text = text.into();
-    div().id(text.clone()).role(Role::Label).aria_label(text.clone()).test_support().child(text)
+    div()
+        .id(text.clone())
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .aria_value(text.clone())
+        .test_support()
+        .child(text)
 }
 
 /// The same, small and grey.
-fn note<T: Into<SharedString>>(text: T, cx: &App) -> impl IntoElement + use<T> {
+pub fn note<T: Into<SharedString>>(text: T, cx: &App) -> impl IntoElement + use<T> {
     words(text).text_xs().text_color(cx.theme().muted_foreground)
 }
 
 /// Text that a screen reader reads, and a test finds.
-fn status(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
+pub fn status(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
     div().id(id).role(Role::Status).aria_label(text.clone()).test_support().text_sm().text_color(color).child(text)
 }
 
@@ -693,10 +700,12 @@ impl FxPage {
                 .text_xs()
                 .child(place)
         });
+        let usable = SharedString::from(format!("Can be used on {}", effect.places().join(", ")));
         let tags = div()
             .id("fx-places")
             .role(Role::Label)
-            .aria_label(format!("Can be used on {}", effect.places().join(", ")))
+            .aria_label(usable.clone())
+            .aria_value(usable)
             .test_support()
             .h_flex()
             .gap_2()
