@@ -239,8 +239,8 @@ follow only what the application says until it is heard on one bus and not on an
   back are still stored.
 - The user edits an item that is not on anywhere, or creates a new one: nothing is heard, and the page says that switching
   it on with the Fx button of a strip or bus lets the user hear it while editing.
-- The user leaves the page or closes the application with unsaved changes: the user is asked whether to
-  save them.
+- The user leaves the page or ends the application with unsaved changes: the user is asked whether to
+  save them. Hiding the window in the tray with × loses nothing and does not ask ([spec 004](../004-system-tray/spec.md)).
 - The settings file was edited by hand and holds a duplicate name or a value out of range: the application
   names the wrong entry and does not guess a value.
 - The list is longer than the window: it scrolls, and the kind buttons and "Add" button stay visible.

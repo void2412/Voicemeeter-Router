@@ -178,6 +178,9 @@ pub struct Settings {
     pub windows_rename: WindowsRename,
     /// Draw with the graphics card. Read once, at start.
     pub hardware_acceleration: bool,
+    /// Whether the user was told that the application goes on in the tray.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tray_notice_shown: bool,
     pub words: Words,
     pub faders: Faders,
     order: Order,
@@ -216,6 +219,7 @@ impl Default for Settings {
         Self {
             windows_rename: WindowsRename::default(),
             hardware_acceleration: true,
+            tray_notice_shown: false,
             words: Words::default(),
             faders: Faders::default(),
             order: Order::default(),
@@ -550,6 +554,7 @@ mod tests {
                 s.words = Words { strip: "  Channel ".into(), bus: "  ".into() };
                 s.windows_rename = WindowsRename::VoicemeeterOnly;
                 s.hardware_acceleration = false;
+                s.tray_notice_shown = true;
                 s.faders.strips[2] = -7.5;
                 s.faders.cells[7][3] = -28.100002;
                 s.set_format(Line::Bus(0), SavedFormat { bits: 24, rate: 96000 });

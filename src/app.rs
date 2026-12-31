@@ -11,6 +11,7 @@ use crate::programs::Programs;
 use crate::remote::{ConnectError, Remote};
 use crate::settings::{SavedFormat, Settings, WindowsRename};
 use crate::sources::{Sources, find_missing, read_icons};
+use crate::tray::{Event, Look, STILL_RUNNING, Tray};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollbarMode;
@@ -20,10 +21,12 @@ use gpui_kit::component::{
     WindowExt as _,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, StyleRefinement, Window, div, px, rgb};
+use gpui_kit::{AnyView, AnyWindowHandle, App, Context, Entity, StyleRefinement, Window, div, px, rgb};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 pub const TITLE: &str = "Voicemeeter Router";
@@ -33,6 +36,20 @@ const SLOW: Duration = Duration::from_millis(50);
 const SETTLE: Duration = Duration::from_millis(200);
 /// A name or format must stay the same for this long before the one in Windows is replaced.
 const SYNC: Duration = Duration::from_secs(1);
+/// So long the application stays hidden although its icon is missing, as while the taskbar restarts.
+const UNSEEN: Duration = Duration::from_secs(30);
+
+/// The warning that Voicemeeter's buffers are not the saved ones. It has to be restarted for that, so that is left to the user.
+fn other_buffers(devices: &dyn DeviceNames, settings: &Settings) -> Option<String> {
+    let others = (0..8).filter_map(|vaio| {
+        let (saved, now) = (settings.buffer(vaio)?, devices.buffer(vaio).ok()?);
+        let strip = &settings.words.strip;
+        (saved != now).then(|| format!("{strip} {}: {now} samples, but {saved} are saved here.", vaio + 1))
+    });
+    let others: Vec<_> = others.collect();
+    let others = (!others.is_empty()).then(|| others.join("\n"))?;
+    Some(format!("Voicemeeter uses other VAIO buffers:\n{others}\nRight-click the name to change that."))
+}
 
 /// Dark, with the greys and the red of Wave Link's mixer.
 pub fn set_look(cx: &mut App) {
@@ -75,6 +92,17 @@ pub struct Shell {
     pub visible: bool,
     /// Whether this run draws with the graphics card.
     accelerated: bool,
+    /// `None` if there is no icon; then closing the window ends the application.
+    tray: Option<Rc<dyn Tray>>,
+    /// What the icon shows.
+    look: Option<Look>,
+    /// Only in the tray. `visible` is also false while minimized or on another virtual desktop.
+    hidden: bool,
+    /// Since when it is hidden without an icon.
+    unseen: Option<Instant>,
+    /// Shown as soon as the user can see it.
+    warning: Option<String>,
+    window: AnyWindowHandle,
 }
 
 impl Shell {
@@ -119,8 +147,8 @@ impl Shell {
         })
         .detach();
 
+        let warning = devices.as_ref().and_then(|devices| other_buffers(&**devices, settings.read(cx)));
         if let Some(devices) = devices.clone() {
-            Self::tell_other_buffers(&*devices, &settings, window, cx);
             let names = devices.clone();
             Self::keep(window, cx, Self::outdated_names, move |(device, name): &(VirtualDevice, String)| {
                 let reason = device_names::rename(&*names, device, name).err()?;
@@ -193,9 +221,9 @@ impl Shell {
             window.activate_window();
         })
         .detach();
-        let effects = fx_page.downgrade();
+        let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            effects.update(cx, |page, cx| page.may_close(window, cx)).unwrap_or(true)
+            shell.update(cx, |shell, cx| shell.may_close(window, cx)).unwrap_or(true)
         });
         let accelerated = settings.read(cx).hardware_acceleration;
         Self {
@@ -212,6 +240,113 @@ impl Shell {
             devices: Vec::new(),
             visible: window.is_visible(),
             accelerated,
+            tray: None,
+            look: None,
+            hidden: false,
+            unseen: None,
+            warning,
+            window: window.window_handle(),
+        }
+    }
+
+    /// `hidden`: the window was made without showing it.
+    pub fn use_tray(&mut self, tray: Rc<dyn Tray>, hidden: bool) {
+        self.tray = Some(tray);
+        self.hidden = hidden;
+        if hidden {
+            log::info!("started hidden");
+        }
+    }
+
+    /// Does what the user wants from the icon.
+    pub fn follow_tray(events: Receiver<Event>, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut events = events;
+            loop {
+                let next = cx.background_executor().spawn(async move { (events.recv(), events) });
+                let (event, same) = next.await;
+                events = same;
+                let done = this.update_in(cx, |this, window, cx| match event {
+                    Ok(Event::Open) => this.open(window, cx),
+                    Ok(Event::Exit) => this.exit(window, cx),
+                    Err(_) => (),
+                });
+                if event.is_err() || done.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Whether the window may be closed. With an icon in the tray, it is hidden instead.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(tray) = self.tray.clone().filter(|tray| tray.is_added()) else {
+            return self.fx_page.update(cx, |effects, cx| effects.may_close(window, cx));
+        };
+        for other in cx.windows().into_iter().filter(|other| *other != self.window) {
+            other.update(cx, |_, window, _| window.remove_window()).ok();
+        }
+        tray.hide(window, cx);
+        self.hidden = true;
+        log::info!("hidden in the tray");
+        if !self.settings.read(cx).tray_notice_shown {
+            tray.notify(STILL_RUNNING);
+            let saved = self.settings.update(cx, |settings, _| settings.change(|s| s.tray_notice_shown = true));
+            if let Err(e) = saved {
+                log::error!("the settings cannot be saved: {e}");
+            }
+        }
+        false
+    }
+
+    /// Brings the window to the front, wherever it is.
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tray) = &self.tray else { return };
+        tray.show(window, cx);
+        if std::mem::take(&mut self.hidden) {
+            log::info!("opened from the tray");
+        }
+    }
+
+    /// Ends the application, after a question about unsaved changes if there are any.
+    fn exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        log::info!("exit from the tray");
+        // An open question keeps the page from ending by itself.
+        let asks = self.fx_page.read(cx).is_unsaved(cx) || window.has_active_dialog(cx);
+        if self.fx_page.update(cx, |effects, cx| effects.may_close(window, cx)) {
+            window.remove_window();
+        } else if asks {
+            self.open(window, cx);
+        }
+    }
+
+    /// Keeps the icon right, and the window reachable.
+    fn step_tray(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if !self.hidden
+            && let Some(text) = self.warning.take()
+        {
+            let warn = |_: AnyView, window: &mut Window, cx: &mut App| {
+                window.push_notification(Notification::warning(text), cx)
+            };
+            self.window.update(cx, warn).ok();
+        }
+        let Some(tray) = &self.tray else { return };
+        let look = Look::of(self.mixer.read(cx).connection());
+        if self.look.replace(look) != Some(look) {
+            tray.set_look(look);
+        }
+        if !self.hidden || tray.is_added() {
+            self.unseen = None;
+        } else if now - *self.unseen.get_or_insert(now) >= UNSEEN {
+            log::warn!("no tray icon for {} seconds, so the window opens", UNSEEN.as_secs());
+            let (window, shell) = (self.window, cx.entity());
+            cx.defer(move |cx| {
+                let open = |_: AnyView, window: &mut Window, cx: &mut App| {
+                    shell.update(cx, |shell, cx| shell.open(window, cx));
+                };
+                window.update(cx, open).ok();
+            });
         }
     }
 
@@ -415,33 +550,6 @@ impl Shell {
         .detach();
     }
 
-    /// Voicemeeter has to be restarted for a buffer, so that is left to the user.
-    fn tell_other_buffers(
-        devices: &dyn DeviceNames,
-        settings: &Entity<Settings>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let settings = settings.read(cx);
-        let others = (0..8).filter_map(|vaio| {
-            let (saved, now) = (settings.buffer(vaio)?, devices.buffer(vaio).ok()?);
-            let strip = &settings.words.strip;
-            (saved != now).then(|| format!("{strip} {}: {now} samples, but {saved} are saved here.", vaio + 1))
-        });
-        let others: Vec<_> = others.collect();
-        if others.is_empty() {
-            return;
-        }
-        let text = format!(
-            "Voicemeeter uses other VAIO buffers:\n{}\nRight-click the name to change that.",
-            others.join("\n")
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            this.update_in(cx, |_, window, cx| window.push_notification(Notification::warning(text), cx)).ok();
-        })
-        .detach();
-    }
-
     /// The devices whose name in Windows is not the one in Voicemeeter, with the name they should have.
     fn outdated_names(&self, cx: &App) -> Vec<(VirtualDevice, String)> {
         let mixer = self.mixer.read(cx);
@@ -526,6 +634,7 @@ impl Shell {
         {
             log::error!("the positions of the faders cannot be saved: {e}");
         }
+        self.step_tray(now, cx);
     }
 }
 
@@ -670,8 +779,9 @@ pub mod tests {
     use crate::programs::{Item, fake::Fake as FakePrograms};
     use crate::remote::fake::Fake;
     use crate::remote::{Kind, Output, Stage};
+    use crate::tray::fake::Fake as FakeTray;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, TestAppContext, base::Root, size};
+    use gpui_kit::{TestAppContext, VisualTestContext, WindowVisibility, base::Root, size};
 
     /// Opens the whole application on a fake Voicemeeter and lets it read once.
     pub fn open(cx: &mut TestAppContext, remote: Arc<Fake>, width: f32, height: f32) -> AnyWindowHandle {
@@ -952,6 +1062,332 @@ pub mod tests {
         devices.changed().store(true, Ordering::Release);
         advance(cx, 300);
         assert!(!available(cx));
+    }
+
+    /// The application with an icon in the tray and a settings file of its own.
+    struct WithTray {
+        window: AnyWindowHandle,
+        shell: Entity<Shell>,
+        tray: Rc<FakeTray>,
+        fake: Arc<Fake>,
+        devices: Arc<FakeDevices>,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for WithTray {
+        fn drop(&mut self) {
+            _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    impl WithTray {
+        fn new(cx: &mut TestAppContext, name: &str, hidden: bool, change: impl FnOnce(&mut Settings)) -> Self {
+            let path = std::env::temp_dir().join(format!("vmr-tray-{name}-{}.toml", std::process::id()));
+            _ = std::fs::remove_file(&path);
+            let mut settings = Settings::load(&path).unwrap();
+            settings.change(change).unwrap();
+            let (fake, tray) = (Arc::new(Fake::potato()), Rc::new(FakeTray::new()));
+            let devices = Arc::new(FakeDevices::new(original_name));
+            devices.buffers.lock().unwrap()[5] = 6144;
+            cx.update(gpui_kit::init);
+            let (remote, names, icon) = (fake.clone(), devices.clone(), tray.clone());
+            let window = cx.open_window(size(px(1500.), px(900.)), |window, cx| {
+                let shell = cx.new(|cx| {
+                    let mut shell = Shell::new(Ok(remote), Some(names), None, settings, window, cx);
+                    shell.use_tray(icon, hidden);
+                    shell
+                });
+                Root::new(shell, window, cx)
+            });
+            let (window, shell) = (window.into(), shell(cx, window.into()));
+            let this = Self { window, shell, tray, fake, devices, path };
+            if hidden {
+                this.see(cx, false);
+            }
+            advance(cx, 300);
+            this
+        }
+
+        /// What Windows reports after hiding and showing.
+        fn see(&self, cx: &mut TestAppContext, visible: bool) {
+            let visibility = if visible { WindowVisibility::Visible } else { WindowVisibility::Hidden };
+            VisualTestContext::from_window(self.window, cx).simulate_visibility_change(visibility);
+            cx.run_until_parked();
+        }
+
+        /// The window's ×. Returns whether the window is gone.
+        fn close(&self, cx: &mut TestAppContext) -> bool {
+            let gone = VisualTestContext::from_window(self.window, cx).simulate_close();
+            advance(cx, 40);
+            if !gone && self.tray.added.get() {
+                self.see(cx, false);
+            }
+            gone
+        }
+
+        fn act<R>(
+            &self,
+            cx: &mut TestAppContext,
+            act: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> R,
+        ) -> R {
+            let result = cx
+                .update_window(self.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    self.shell.update(cx, |shell, cx| act(shell, window, cx))
+                })
+                .unwrap();
+            self.fake.tick(20);
+            advance(cx, 20);
+            result
+        }
+
+        fn open(&self, cx: &mut TestAppContext) {
+            self.act(cx, |shell, window, cx| shell.open(window, cx));
+            self.see(cx, true);
+        }
+
+        fn click(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) {
+            cx.update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+            advance(cx, 300);
+        }
+
+        fn finds(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) -> bool {
+            cx.update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(id).is_some()
+            })
+            .unwrap()
+        }
+
+        /// A new item on the Sound Fx page that is not saved.
+        fn leave_unsaved(&self, cx: &mut TestAppContext) {
+            self.click(cx, "Sound Fx");
+            self.act(cx, |shell, window, cx| shell.fx_page.update(cx, |page, cx| page.start_new(window, cx)));
+            advance(cx, 100);
+            assert!(self.unsaved(cx));
+        }
+
+        fn unsaved(&self, cx: &mut TestAppContext) -> bool {
+            self.act(cx, |shell, _, cx| shell.fx_page.read(cx).is_unsaved(cx))
+        }
+    }
+
+    const STILL: &str = crate::tray::STILL_RUNNING;
+
+    #[gpui_kit::test]
+    fn the_icon_brings_the_window_to_the_front(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "open", false, |s| s.tray_notice_shown = true);
+        app.click(cx, "Audio Flow");
+        app.tray.take();
+        // Behind others or in front, then minimized, then hidden. The page stays.
+        app.open(cx);
+        app.open(cx);
+        app.see(cx, false);
+        app.open(cx);
+        assert_eq!(app.tray.take(), ["show"; 3]);
+        assert!(!app.close(cx));
+        app.open(cx);
+        assert_eq!(app.tray.take(), ["hide", "show"]);
+        assert!(app.finds(cx, ("flow-section", 0usize)));
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn closing_hides_the_window_if_there_is_an_icon(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "hide", false, |_| ());
+        app.tray.take();
+        app.act(cx, |shell, _, cx| shell.page.update(cx, |page, cx| page.open_properties(Line::Strip(6), cx)));
+        advance(cx, 100);
+        assert_eq!(cx.windows().len(), 2);
+        assert!(!app.close(cx));
+        assert_eq!(cx.windows(), [app.window], "small windows close");
+        assert_eq!(app.tray.take(), ["hide", STILL]);
+        assert!(Settings::load(&app.path).unwrap().tray_notice_shown);
+        for _ in 0..20 {
+            app.open(cx);
+            assert!(!app.close(cx));
+        }
+        assert_eq!(app.tray.take(), ["show", "hide"].repeat(20), "the notification comes once");
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+        assert_eq!(*app.devices.renames.lock().unwrap(), [""; 0]);
+
+        app.open(cx);
+        app.tray.added.set(false);
+        assert!(app.close(cx), "it would run without a window and an icon");
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_changes_survive_hiding(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "unsaved", false, |_| ());
+        app.leave_unsaved(cx);
+        assert!(!app.close(cx));
+        assert!(!app.finds(cx, "save-changes"), "asked although nothing is lost");
+        app.open(cx);
+        assert!(app.unsaved(cx));
+    }
+
+    #[gpui_kit::test]
+    fn work_goes_on_while_hidden(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "work", false, |s| {
+            s.windows_rename = WindowsRename::Both;
+            s.set_format(Line::Strip(5), SavedFormat { bits: 16, rate: 44100 });
+        });
+        advance(cx, 3000);
+        app.devices.renames.lock().unwrap().clear();
+        app.devices.format_changes.lock().unwrap().clear();
+        assert!(!app.close(cx));
+        let reads = app.fake.state().level_reads;
+        app.fake.put_text("Strip[6].Label", "Game");
+        let other = app.devices.formats("Strip(5)").unwrap().available[1];
+        app.devices.set_format("Strip(5)", &other).unwrap();
+        advance(cx, 3000);
+        assert_eq!(*app.devices.renames.lock().unwrap(), ["Strip(6)=Game"]);
+        assert_eq!(
+            app.devices.format_changes.lock().unwrap().last().unwrap(),
+            "Strip(5)=2 channels, 16 bit, 44100 Hz (CD Quality)"
+        );
+        assert_eq!(app.fake.state().level_reads, reads, "levels are read although nobody sees them");
+        // Lost and found again.
+        app.fake.state().online = false;
+        advance(cx, 100);
+        app.open(cx);
+        assert!(app.finds(cx, "message"));
+        assert!(!app.close(cx));
+        app.fake.state().online = true;
+        advance(cx, 100);
+        app.open(cx);
+        assert!(app.finds(cx, ("cell", 0usize)));
+        advance(cx, 100);
+        assert!(app.fake.state().level_reads > reads);
+    }
+
+    #[gpui_kit::test]
+    fn it_never_stays_without_window_and_icon(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "unseen", false, |s| s.tray_notice_shown = true);
+        app.tray.take();
+        // Minimized is not hidden: the taskbar button is there.
+        app.tray.added.set(false);
+        app.see(cx, false);
+        advance(cx, 40_000);
+        assert_eq!(app.tray.take(), [""; 0]);
+        app.tray.added.set(true);
+        app.open(cx);
+        assert!(!app.close(cx));
+        app.tray.take();
+        // Shorter, as while the taskbar restarts.
+        for _ in 0..3 {
+            app.tray.added.set(false);
+            advance(cx, 20_000);
+            app.tray.added.set(true);
+            advance(cx, 40);
+        }
+        assert_eq!(app.tray.take(), [""; 0]);
+        app.tray.added.set(false);
+        advance(cx, 31_000);
+        assert_eq!(app.tray.take(), ["show"]);
+    }
+
+    #[gpui_kit::test]
+    fn exit_ends_the_application(cx: &mut TestAppContext) {
+        for hidden in [false, true] {
+            let app = WithTray::new(cx, "exit", false, |_| ());
+            if hidden {
+                app.close(cx);
+            }
+            app.tray.take();
+            app.act(cx, |shell, window, cx| shell.exit(window, cx));
+            advance(cx, 40);
+            assert!(!cx.windows().contains(&app.window));
+            assert_eq!(app.tray.take(), [""; 0], "the window appears");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn exit_asks_about_unsaved_changes(cx: &mut TestAppContext) {
+        for (answer, ends) in [("save-changes", true), ("discard-changes", true), ("keep-editing", false)] {
+            let app = WithTray::new(cx, answer, false, |s| s.tray_notice_shown = true);
+            app.leave_unsaved(cx);
+            assert!(!app.close(cx));
+            app.tray.take();
+            for _ in 0..2 {
+                app.act(cx, |shell, window, cx| shell.exit(window, cx));
+            }
+            assert!(app.tray.take().contains(&"show".into()), "{answer}: the question cannot be seen");
+            app.see(cx, true);
+            app.click(cx, answer);
+            advance(cx, 600);
+            assert_eq!(!cx.windows().contains(&app.window), ends, "{answer}");
+            if !ends {
+                assert!(!app.finds(cx, answer), "asked twice");
+                assert!(app.unsaved(cx) && !app.close(cx));
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn exit_finishes_a_change_that_has_begun(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "finish", false, |s| {
+            s.tray_notice_shown = true;
+            let loud = fx::Effect { values: vec![12., 12., 12.], ..fx::Effect::new(fx::Type::Tone) };
+            s.effects.insert("Loud".into(), loud);
+        });
+        assert!(!app.close(cx));
+        app.act(cx, |shell, _, cx| {
+            shell.settings.update(cx, |settings, cx| {
+                shell.mixer.update(cx, |mixer, _| fx::switch_on(settings, mixer, Line::Strip(5), "Loud")).unwrap();
+            })
+        });
+        app.act(cx, |shell, window, cx| shell.exit(window, cx));
+        assert!(cx.windows().contains(&app.window) && app.fake.number("Strip[5].EQGain1") < 12.);
+        for _ in 0..50 {
+            app.fake.tick(20);
+            advance(cx, 20);
+        }
+        assert!(!cx.windows().contains(&app.window));
+        assert_eq!(app.fake.number("Strip[5].EQGain1"), 12.);
+        assert!(!app.tray.take().contains(&"show".into()));
+    }
+
+    #[gpui_kit::test]
+    fn the_icon_shows_the_connection(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "look", false, |s| s.tray_notice_shown = true);
+        assert_eq!(app.tray.take(), ["Connected"], "told once, right after the start");
+        assert!(!app.close(cx));
+        app.tray.take();
+        app.fake.state().online = false;
+        advance(cx, 2000);
+        assert_eq!(app.tray.take(), ["NotRunning"]);
+        app.fake.state().online = true;
+        advance(cx, 2000);
+        assert_eq!(app.tray.take(), ["Connected"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_hidden_start_shows_nothing_until_it_is_opened(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "start", true, |s| s.set_buffer(5, 3072));
+        let warnings = |cx: &mut TestAppContext| {
+            cx.update_window(app.window, |_, window, cx| window.notifications(cx).len()).unwrap()
+        };
+        app.fake.state().online = false;
+        advance(cx, 40_000);
+        app.fake.state().online = true;
+        advance(cx, 100);
+        assert_eq!(app.tray.take(), ["Connected", "NotRunning", "Connected"]);
+        assert_eq!((warnings(cx), app.fake.state().level_reads), (0, 0));
+        app.open(cx);
+        advance(cx, 40);
+        assert_eq!(warnings(cx), 1);
+        assert!(app.finds(cx, ("cell", 0usize)));
+        assert_eq!(app.tray.take(), ["show"]);
+        assert!(!app.close(cx));
+        advance(cx, 10_000);
+        app.open(cx);
+        advance(cx, 40);
+        assert_eq!(warnings(cx), 0, "warned twice");
     }
 
     /// To judge the look without touching Voicemeeter:
