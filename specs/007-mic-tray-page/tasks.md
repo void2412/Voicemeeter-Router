@@ -63,7 +63,7 @@ Voicemeeter.
 - [X] T016 [US1] Turn the grid in `src/hotkeys_page.rs` into a function that does not know hotkeys. Its tests stay unchanged and pass (depends on T015)
 - [X] T017 [US1] REVIEWER FIRST: Write tests in a new `src/mic_window.rs`, named in `src/main.rs`, and in `src/app.rs`: "Add mic tray" and "Edit" open the window; "Edit" on another one shows that one in the same window; links are added and taken away with the grid and work at once; the heading with its names, state, "Mute" and "Unmute", which carry the stamp they were drawn with and do nothing after a change of the links or a lost connection; the note about cells; the window closes when its mic tray is deleted and when the main window is hidden (depends on T016)
 - [X] T018 [US1] Write the window in `src/mic_window.rs` with heading and links, and open it from `src/app.rs` as the settings window is opened (depends on T017)
-- [ ] T019 [US1] ASK FIRST: agree on the strips and the cell, write down their state, and go through steps 1 to 7 and 14 of `specs/007-mic-tray-page/quickstart.md` and steps 1, 2 and 13 of `specs/004-system-tray/quickstart.md` with the user. Note the messages and count the clicks in the log. If Windows reports them differently from `research.md` 7, correct that and T010 first. Give the strips and the cell their state back. Write the outcome into a part "Results" of `quickstart.md` (depends on T018)
+- [X] T019 [US1] ASK FIRST: agree on the strips and the cell, write down their state, and go through steps 1 to 7 and 14 of `specs/007-mic-tray-page/quickstart.md` and steps 1, 2 and 13 of `specs/004-system-tray/quickstart.md` with the user. Note the messages and count the clicks in the log. If Windows reports them differently from `research.md` 7, correct that and T010 first. Give the strips and the cell their state back. Write the outcome into a part "Results" of `quickstart.md` (depends on T018). Done on 2027-01-02; what was put off is in `docs/todo.md`
 
 **Checkpoint**: Icons that show and change the mute. This can be used already.
 
@@ -130,7 +130,7 @@ change, and the new size in its tray menu.
 - [X] T037 [US5] Write the reading of pictures in `src/mic_art.rs`; the copies are kept as the sounds are in T034 (depends on T036)
 - [X] T038 [US5] Write tests in `src/app.rs`, `src/tray.rs` and `src/mic_window.rs`: a new colour or picture is on the icon, in the list, in the menu and on the overlay at once; the entries of the looks in the menu, in order; a refused file shows the reason and leaves the look; closing a dialog changes nothing, and neither does a colour or picture that is chosen after its mic tray was deleted (depends on T037)
 - [X] T039 [US5] Write the looks in the menu in `src/tray.rs`, with the colour dialog on a thread of its own, and the part "Look" of the window in `src/mic_window.rs`, with `Mic.live` and `Mic.muted` as defined in `data-model.md` (depends on T038)
-- [ ] T040 [US5] ASK FIRST: build the release version, agree on the strips and the cell, write down their state, and go through steps 1, 3 and 8 to 19 of `specs/007-mic-tray-page/quickstart.md` with the user. The script of step 18 is not kept in the repository; its numbers are. Give everything its state back and write the outcome into Results (depends on T039)
+- [X] T040 [US5] ASK FIRST: build the release version, agree on the strips and the cell, write down their state, and go through steps 1, 3 and 8 to 19 of `specs/007-mic-tray-page/quickstart.md` with the user. The script of step 18 is not kept in the repository; its numbers are. Give everything its state back and write the outcome into Results (depends on T039). Done on 2027-01-02 by a script and by the user; what was put off is in `docs/todo.md`
 
 **Checkpoint**: All five stories work.
 
@@ -140,8 +140,8 @@ change, and the new size in its tray menu.
 
 - [X] T041 [P] Bring the earlier documents into line: the page in the side bar in `specs/001-mixer-page/spec.md`; `mics`, the folder and the log lines in `specs/001-mixer-page/contracts/settings-and-log.md`; FR-001, FR-002 and the assumption about MicTray in `specs/004-system-tray/spec.md` (depends on T040)
 - [X] T042 [P] In `docs/todo.md`, mark items 2 and 5 as done, take out what is settled about MicTray, and bring "Now" up to date (depends on T040)
-- [ ] T043 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` once more (depends on T001 to T042)
-- [ ] T044 Refresh the knowledge graph in `graphify-out/` (depends on T043)
+- [X] T043 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` once more (depends on T001 to T042)
+- [X] T044 Refresh the knowledge graph in `graphify-out/` (depends on T043)
 
 ---
 

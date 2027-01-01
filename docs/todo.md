@@ -2,7 +2,7 @@
 
 What comes after the work in progress, in order. Each item gets its own specification before it is built.
 
-**Now**: the Mic Tray page ([spec 007](../specs/007-mic-tray-page/spec.md)) is built; its last checks and the review are open. Everything asked for after Sound Fx is then
+**Now**: the Mic Tray page ([spec 007](../specs/007-mic-tray-page/spec.md)) is built and reviewed. Everything asked for after Sound Fx is then
 done: the system tray ([spec 004](../specs/004-system-tray/spec.md)), the settings window ([spec 005](../specs/005-settings-window/spec.md)), hotkeys
 ([spec 006](../specs/006-hotkeys-page/spec.md)) and mic trays. Some of their manual checks are open, see below.
 
@@ -19,6 +19,17 @@ Asked for by the user on 2026-12-30. The numbers are theirs.
    hardware acceleration. Switches instead of tick boxes (user, 2027-01-01). Done,
    [spec 005](../specs/005-settings-window/spec.md).
 5. **Mic tray page**: several mic trays instead of one, each with the strips, buses and cells the user chooses for it. Done, see item 2.
+
+## Low priority: open checks of the mic trays
+
+Steps and expected results: [quickstart of spec 007](../specs/007-mic-tray-page/quickstart.md); tasks T019 and T040.
+
+- [ ] Processor use with three overlays over the visible taskbar: 0.43% of one core was measured while a game covered it, the limit is 0.5% (step 17)
+- [ ] Drag an icon to another place beside the clock (step 2); mute by hand in Voicemeeter (step 3)
+- [ ] Mute with a hotkey while the menu is open, then choose "Mute" (step 6)
+- [ ] Restart Windows Explorer in the Task Manager (step 14); the tray checks of spec 004 once more (step 16)
+- [ ] 100 presses of a hotkey by a script (step 18). 108 changes by clicks were all right
+- [ ] Icon and overlay beside pictures of those of MicTray (step 19)
 
 ## Low priority: open checks of the system tray
 

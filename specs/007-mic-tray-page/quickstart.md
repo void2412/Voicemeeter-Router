@@ -73,3 +73,17 @@ WAV file on a virtual cable. Before and after: both strips not muted, the cell o
 | Overlay | It came and changed over the game without taking the focus |
 
 The user has tried dragging an overlay and changing its size (step 8) and finds both good. Still open: the rest of 8, 9 and 19, and what the parts above leave out.
+
+### 2027-01-02, second check (T040), by the user
+
+The user set up a mic tray for their own microphone, with two own sounds, and finds everything good.
+
+| # | Outcome |
+|---|---|
+| 3, part | With the real hotkey: icon and overlay 1 to 5 ms after "is", the sound 5 to 20 ms after it |
+| 7 | The connection to Voicemeeter was lost and came back 2.5 s later: question mark, then the real state, without a sound |
+| 8, 12 | Dragging, size and own sounds are good. The user saw the looks and dialogs and had nothing to add |
+| 15, part | "Exit" in its menu and the switch on the page: gone and back with the real state, without a sound |
+
+Put off, see [the to-do list](../../docs/todo.md): dragging an icon (2), muting by hand in Voicemeeter (3), 6, 14 with a real restart of Explorer, 16, the processor use over the visible
+taskbar (17), 18 with a hotkey, 19.
