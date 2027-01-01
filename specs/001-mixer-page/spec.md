@@ -352,7 +352,8 @@ on the whole page.
   state.
 - **FR-012**: The application MUST NOT change anything in Voicemeeter or Windows except as a direct
   result of a user action. Opening or closing the application changes nothing, except for Windows names that
-  have to follow Voicemeeter (FR-021), saved formats (FR-008k) and the VAIO extensions (FR-012a).
+  have to follow Voicemeeter (FR-021), saved formats (FR-008k), the VAIO extensions (FR-012a) and the muting that
+  "Push to talk" needs at every start ([spec 006](../006-hotkeys-page/spec.md)).
 - **FR-012a**: While the application is open, the VAIO extension of Hardware In 1-5 and A1-A5 MUST be on, because
   routing through their Windows devices needs it (user, 2026-12-29). One that is off when the application opens or
   is switched off later MUST be switched on within 1 second, without extra polling. If Voicemeeter does not accept

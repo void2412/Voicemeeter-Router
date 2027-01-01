@@ -141,7 +141,7 @@ the strip muted. Sign in to Windows again and repeat it, without being asked.
 - [x] T035 [P] Bring the earlier documents into line: the new page in the side bar in `specs/001-mixer-page/spec.md`, `hotkeys` and the log lines in `specs/001-mixer-page/contracts/settings-and-log.md` (depends on T034)
 - [x] T036 [P] In `docs/todo.md`, mark item 3 as done, bring "Now" and the suggested order up to date, and note for MicTray what this feature already does for its hotkey (depends on T034)
 - [x] T037 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` once more (depends on T001 to T036)
-- [ ] T038 Refresh the knowledge graph in `graphify-out/` (depends on T037)
+- [x] T038 Refresh the knowledge graph in `graphify-out/` (depends on T037)
 
 ---
 
