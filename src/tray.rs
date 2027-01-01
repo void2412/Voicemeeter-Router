@@ -347,6 +347,8 @@ struct Icons<T> {
     slots: RefCell<BTreeMap<u32, Slot>>,
     timer: Cell<bool>,
     menu: Cell<bool>,
+    /// The application ends, so no icon may come back.
+    ended: Cell<bool>,
 }
 
 /// What is known of one icon.
@@ -358,8 +360,9 @@ struct Slot {
     added: bool,
     /// Whether the log already says that it is missing.
     told: bool,
-    /// Its last message was the release of the left button.
-    released: bool,
+    /// What it showed when the left button was released, if that was its last message. The picture can change before Windows
+    /// reports the click.
+    released: Option<MicIcon>,
 }
 
 #[derive(Clone)]
@@ -371,7 +374,8 @@ struct Shown {
 
 impl<T: Taskbar> Icons<T> {
     fn new(taskbar: T, shared: Arc<Shared>, events: Sender<Event>) -> Self {
-        Self { taskbar, shared, events, slots: RefCell::default(), timer: Cell::new(false), menu: Cell::new(false) }
+        let [timer, menu, ended] = [(); 3].map(|()| Cell::new(false));
+        Self { taskbar, shared, events, slots: RefCell::default(), timer, menu, ended }
     }
 
     fn own_face(&self) -> Face {
@@ -430,8 +434,9 @@ impl<T: Taskbar> Icons<T> {
         let (shown, released) = {
             let mut slots = self.slots.borrow_mut();
             let slot = slots.get_mut(&id)?;
-            let release = message == WM_LBUTTONUP && !self.menu.get();
-            (slot.shown.clone()?, std::mem::replace(&mut slot.released, release))
+            let shown = slot.shown.clone()?;
+            let release = shown.mic.clone().filter(|_| message == WM_LBUTTONUP && !self.menu.get());
+            (shown, std::mem::replace(&mut slot.released, release))
         };
         let Some(mic) = shown.mic else {
             return match message {
@@ -449,8 +454,8 @@ impl<T: Taskbar> Icons<T> {
         }
         match message {
             // Without the release it may be Enter, which Windows may report twice (research.md of spec 007, 7).
-            NIN_SELECT if released => {
-                self.send(Event::Mic(mic.number, Change::Click(mic.state, mic.stamp)));
+            NIN_SELECT if let Some(seen) = released => {
+                self.send(Event::Mic(seen.number, Change::Click(seen.state, seen.stamp)));
                 None
             }
             NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => {
@@ -469,6 +474,7 @@ impl<T: Taskbar> Icons<T> {
 
     /// Before the application ends.
     fn remove_all(&self) {
+        self.ended.set(true);
         for id in self.slots.take().into_keys() {
             self.taskbar.remove(id);
         }
@@ -498,14 +504,22 @@ impl<T: Taskbar> Icons<T> {
         if self.taskbar.remove(id) {
             self.set_slot(id, |slot| slot.added = false);
         }
+        if self.ended.get() {
+            return;
+        }
         let added = self.taskbar.add(&icon.face);
+        if self.ended.get() {
+            self.taskbar.remove(id);
+            return;
+        }
         if added {
             self.set_slot(id, |slot| slot.added = true);
         }
         let complete = added && self.taskbar.set_version(id);
         let problem = windows::core::Error::from_thread();
-        if added && !complete && self.taskbar.remove(id) {
-            self.set_slot(id, |slot| slot.added = false);
+        if added && !complete {
+            let removed = self.taskbar.remove(id);
+            self.set_slot(id, |slot| (slot.shown, slot.added) = (None, !removed));
         }
         let told = std::mem::replace(&mut self.slots.borrow_mut().entry(id).or_default().told, !complete);
         let (missing, there) = match &icon.mic {
@@ -523,7 +537,8 @@ impl<T: Taskbar> Icons<T> {
         if !told {
             log::warn!("{missing}: {problem}");
         }
-        if before {
+        // Windows may have called this thread meanwhile, and the icon is there since then.
+        if before && self.slots.borrow().get(&id).is_none_or(|slot| slot.shown.is_none()) {
             self.report(id, None);
         }
     }
@@ -958,6 +973,8 @@ mod tests {
         refused: RefCell<Vec<(&'static str, u32)>>,
         calls: RefCell<Vec<String>>,
         timer: Cell<bool>,
+        /// Comes in while Windows is being called, after each call was carried out.
+        meanwhile: RefCell<Option<Rc<dyn Fn()>>>,
     }
 
     impl FakeTaskbar {
@@ -965,6 +982,13 @@ mod tests {
         fn note(&self, call: &'static str, id: u32, possible: bool) -> bool {
             self.calls.borrow_mut().push(format!("{call} {id}"));
             possible && !self.refused.borrow().contains(&(call, id))
+        }
+
+        fn come_in(&self) {
+            // What comes in calls Windows too, but nothing comes in then.
+            let Some(meanwhile) = self.meanwhile.take() else { return };
+            meanwhile();
+            self.meanwhile.replace(Some(meanwhile));
         }
     }
 
@@ -974,6 +998,7 @@ mod tests {
             if done {
                 self.icons.borrow_mut().insert(face.id, (face.clone(), false));
             }
+            self.come_in();
             done
         }
         fn change(&self, face: &Face) -> bool {
@@ -981,6 +1006,7 @@ mod tests {
             if done {
                 self.icons.borrow_mut().get_mut(&face.id).unwrap().0 = face.clone();
             }
+            self.come_in();
             done
         }
         fn remove(&self, id: u32) -> bool {
@@ -988,6 +1014,7 @@ mod tests {
             if done {
                 self.icons.borrow_mut().remove(&id);
             }
+            self.come_in();
             done
         }
         fn set_version(&self, id: u32) -> bool {
@@ -995,6 +1022,7 @@ mod tests {
             if done {
                 self.icons.borrow_mut().get_mut(&id).unwrap().1 = true;
             }
+            self.come_in();
             done
         }
         fn set_timer(&self, on: bool) {
@@ -1523,6 +1551,117 @@ mod tests {
         let rig = Rig::new(&[mic(1, Live), mic(2, Muted)]);
         rig.icons.remove_all();
         assert_eq!(rig.taskbar.icons.take(), BTreeMap::new());
+    }
+
+    #[test]
+    fn no_icon_comes_back_after_the_end() {
+        // A message that was still on its way.
+        let late: [fn(&Icons<Rc<FakeTaskbar>>); 3] = [Icons::refresh, Icons::retry, Icons::add_all];
+        for late in late {
+            let rig = Rig::new(&[mic(1, Live)]);
+            rig.icons.remove_all();
+            late(&rig.icons);
+            assert_eq!(rig.taskbar.icons.take(), BTreeMap::new());
+        }
+        // The end comes while Windows is asked for something else.
+        for calls_before in 0..5 {
+            let Rig { taskbar, shared, icons, events: _events } = Rig::new(&[mic(1, Live)]);
+            let icons = Rc::new(icons);
+            let (end, left) = (icons.clone(), Cell::new(Some(calls_before)));
+            taskbar.meanwhile.replace(Some(Rc::new(move || {
+                if left.replace(left.get().and_then(|left: u32| left.checked_sub(1))) == Some(0) {
+                    end.remove_all();
+                }
+            })));
+            *shared.mics.lock().unwrap() = vec![mic(1, Muted), mic(2, Live)];
+            icons.refresh();
+            icons.refresh();
+            icons.add_all();
+            assert_eq!(taskbar.icons.take(), BTreeMap::new(), "after {calls_before} calls");
+        }
+    }
+
+    #[test]
+    fn windows_may_call_again_while_it_is_called() {
+        type Act = fn(&Icons<Rc<FakeTaskbar>>);
+        let meanwhile: [Act; 5] = [
+            |icons| _ = icons.message(MIC + 1, UP),
+            |icons| {
+                if icons.message(MIC + 1, KEY).is_some() {
+                    icons.menu_closed();
+                }
+            },
+            Icons::refresh,
+            Icons::retry,
+            Icons::add_all,
+        ];
+        for act in meanwhile {
+            for refused in [None, Some("change"), Some("add"), Some("version"), Some("remove")] {
+                let Rig { taskbar, shared, icons, events: _events } = Rig::new(&[mic(1, Live), mic(2, Live)]);
+                let icons = Rc::new(icons);
+                let again = icons.clone();
+                taskbar.refused.replace(refused.map(|call| (call, MIC + 1)).into_iter().collect());
+                taskbar.meanwhile.replace(Some(Rc::new(move || act(&again))));
+                for mics in [vec![mic(1, Muted), mic(2, Live)], vec![mic(2, Live)], vec![mic(1, Muted), mic(2, Live)]] {
+                    *shared.mics.lock().unwrap() = mics;
+                    icons.refresh();
+                    icons.retry();
+                }
+                icons.add_all();
+                // Then it is quiet again, and everything comes right.
+                taskbar.meanwhile.take();
+                taskbar.refused.take();
+                for _ in 0..2 {
+                    icons.refresh();
+                    icons.retry();
+                }
+                let seen = taskbar.icons.borrow();
+                let pictures: Vec<_> = seen.values().map(|(face, version)| (face.picture.clone(), *version)).collect();
+                let expected = [Picture::Own(1), Picture::Symbol(Muted, GREEN), Picture::Symbol(Live, GREEN)];
+                assert_eq!(pictures, expected.map(|picture| (picture, true)), "{refused:?}");
+                assert!(!taskbar.timer.get());
+            }
+        }
+    }
+
+    #[test]
+    fn an_icon_that_came_back_meanwhile_counts() {
+        // The taskbar says twice that it has restarted, the second time while Windows is being called for the first.
+        for calls_before in 0..6 {
+            let Rig { taskbar, shared, icons, events } = Rig::new(&[mic(1, Live)]);
+            let icons = Rc::new(icons);
+            let (again, left) = (icons.clone(), Cell::new(Some(calls_before)));
+            taskbar.meanwhile.replace(Some(Rc::new(move || {
+                if left.replace(left.get().and_then(|left: u32| left.checked_sub(1))) == Some(0) {
+                    again.add_all();
+                }
+            })));
+            taskbar.icons.take();
+            icons.add_all();
+            taskbar.meanwhile.take();
+            icons.retry();
+            assert_eq!(taskbar.icons.borrow().len(), 2);
+            // Otherwise × would end the application, and a hidden window would open by itself.
+            assert!(shared.added.load(Ordering::Acquire), "after {calls_before} calls");
+            let shown = events.try_iter().filter(|event| matches!(event, Event::Shown(1, _))).last();
+            assert!(matches!(shown, None | Some(Event::Shown(1, Some(Live)))), "after {calls_before} calls: {shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_is_about_what_the_icon_showed_at_the_release() {
+        // The picture changes between Windows' two messages. The user wanted to mute, not to open it again.
+        for (before, after) in [(Live, Muted), (Muted, Live)] {
+            let rig = Rig::new(&[mic(1, before)]);
+            rig.send(MIC + 1, &[UP]);
+            rig.show(&[mic(1, after)]);
+            rig.take();
+            rig.send(MIC + 1, &[SELECT]);
+            assert_eq!(rig.take(), [click(&mic(1, before))]);
+            // The next one is about the new picture.
+            rig.send(MIC + 1, &[UP, SELECT]);
+            assert_eq!(rig.take(), [click(&mic(1, after))]);
+        }
     }
 
     #[test]

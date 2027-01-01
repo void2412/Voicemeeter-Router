@@ -95,6 +95,8 @@ playing a sound.
 - **Alternatives considered**: Keys toggle, and a second one within 200 ms is dropped: that may be the press that mutes again.
 - **Open**: The order of these messages, and whether a double-click arrives as two clicks. The first manual check writes down the messages for a click, a double-click, dragging, the keys, and Enter
   after pointing with the mouse, before anything else is built on it.
+- **What a click is about**: what the icon showed when the button was released, also if the picture changes before `NIN_SELECT` comes. Known limit: if the user lets go while Windows is just taking
+  a new picture, both messages are handled after it and carry the new state. The user could not tell this from a change just before the click either.
 - **Who sent it**: With this version the number of the icon is in the upper half of `lParam` and the message in the lower one. The version must be set after each time an icon is added; the answer
   of Windows has to be looked at, because without the version the number is somewhere else.
 

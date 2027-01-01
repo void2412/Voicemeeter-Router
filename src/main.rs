@@ -18,6 +18,7 @@ mod instance;
 mod keys;
 mod logfile;
 mod mic_art;
+mod mic_window;
 mod mics;
 mod mics_page;
 mod mixer;
