@@ -1,18 +1,20 @@
-//! The window of one mic tray: what it is linked to, and its state. Texts: contracts/external-interfaces.md of spec 007.
+//! The window of one mic tray: what it is linked to, its state and its overlay. Texts: contracts/external-interfaces.md of spec 007.
 
 use crate::app::Shell;
 use crate::fx_page::{note, status, words};
 use crate::hotkeys::Target;
 use crate::hotkeys_page::{grid, names, toggle};
 use crate::mic_art;
-use crate::mics::{Change, Mic, State};
+use crate::mics::{Change, Mic, SIZES, State};
 use crate::mics_page::{CHOOSE, TITLE, symbol};
 use crate::mixer::Mixer;
 use crate::properties;
 use crate::settings::Settings;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, StyledExt as _, TitleBar};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, FocusHandle, KeyDownEvent, Role, WeakEntity, Window, WindowBounds, WindowOptions, div, px,
@@ -32,11 +34,15 @@ pub struct MicWindow {
     focus: FocusHandle,
     /// Of "Mute" and "Unmute": only one of them is there.
     mute_focus: FocusHandle,
+    /// Of the overlay, in percent.
+    size: Entity<SliderState>,
+    /// The user is moving it, so it does not follow the settings.
+    sizing: bool,
 }
 
 /// Wide enough for the whole grid, if the screen is.
 pub fn window_options(cx: &App) -> WindowOptions {
-    let mut wanted = size(px(960.), px(640.));
+    let mut wanted = size(px(960.), px(780.));
     if let Some(display) = cx.primary_display() {
         wanted = wanted.min(&(display.bounds().size - size(px(40.), px(80.))));
     }
@@ -58,21 +64,39 @@ impl MicWindow {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mute_focus = cx.focus_handle().tab_stop(true);
-        Self { number, shell, mixer, settings, error: None, focus, mute_focus }
+        let size = cx.new(|_| SliderState::new().min(*SIZES.start() as f32).max(*SIZES.end() as f32).step(1.));
+        cx.subscribe_in(&size, window, |this, _, event: &SliderEvent, window, cx| {
+            this.sizing = matches!(event, SliderEvent::Change(_));
+            // The settings file is written once, at the end.
+            if let SliderEvent::Release(size) = event {
+                let size = size.end() as u16;
+                this.change(|mic| mic.size = size, cx);
+                this.follow_settings(window, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        let mut this = Self { number, shell, mixer, settings, error: None, focus, mute_focus, size, sizing: false };
+        this.follow_settings(window, cx);
+        this
     }
 
     /// Shows the mic tray with this number from now on.
     pub fn show(&mut self, number: u16, window: &mut Window, cx: &mut Context<Self>) {
         if self.number != number {
-            (self.number, self.error) = (number, None);
+            (self.number, self.error, self.sizing) = (number, None, false);
         }
         self.follow_settings(window, cx);
     }
 
     /// Goes with its mic tray.
     fn follow_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings.read(cx).mics.contains_key(&self.number) {
-            window.remove_window();
+        match self.settings.read(cx).mics.get(&self.number).map(|mic| mic.size as f32) {
+            None => window.remove_window(),
+            Some(size) if !self.sizing && self.size.read(cx).value().end() != size => {
+                self.size.update(cx, |slider, cx| slider.set_value(size, window, cx));
+            }
+            Some(_) => (),
         }
         cx.notify();
     }
@@ -142,6 +166,41 @@ impl MicWindow {
             .when(has_cell, |this| this.child(note(CELL_NOTE, cx)))
             .when(mic.apply_to.is_empty(), |this| this.child(words(CHOOSE).text_sm().text_color(cx.theme().warning)))
     }
+
+    fn overlay(&self, mic: &Mic, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let size = format!("{}%", self.size.read(cx).value().end());
+        let slider = Slider::new(&self.size).accessibility_label(format!("Size, {size}"));
+        let show = cx.listener(|this, on: &bool, _, cx| this.change(|mic| mic.overlay = *on, cx));
+        let bring = cx.listener(|this, _, _, cx| {
+            let number = this.number;
+            this.shell.update(cx, |shell, cx| shell.change_mic(number, Change::Bring, "", cx)).ok();
+        });
+        let reset = cx.listener(|this, _, _, cx| this.change(|mic| mic.place = None, cx));
+        let slider = div()
+            .h_flex()
+            .gap_2()
+            .child("Size")
+            .child(div().id("mic-size").test_support().w(px(200.)).child(slider))
+            .child(div().w(px(44.)).text_right().child(size));
+        div().v_flex().gap_2().child(div().font_semibold().child("Overlay")).child(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .gap_x_6()
+                .gap_y_2()
+                .text_sm()
+                .child(Switch::new("mic-overlay").label("Show overlay").checked(mic.overlay).on_click(show))
+                .child(slider)
+                .child(Button::new("mic-bring").small().label("Bring overlay here").on_click(bring))
+                .child(
+                    Button::new("mic-reset")
+                        .small()
+                        .label("Reset overlay position")
+                        .disabled(!mic.overlay)
+                        .on_click(reset),
+                ),
+        )
+    }
 }
 
 impl Render for MicWindow {
@@ -152,12 +211,10 @@ impl Render for MicWindow {
             }
         };
         // It is gone just before the window closes.
-        let parts = self
-            .settings
-            .read(cx)
-            .mics
-            .get(&self.number)
-            .map(|mic| div().v_flex().gap_6().child(self.heading(mic, window, cx)).child(self.links(mic, cx)));
+        let parts = self.settings.read(cx).mics.get(&self.number).map(|mic| {
+            let parts = div().v_flex().gap_6().child(self.heading(mic, window, cx));
+            parts.child(self.links(mic, cx)).child(self.overlay(mic, cx))
+        });
         let error = self.error.as_ref().map(|reason| format!("It cannot be saved: {reason}"));
         div()
             .v_flex()
@@ -181,7 +238,9 @@ pub mod tests {
     use crate::mics::Mic;
     use crate::mics_page::{self, CHOOSE, Edit, tests::mic};
     use crate::mixer::Line;
+    use crate::overlay::Placed;
     use crate::settings::Settings;
+    use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AnyWindowHandle, App, ElementId, TestAppContext, Window};
     use std::collections::BTreeMap;
@@ -427,6 +486,79 @@ pub mod tests {
         app.open(cx);
         app.click(cx, ("mic-edit", 3usize));
         assert!(says(&app, cx, CHOOSE));
+    }
+
+    /// What the window shows of the overlay: whether it is on, its size, and whether its place can be reset.
+    fn overlay(app: &WithTray, cx: &mut TestAppContext) -> (bool, f32, bool) {
+        let size = |cx: &mut App, window: &mut Window| {
+            let view = window.root::<Root>().unwrap().unwrap().read(cx).view().clone();
+            let view = view.downcast::<MicWindow>().unwrap();
+            view.read(cx).size.read(cx).value().end()
+        };
+        app.in_mic_window(cx, |window, cx| {
+            let [on, reset] = ["mic-overlay", "mic-reset"].map(|id| window.find(id));
+            (on.checked().unwrap(), size(cx, window), reset.disabled() != Some(true))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_overlay_is_set_in_the_window_and_in_the_menu(cx: &mut TestAppContext) {
+        let app = open(cx, "overlay", &[&[MIC], &[GAME]]);
+        let other = saved(&app)[&2].clone();
+        app.click(cx, ("mic-edit", 1usize));
+        assert_eq!(overlay(&app, cx), (true, 100., true));
+        // From left to right, below each other if there is no room.
+        let places = app.in_mic_window(cx, |window, _| {
+            ["mic-overlay", "mic-size", "mic-bring", "mic-reset"].map(|id| window.find(id).bounds().origin)
+        });
+        assert!(
+            places.is_sorted_by_key(|place| (place.y.round(), place.x)) || places.is_sorted_by_key(|place| place.x)
+        );
+        app.in_mic_window(cx, |window, cx| {
+            let at = window.find("mic-size").bounds();
+            window.drag(at.center(), at.right_center(), cx);
+        });
+        assert_eq!(overlay(&app, cx), (true, 300., true));
+        app.in_mic_window(cx, |window, cx| window.click("mic-overlay", cx));
+        assert_eq!(overlay(&app, cx), (false, 300., false));
+        let mine = saved(&app)[&1].clone();
+        assert_eq!(mine, Mic { overlay: false, size: 300, ..mic(&[MIC]) });
+        assert_eq!(app.tray.menus.borrow()[&1], mine);
+        app.in_mic_window(cx, |window, cx| window.click("mic-bring", cx));
+        assert_eq!(app.overlays.brought.take().len(), 1);
+
+        // From the menu, and by dragging.
+        app.act(cx, |shell, _, cx| shell.change_mic(1, Change::Size(75), "", cx));
+        assert_eq!(overlay(&app, cx), (false, 75., false));
+        let placed = Placed { number: 1, size: 82, place: (-5, 7) };
+        app.act(cx, |shell, window, cx| shell.placed(placed, window, cx));
+        assert_eq!(overlay(&app, cx), (true, 82., true));
+        app.in_mic_window(cx, |window, cx| window.click("mic-reset", cx));
+        assert_eq!(saved(&app), [(1, Mic { size: 82, ..mic(&[MIC]) }), (2, other)].into());
+        app.click(cx, ("mic-edit", 2usize));
+        assert_eq!(overlay(&app, cx), (true, 100., true));
+        assert!(!says(&app, cx, "Hotkey"), "that is on its own page");
+
+        // With the keyboard.
+        app.in_mic_window(cx, |window, cx| press_on(window, "mic-overlay", "space", cx));
+        assert_eq!(overlay(&app, cx), (false, 100., false));
+        // To "Size".
+        app.in_mic_window(cx, |window, cx| window.press("tab", cx));
+        app.in_mic_window(cx, |window, cx| window.press("right", cx));
+        assert_eq!(saved(&app)[&2].size, 101);
+    }
+
+    #[gpui_kit::test]
+    fn a_size_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
+        let app = open(cx, "size-refused", &[&[MIC]]);
+        app.click(cx, ("mic-edit", 1usize));
+        std::fs::remove_file(&app.path).unwrap();
+        std::fs::create_dir(&app.path).unwrap();
+        app.in_mic_window(cx, |window, cx| window.click("mic-size", cx));
+        assert_eq!(overlay(&app, cx), (true, 100., true));
+        let told = app.in_mic_window(cx, |window, _| window.try_find("mic-error").is_some());
+        std::fs::remove_dir(&app.path).unwrap();
+        assert!(told);
     }
 
     #[gpui_kit::test]

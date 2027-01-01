@@ -96,8 +96,8 @@ changing with the mute.
 **Independent Test**: Add two mic trays, click "Edit" on the second, link it to another strip and change its overlay size, and see only its icon and overlay
 change, and the new size in its tray menu.
 
-- [ ] T026 [US2] Write tests in `src/mic_window.rs`: the settings of the overlay in the order and with the texts of `contracts/external-interfaces.md`, The window; each change works at once, for this mic tray only, and the menu shows it; a change from the menu or by dragging is shown in the open window; a refused saving shows the reason and leaves the setting; no hotkey is offered; all of it with the keyboard and with names for a screen reader (depends on T025)
-- [ ] T027 [US2] Write the part "Overlay" of the window in `src/mic_window.rs` (depends on T026)
+- [x] T026 [US2] Write tests in `src/mic_window.rs`: the settings of the overlay in the order and with the texts of `contracts/external-interfaces.md`, The window; each change works at once, for this mic tray only, and the menu shows it; a change from the menu or by dragging is shown in the open window; a refused saving shows the reason and leaves the setting; no hotkey is offered; all of it with the keyboard and with names for a screen reader (depends on T025)
+- [x] T027 [US2] Write the part "Overlay" of the window in `src/mic_window.rs` (depends on T026)
 
 **Checkpoint**: The three stories with priority 1 work.
 

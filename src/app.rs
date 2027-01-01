@@ -1390,7 +1390,7 @@ pub mod tests {
         pub window: AnyWindowHandle,
         /// Weak, so that it goes away with the window.
         pub shell: WeakEntity<Shell>,
-        tray: Rc<FakeTray>,
+        pub tray: Rc<FakeTray>,
         pub overlays: Rc<FakeOverlays>,
         pub keys: Rc<FakeKeys>,
         pub fake: Arc<Fake>,
