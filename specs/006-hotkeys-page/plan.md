@@ -111,9 +111,9 @@ Windows → thread in keys.rs → channel → Shell → rules in hotkeys.rs → 
 - State: the held keys, the active hotkeys, and what "Push to mute" has muted itself. They ask through a function whether something is muted. Input: key down, key up (reported or guessed), new list, connected. Output: a list of
   commands, "mute this", "unmute this", "show this page". Tables in [data-model.md](./data-model.md#what-a-press-and-a-release-do).
 - A hotkey begins only if the key just pressed is one of its keys. So releasing Ctrl of Ctrl+M does not begin a hotkey M.
-- A mute can replace an unmute that Voicemeeter has not reported yet. Then the report "muted" may still be from before both, so it confirms the mute only
-  after "unmuted" was reported in between, or after half a second. Otherwise a mute that Voicemeeter ignored would not be repeated. Only for muting: an
-  unmute is never repeated for this reason. Each new change can be repeated once, also if the one before it was.
+- A mute can follow so soon that Voicemeeter still has to carry out what was written before. Then the report "muted" may be from before that, so it
+  confirms the mute only after half a second. Otherwise a mute that Voicemeeter ignored would not be repeated. So whoever unmutes by hand within that half
+  second is muted again. Only for muting: an unmute is never repeated for this reason. Each new change can be repeated once.
 - `Shell` carries the commands out with `set_strip_mute`, `set_bus_mute` and `set_cell`, and looks for "connected" in its 20 ms step.
 
 ### Before the end

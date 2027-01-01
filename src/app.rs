@@ -1679,7 +1679,8 @@ pub mod tests {
             advance(cx, 20);
         }
         app.fake.tick(20);
-        advance(cx, 100);
+        // A mute right after an unmute is watched for half a second.
+        advance(cx, 600);
         let writes = app.fake.take_writes();
         assert_eq!(writes, ["Strip[0].Mute=0", "Strip[0].Mute=1"].repeat(100));
         // The user opens it by hand, and Voicemeeter goes and comes back.
