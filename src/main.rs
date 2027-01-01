@@ -30,6 +30,7 @@ mod properties;
 mod remote;
 mod settings;
 mod settings_window;
+mod sounds;
 mod sources;
 mod startup;
 mod tray;

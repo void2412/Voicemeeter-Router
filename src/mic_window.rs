@@ -5,7 +5,7 @@ use crate::fx_page::{note, status, words};
 use crate::hotkeys::Target;
 use crate::hotkeys_page::{grid, names, toggle};
 use crate::mic_art;
-use crate::mics::{Change, Mic, SIZES, State};
+use crate::mics::{self, Change, Mic, SIZES, State};
 use crate::mics_page::{CHOOSE, TITLE, symbol};
 use crate::mixer::Mixer;
 use crate::properties;
@@ -105,7 +105,7 @@ impl MicWindow {
         let number = self.number;
         let saved = self.settings.update(cx, |settings, cx| {
             cx.notify();
-            settings.change(|settings| _ = settings.mics.get_mut(&number).map(change))
+            mics::change(settings, number, change)
         });
         if let Err(e) = &saved {
             log::error!("mic tray {number} cannot be saved: {e}");

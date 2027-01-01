@@ -11,7 +11,7 @@ use crate::hotkeys_page::{Choosing, HotkeysPage, names};
 use crate::keys::{self, Keys};
 use crate::mic_art;
 use crate::mic_window::{self, MicWindow};
-use crate::mics::{Change, Mic, Stamp, Trays};
+use crate::mics::{self, Change, Mic, Stamp, Trays};
 use crate::mics_page::{self, Edit, MicsPage};
 use crate::mixer::{Cell, Connection, Line, Mixer};
 use crate::mixer_page::{AddEffects, MixerPage};
@@ -413,11 +413,8 @@ impl Shell {
     /// Changes its settings from outside the window, so a failure becomes a notification.
     fn set_mic(&mut self, number: u16, change: impl FnOnce(&mut Mic), cx: &mut Context<Self>) {
         let saved = self.settings.update(cx, |settings, cx| {
-            if !settings.mics.contains_key(&number) {
-                return Ok(());
-            }
             cx.notify();
-            settings.change(|settings| _ = settings.mics.get_mut(&number).map(change))
+            mics::change(settings, number, change)
         });
         let Err(e) = saved else { return };
         log::error!("mic tray {number} cannot be saved: {e}");

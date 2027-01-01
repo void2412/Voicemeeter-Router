@@ -3,9 +3,11 @@
 
 use crate::hotkeys::Target;
 use crate::mixer::{Connection, Mixer};
+use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 pub const NUMBERS: RangeInclusive<u16> = 1..=999;
 /// Of an overlay, in percent.
@@ -156,6 +158,20 @@ pub fn check(mics: &BTreeMap<u16, Mic>) -> Result<(), String> {
     Ok(())
 }
 
+/// Changes one mic tray and saves it. Nothing happens if it is gone, and nothing changes if it cannot be saved.
+pub fn change(settings: &mut Settings, number: u16, change: impl FnOnce(&mut Mic)) -> Result<(), String> {
+    if !settings.mics.contains_key(&number) {
+        return Ok(());
+    }
+    settings.change(|settings| _ = settings.mics.get_mut(&number).map(change))
+}
+
+/// Writes a new file into the folder mic-trays, such as `sound-1.wav` with the kind "sound" and the ending "wav". Returns
+/// its name. No file there is ever overwritten or deleted.
+pub fn keep(_folder: &Path, _kind: &str, _ending: &str, _content: &[u8]) -> Result<String, String> {
+    Err("not written yet".into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Unknown,
@@ -182,6 +198,25 @@ impl Mic {
             Some(muted) if muted.iter().all(|muted| *muted) => State::Muted,
             Some(_) => State::Live,
         }
+    }
+}
+
+/// One that has to be played.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sound {
+    /// Of these mic trays.
+    pub mics: Vec<u16>,
+    pub muted: bool,
+    /// In the folder mic-trays. `None`: the built-in one.
+    pub file: Option<String>,
+    /// The id of a playback device. `None`: where Windows' volume mixer wants it.
+    pub output: Option<String>,
+}
+
+impl Mic {
+    pub fn sound(&self, number: u16, muted: bool) -> Sound {
+        let file = if muted { &self.muted_sound } else { &self.live_sound }.clone();
+        Sound { mics: vec![number], muted, file, output: self.output.as_ref().map(|device| device.id.clone()) }
     }
 }
 
@@ -232,6 +267,8 @@ struct Tray {
     /// What the icon shows. `None` if it is not there.
     shown: Option<State>,
     wish: Option<Wish>,
+    /// The state that the next sound is compared with: the last one since the connection and the links are there.
+    heard: Option<State>,
 }
 
 /// What the user has asked for last.
@@ -259,12 +296,38 @@ impl Trays {
             if tray.is_none_or(|tray| tray.links != mic.apply_to) {
                 self.last += 1;
                 let shown = tray.and_then(|tray| tray.shown);
-                let new = Tray { links: mic.apply_to.clone(), stamp: Stamp(self.last), shown, wish: None };
+                let new = Tray { links: mic.apply_to.clone(), stamp: Stamp(self.last), shown, wish: None, heard: None };
                 self.trays.insert(*number, new);
             }
         }
         let trays = self.trays.iter_mut();
         trays.filter_map(|(number, tray)| tray.follow_wish(mixer).map(|mute| (*number, mute))).collect()
+    }
+
+    /// Call after `step`, when everything that this step asks for was asked for. Each sound is to be played once.
+    pub fn sounds(&mut self, mics: &BTreeMap<u16, Mic>, mixer: &Mixer) -> Vec<Sound> {
+        let mut sounds: Vec<Sound> = Vec::new();
+        for (number, tray) in &mut self.trays {
+            let Some(mic) = mics.get(number) else { continue };
+            let state = mic.state(mixer);
+            if state == State::Unknown || tray.heard == Some(state) {
+                continue;
+            }
+            // Such as the mute of "Push to talk" when Voicemeeter connects: it belongs to the beginning.
+            if tray.heard.is_none() && mic.apply_to.iter().any(|target| mixer.is_changing_mute(*target)) {
+                continue;
+            }
+            if tray.heard.replace(state).is_none() || !mic.sounds {
+                continue;
+            }
+            let new = mic.sound(*number, state == State::Muted);
+            let same = |one: &&mut Sound| (one.muted, &one.file, &one.output) == (new.muted, &new.file, &new.output);
+            match sounds.iter_mut().find(same) {
+                Some(one) => one.mics.push(*number),
+                None => sounds.push(new),
+            }
+        }
+        sounds
     }
 
     /// `None` if there is no such mic tray.
@@ -374,6 +437,7 @@ mod tests {
         /// What the icons show. They get a new picture only from `draw`.
         icons: BTreeMap<u16, State>,
         notices: Vec<(u16, bool)>,
+        sounds: Vec<Sound>,
         now: Instant,
     }
 
@@ -394,6 +458,7 @@ mod tests {
                 trays: Trays::default(),
                 icons: BTreeMap::new(),
                 notices: Vec::new(),
+                sounds: Vec::new(),
                 now: Instant::now(),
             };
             rig.put(muted);
@@ -417,6 +482,7 @@ mod tests {
                 self.fake.tick(20);
                 self.mixer.step(self.now);
                 self.notices.extend(self.trays.step(&self.mics, &self.mixer));
+                self.sounds.extend(self.trays.sounds(&self.mics, &self.mixer));
             }
         }
 
@@ -756,6 +822,137 @@ mod tests {
             event(&mut rig);
             rig.steps(SETTLED);
             assert_eq!(rig.notices, [], "{name}");
+        }
+    }
+
+    /// Those since the last time: the mic trays and whether it was the one for muted.
+    fn heard(rig: &mut Rig) -> Vec<(Vec<u16>, bool)> {
+        rig.sounds.drain(..).map(|sound| (sound.mics, sound.muted)).collect()
+    }
+
+    #[test]
+    fn each_change_is_heard_once_whoever_made_it() {
+        let mut rig = Rig::new(&[&ALL], [false; 3]);
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), [], "the start is silent");
+        // In Voicemeeter. It is live until all are muted.
+        rig.put([true, true, false]);
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), []);
+        rig.put([true; 3]);
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), [(vec![1], true)]);
+        rig.ask(STREAM, false);
+        assert_eq!(heard(&mut rig), [], "only asked for");
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), [(vec![1], false)]);
+        rig.draw();
+        rig.click(1);
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), [(vec![1], true)]);
+        // Ignored by Voicemeeter.
+        rig.fake.state().ignore.insert("Strip[0].Mute".into());
+        rig.ask(MIC, false);
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), []);
+    }
+
+    #[test]
+    fn the_beginning_is_silent() {
+        // Push to talk mutes in the step in which Voicemeeter connects, and is pressed 400 ms later.
+        let mut rig = Rig::new(&[&[MIC]], [true, false, false]);
+        rig.fake.state().online = false;
+        rig.steps(SETTLED);
+        rig.put([false; 3]);
+        rig.fake.state().online = true;
+        while rig.mixer.connection() != Connection::Connected {
+            rig.now += Duration::from_millis(20);
+            rig.mixer.step(rig.now);
+        }
+        rig.trays.step(&rig.mics, &rig.mixer);
+        rig.ask(MIC, true);
+        assert_eq!(rig.trays.sounds(&rig.mics, &rig.mixer), []);
+        rig.steps(20);
+        assert_eq!(rig.mics[&1].state(&rig.mixer), Muted);
+        assert_eq!(heard(&mut rig), []);
+        rig.ask(MIC, false);
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), [(vec![1], false)]);
+
+        // Changed while Voicemeeter was away.
+        rig.fake.state().online = false;
+        rig.steps(SETTLED);
+        rig.put([true; 3]);
+        rig.fake.state().online = true;
+        rig.steps(SETTLED * 3);
+        assert_eq!((rig.mixer.connection(), rig.mics[&1].state(&rig.mixer)), (Connection::Connected, Muted));
+        assert_eq!(heard(&mut rig), []);
+        // Other links, with another state.
+        rig.put([true, false, false]);
+        rig.mics.get_mut(&1).unwrap().apply_to = vec![STREAM];
+        rig.steps(SETTLED);
+        rig.mics.get_mut(&1).unwrap().apply_to = vec![MIC];
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), []);
+        // Switched on later.
+        rig.mics.get_mut(&1).unwrap().sounds = false;
+        rig.put([false; 3]);
+        rig.steps(SETTLED);
+        rig.mics.get_mut(&1).unwrap().sounds = true;
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), []);
+        rig.put([true; 3]);
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), [(vec![1], true)]);
+    }
+
+    #[test]
+    fn what_changes_together_is_heard_once() {
+        let mut rig = Rig::new(&[&[MIC], &[STREAM], &[MIC], &[MIC]], [false; 3]);
+        let speakers = Device { id: "a".into(), name: "Speakers".into() };
+        rig.mics.get_mut(&3).unwrap().output = Some(speakers);
+        rig.mics.get_mut(&4).unwrap().muted_sound = Some("sound-1.wav".into());
+        rig.steps(SETTLED);
+        rig.put([true, true, false]);
+        rig.steps(SETTLED);
+        let sound = |mics: &[u16], file: Option<&str>, output: Option<&str>| {
+            let (file, output) = (file.map(str::to_owned), output.map(str::to_owned));
+            Sound { mics: mics.into(), muted: true, file, output }
+        };
+        let expected =
+            [sound(&[1, 2], None, None), sound(&[3], None, Some("a")), sound(&[4], Some("sound-1.wav"), None)];
+        assert_eq!(std::mem::take(&mut rig.sounds), expected);
+        // 90 ms apart.
+        rig.mics.retain(|number, _| *number < 3);
+        rig.put([false, true, false]);
+        rig.steps(4);
+        rig.put([false; 3]);
+        rig.steps(SETTLED);
+        assert_eq!(heard(&mut rig), [(vec![1], false), (vec![2], false)]);
+    }
+
+    #[test]
+    fn a_thousand_changes_have_a_thousand_sounds() {
+        let mut rig = Rig::new(&[&[MIC, STREAM]], [false; 3]);
+        rig.steps(SETTLED);
+        let mut random = 1_u32;
+        let mut changes = 0;
+        while changes < 1000 {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (target, mute, by) =
+                ([MIC, STREAM][(random >> 30) as usize & 1], random >> 29 & 1 == 1, random >> 28 & 1);
+            let before = rig.mics[&1].state(&rig.mixer);
+            if by == 0 {
+                rig.ask(target, mute);
+            } else {
+                let parameter = if target == MIC { "Strip[0].Mute" } else { "Bus[6].Mute" };
+                rig.fake.put(parameter, mute as u8 as f32);
+            }
+            rig.steps(5);
+            let after = rig.mics[&1].state(&rig.mixer);
+            let expected = if before == after { vec![] } else { vec![(vec![1], after == Muted)] };
+            assert_eq!(heard(&mut rig), expected, "change {changes}");
+            changes += (before != after) as usize;
         }
     }
 }
