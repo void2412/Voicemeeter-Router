@@ -234,10 +234,12 @@ impl Watcher {
 
     /// A key that is there twice is up when both are.
     fn side(&mut self, key: Key, side: u16, down: bool) -> Vec<Event> {
+        let went_down = self.sides.contains(&(key, side));
         self.sides.retain(|other| *other != (key, side));
         if down && self.chosen.contains(&key) {
             self.sides.push((key, side));
-        } else if self.sides.iter().any(|(other, _)| *other == key) {
+        } else if self.sides.iter().any(|(other, _)| *other == key) || went_down && self.early.contains(&key) {
+            // The other side is down. Of an early key that is the one which has not been reported.
             return Vec::new();
         }
         self.key(key, down)
@@ -275,7 +277,7 @@ impl Watcher {
         let is_held = |key: &Key| fresh.contains(key) || is_down(*key);
         let (held, up): (_, Vec<_>) = std::mem::take(&mut self.held).into_iter().partition(is_held);
         self.held = held;
-        self.sides.retain(|(key, _)| !up.contains(key));
+        self.sides.retain(|(key, _)| self.held.contains(key) || self.early.contains(key));
         up.into_iter().map(Event::Guess).collect()
     }
 
@@ -661,6 +663,32 @@ mod tests {
         assert_eq!(ctrl(2), []);
         assert_eq!(ctrl(RI_KEY_BREAK), [], "right Ctrl is still held");
         assert_eq!(ctrl(RI_KEY_BREAK | 2), [Up(key("Ctrl"))]);
+    }
+
+    #[test]
+    fn a_missing_shift_scan_code_on_release_is_guessed_within_two_looks() {
+        let shift = key("Shift");
+        let mut watcher = watcher(["Shift"]);
+        assert_eq!(watcher.side(shift, 0x2a, true), [Down(shift)]);
+        assert_eq!(watcher.side(shift, 0, false), []);
+        assert_eq!(watcher.look(|_| false), []);
+        assert_eq!(watcher.look(|_| false), [Guess(shift)]);
+        assert_eq!(watcher.side(shift, 0x36, true), [Down(shift)]);
+        assert_eq!(watcher.side(shift, 0x36, false), [Up(shift)]);
+    }
+
+    #[test]
+    fn releasing_the_other_ctrl_does_not_end_an_early_hold() {
+        let ctrl = key("Ctrl");
+        let mut watcher = Watcher::default();
+        // Left Ctrl was already down when the hotkey was made.
+        watcher.watch(vec![ctrl], |_| true);
+        assert_eq!(watcher.side(ctrl, RI_KEY_E0, true), []);
+        assert_eq!(watcher.side(ctrl, RI_KEY_E0, false), []);
+        assert_eq!(watcher.side(ctrl, RI_KEY_E0, true), [], "left Ctrl never went up");
+        watcher.side(ctrl, RI_KEY_E0, false);
+        watcher.side(ctrl, 0, false);
+        assert_eq!(watcher.side(ctrl, 0, true), [Down(ctrl)]);
     }
 
     #[test]
