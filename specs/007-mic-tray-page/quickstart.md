@@ -56,3 +56,20 @@ With Input 4, Input 5 and the cell Input 4 in A5: no device and no sound. Before
 | Icon | It showed the new state 0 to 30 ms after Voicemeeter had reported it |
 
 Still open: 3 with a real hotkey and by hand in Voicemeeter, 6 with a real hotkey, 7 and 14 with real restarts, because they interrupt the user's sound and desktop; dragging the icon to another place; 16.
+
+### 2027-01-02, second check (T040), first part
+
+While the user played a game, so without real mouse or keys: clicks on the icons and in the windows were messages to them. With Input 4, Input 5 and the cell Input 4 in A5, own looks, and a silent
+WAV file on a virtual cable. Before and after: both strips not muted, the cell off, settings the same. The test files in `mic-trays` were taken away.
+
+| # | Outcome |
+|---|---|
+| 11, part | A chosen device and an own file are used. That it is heard there, and a device that is taken away, were not tried |
+| 12, part | Own colour, picture and own sound are on icon, overlay, page and window, also after starting again. A picture that is missing gives the first colour. Windows' two dialogs were not opened |
+| 13 | Three overlays below each other, each with its name |
+| 17 | More than without mic trays (0.86% of one core): 0.19%, and 0.43% with the overlays at the place of the taskbar. The game covered the taskbar, so the second is to be measured again |
+| 18, part | 108 changes, one every 0.37 s: for each one "is", "icon shows", "overlay shows" and "plays" with the same state, none missing and none twice. After "is", the icon took 1 to 13 ms, the overlay 1 to 4 ms, the sound 5 to 8 ms. Changed with clicks, not with a hotkey or in Voicemeeter |
+| 18a, part | 5 rounds of 50 clicks within 0.2 s: 4 to 6 changes each, because a click while one is pending does nothing. At the end icon, overlay and sound had the state of Voicemeeter |
+| Overlay | It came and changed over the game without taking the focus |
+
+Still open: 2 on dragging, 8, 9 and 19, and what the parts above leave out.

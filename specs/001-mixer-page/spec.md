@@ -240,9 +240,9 @@ on the whole page.
 - **FR-001**: The window MUST have a title bar with the application title and working minimise,
   maximise and close controls, placed as in the sketch. Since [spec 004](../004-system-tray/spec.md), close hides the window in the tray;
   "Exit" there ends the application. Since [spec 005](../005-settings-window/spec.md), the user can choose that close ends it.
-- **FR-002**: The sidebar MUST list Mixer, Audio Flow, Audio Map, Sound Fx and, since [spec 006](../006-hotkeys-page/spec.md), Hotkeys in that order
+- **FR-002**: The sidebar MUST list Mixer, Audio Flow, Audio Map, Sound Fx, Hotkeys ([spec 006](../006-hotkeys-page/spec.md)) and Mic Tray ([spec 007](../007-mic-tray-page/spec.md)) in that order
   and mark the current page. Mixer MUST be the page shown at start.
-- **FR-003**: Mixer, Audio Flow, Sound Fx and Hotkeys MUST be selectable. Audio Map MUST be visible but not selectable until
+- **FR-003**: Mixer, Audio Flow, Sound Fx, Hotkeys and Mic Tray MUST be selectable. Audio Map MUST be visible but not selectable until
   it is built. TODO(AUDIO_MAP): Audio Map is specified after a usable version is running.
 
 **Grid**
@@ -408,7 +408,7 @@ on the whole page.
 ### Out of Scope
 
 - The content of the Audio Flow ([spec 002](../002-audio-flow-page/spec.md)), Sound Fx
-  ([spec 003](../003-sound-fx-page/spec.md)), Hotkeys ([spec 006](../006-hotkeys-page/spec.md)) and Audio Map pages.
+  ([spec 003](../003-sound-fx-page/spec.md)), Hotkeys ([spec 006](../006-hotkeys-page/spec.md)), Mic Tray ([spec 007](../007-mic-tray-page/spec.md)) and Audio Map pages.
 - Changing Voicemeeter's other strip and bus settings: equaliser, compressor, gate, effects, solo, mono,
   panning. Effects are part of [spec 003](../003-sound-fx-page/spec.md).
 - Assigning applications to strips, and Windows per-application volume.

@@ -138,8 +138,8 @@ change, and the new size in its tray menu.
 
 ## Phase 8: Polish
 
-- [ ] T041 [P] Bring the earlier documents into line: the page in the side bar in `specs/001-mixer-page/spec.md`; `mics`, the folder and the log lines in `specs/001-mixer-page/contracts/settings-and-log.md`; FR-001, FR-002 and the assumption about MicTray in `specs/004-system-tray/spec.md` (depends on T040)
-- [ ] T042 [P] In `docs/todo.md`, mark items 2 and 5 as done, take out what is settled about MicTray, and bring "Now" up to date (depends on T040)
+- [X] T041 [P] Bring the earlier documents into line: the page in the side bar in `specs/001-mixer-page/spec.md`; `mics`, the folder and the log lines in `specs/001-mixer-page/contracts/settings-and-log.md`; FR-001, FR-002 and the assumption about MicTray in `specs/004-system-tray/spec.md` (depends on T040)
+- [X] T042 [P] In `docs/todo.md`, mark items 2 and 5 as done, take out what is settled about MicTray, and bring "Now" up to date (depends on T040)
 - [ ] T043 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` once more (depends on T001 to T042)
 - [ ] T044 Refresh the knowledge graph in `graphify-out/` (depends on T043)
 
