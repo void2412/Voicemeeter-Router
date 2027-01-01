@@ -390,6 +390,9 @@ impl Shell {
                 self.open(window, cx);
                 self.show(Page::MicTray, window, cx);
             }
+            // From an icon or a menu that was still there when it was switched off.
+            Event::Mic(number, Change::Click(..) | Change::Mute(..))
+                if !self.settings.read(cx).mics.get(&number).is_some_and(Mic::is_used) => {}
             Event::Mic(number, change) => self.change_mic(number, change, "from its menu", cx),
             Event::Shown(number, state) => self.mics.shown(number, state),
         }
@@ -3329,5 +3332,71 @@ pub mod tests {
         app.settle(cx);
         assert_eq!(app.heard(), [(vec![1], false)]);
         assert_eq!(app.fake.take_writes(), [""; 0], "nothing is muted or unmuted");
+    }
+
+    #[gpui_kit::test]
+    fn an_old_click_or_menu_does_nothing_while_the_mic_tray_is_off(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-off-old", &[MIC], &[]);
+        let is_off = |off: bool| move |mics: &mut BTreeMap<u16, Mic>| mics.get_mut(&1).unwrap().off = off;
+        let mut acted = Vec::new();
+        for muted in [false, true] {
+            for (what, by_menu) in [("click", false), ("menu", true)] {
+                // Right after "Exit", and when its icon should be gone.
+                for later in [false, true] {
+                    app.fake.put("Strip[0].Mute", muted as u8 as f32);
+                    app.change_mics(cx, is_off(false));
+                    app.settle(cx);
+                    app.draw(cx);
+                    let icon = app.icon();
+                    app.fake.take_writes();
+                    let old = if by_menu { from_menu(&icon, !muted) } else { click(&icon) };
+                    let off = Event::Mic(1, Change::Off);
+                    if later {
+                        app.tray_events(cx, vec![off]);
+                        app.settle(cx);
+                        app.tray_events(cx, vec![old]);
+                    } else {
+                        app.tray_events(cx, vec![off, old]);
+                    }
+                    app.settle(cx);
+                    let writes = app.fake.take_writes();
+                    if !writes.is_empty() {
+                        acted.push(format!("{what}, muted: {muted}, later: {later}: {writes:?}"));
+                    }
+                }
+            }
+        }
+        assert!(acted.is_empty(), "{acted:#?}");
+    }
+
+    #[gpui_kit::test]
+    fn the_button_in_the_window_works_while_the_mic_tray_is_off(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-off-button", &[MIC], &[]);
+        app.edit_mic(cx, 1);
+        for off in [false, true] {
+            app.change_mics(cx, |mics| _ = mics.insert(1, Mic { off, ..mic_tray(&[MIC]) }));
+            let place = app.in_mic_window(cx, |window, _| window.find("mic-mute").bounds().center());
+            let window = app.mic_window(cx).unwrap();
+            // Without drawing it here: the user sees what the application has drawn by itself.
+            let press = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| mouse(window, place, &[true, false], cx)).unwrap();
+                app.settle(cx);
+                let writes = app.fake.take_writes();
+                app.fake.put("Strip[0].Mute", 0.);
+                app.fake.put("Bus[6].Mute", 0.);
+                app.settle(cx);
+                writes
+            };
+            assert_eq!(press(cx), ["Strip[0].Mute=1"], "off: {off}");
+            // As the grid in the window does it.
+            app.act(cx, |shell, _, cx| {
+                shell.settings.update(cx, |settings, cx| {
+                    cx.notify();
+                    mics::change(settings, 1, |mic| mic.apply_to.push(STREAM)).unwrap();
+                })
+            });
+            app.settle(cx);
+            assert_eq!(press(cx), ["Bus[6].Mute=1", "Strip[0].Mute=1"], "after another link, off: {off}");
+        }
     }
 }

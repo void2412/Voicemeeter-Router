@@ -76,7 +76,8 @@ impl MicsPage {
             (settings.change(change), before, settings.mics.len())
         });
         match &saved {
-            Ok(()) => log::info!("mic trays: {before} → {now}"),
+            Ok(()) if before != now => log::info!("mic trays: {before} → {now}"),
+            Ok(()) => (),
             Err(e) => log::error!("the mic trays cannot be saved: {e}"),
         }
         self.error = saved.err();
@@ -203,7 +204,7 @@ impl Render for MicsPage {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::app::tests::{WithTray, advance, press_on};
+    use crate::app::tests::{WithTray, advance, press_on, take_log};
     use crate::hotkeys::Target;
     use crate::mixer::Line;
     use crate::tray::Event;
@@ -263,6 +264,22 @@ pub mod tests {
             // Otherwise the focus would be nowhere.
             assert!(app.act(cx, |_, window, _| window.find("add-mic").focused() == Some(true)));
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_switch_is_not_logged_as_added_or_deleted(cx: &mut TestAppContext) {
+        let app = open(cx, "switch-log", &[&[MIC]]);
+        let counts = |app: &WithTray, cx: &mut TestAppContext, id: ElementId| {
+            take_log();
+            app.click(cx, id);
+            take_log().into_iter().filter(|line| line.starts_with("mic trays: ")).collect::<Vec<_>>()
+        };
+        assert_eq!(counts(&app, cx, "add-mic".into()), ["mic trays: 1 → 2"]);
+        for off in [true, false] {
+            assert_eq!(counts(&app, cx, ("mic-on", 1usize).into()), [""; 0], "off: {off}");
+            assert_eq!(saved(&app)[&1].off, off);
+        }
+        assert_eq!(counts(&app, cx, ("mic-delete", 2usize).into()), ["mic trays: 2 → 1"]);
     }
 
     #[gpui_kit::test]

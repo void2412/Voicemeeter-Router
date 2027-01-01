@@ -15,8 +15,9 @@
 | `Mic.output` | Id and name of a playback device, or none | None: as Windows' volume mixer says | None |
 | `Mic.off` | Yes or no | Written only if yes | No |
 
-- **Complete**: it has at least one target. Only complete ones that are not off have an icon, an overlay and sounds. Below, and for the names on the overlays, one that is off counts as not complete; only its stamp and
-  the baseline of its sounds go on.
+- **Complete**: it has at least one target. Only complete ones that are not off have an icon, an overlay and sounds. Below, and for the names on the overlays, one that is off counts as not complete; only its stamp,
+  the baseline of its sounds and the button Mute or Unmute of its window go on, with the notification if Voicemeeter does not carry that out. A Click, Mute or Unmute from its icon or menu that
+  comes too late does nothing.
 - A file name has no folder in it, and the file is in the folder `mic-trays`. A missing or damaged file is no error: the built-in tone, or the first colour, is used and the window
   says so.
 

@@ -116,7 +116,7 @@ Title: Mic Tray. From top to bottom:
 
 ## The overlay
 
-| State | One mic tray with links | More than one, whether their overlays are on or off |
+| State | One mic tray with links that is not switched off | More than one, whether their overlays are on or off |
 |---|---|---|
 | Muted | Mic muted | *name* muted |
 | Live | Mic live | *name* live |

@@ -152,7 +152,8 @@ With several mic trays, the user gives each its own colours or pictures, so that
 ### Edge Cases
 
 - A mic tray is linked to nothing, because it was just added or its last link was taken away: it has no icon, overlay or sounds, and its line says what is missing.
-- A mic tray is switched off while what it is linked to is muted: that stays muted. Hotkeys and the Mixer page still work for it.
+- A mic tray is switched off while what it is linked to is muted: that stays muted. Hotkeys, the Mixer page and the button in its window still work for it. A click or a menu from before does
+  nothing, and a sound that has begun is played to its end.
 - Several mic trays are linked to the same strip: all of them show its state, and each can change it.
 - A cell is empty (off): it counts as muted, and unmuting sends the strip to that bus, as with a hotkey.
 - A strip is muted and a mic tray is linked only to one of its cells that is on: it says live, although nothing is heard, because the strip itself is muted. The
@@ -267,7 +268,7 @@ With several mic trays, the user gives each its own colours or pictures, so that
 
 - **FR-024**: All settings of this page MUST be in the application's settings file, in a form that can be read and edited by hand. Chosen pictures and sounds MUST be
   kept as files beside it.
-- **FR-025**: Without a mic tray that is linked to something, the application MUST behave as before this feature, and use nothing for it.
+- **FR-025**: Without a mic tray that is linked to something and not switched off, the application MUST behave as before this feature, and use nothing for it.
 
 ### Not in This Feature
 
@@ -282,7 +283,7 @@ With several mic trays, the user gives each its own colours or pictures, so that
 
 ### Key Entities
 
-- **Mic tray**: one or more links, the look for muted and for live, an overlay (on or off, place, size), and its sounds (on or off, one for muted, one for live, their
+- **Mic tray**: whether it is used, one or more links, the look for muted and for live, an overlay (on or off, place, size), and its sounds (on or off, one for muted, one for live, their
   output).
 - **Link**: a strip, a bus or a cell, as what a hotkey applies to.
 - **Look**: a colour or a picture.

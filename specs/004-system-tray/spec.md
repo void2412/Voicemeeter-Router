@@ -140,7 +140,7 @@ The user ticks "Start with Windows" in the tray menu. From then on the applicati
 
 **The icon**
 
-- **FR-001**: While the application runs, it MUST have exactly one icon of its own in the tray, beside one for each mic tray
+- **FR-001**: While the application runs, it MUST have exactly one icon of its own in the tray, beside one for each mic tray in use
   ([spec 007](../007-mic-tray-page/spec.md)). The icon MUST disappear when the
   application ends normally, and MUST come back by itself when the Windows taskbar restarts.
 - **FR-002**: This icon MUST have a different look while Voicemeeter is not connected. Both looks MUST be recognisable on a

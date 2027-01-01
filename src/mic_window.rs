@@ -1040,6 +1040,33 @@ pub mod tests {
     }
 
     #[gpui_kit::test]
+    fn only_what_is_chosen_now_is_told(cx: &mut TestAppContext) {
+        let (app, _folder) = open_with_files(cx, "window-last", Some("damaged"));
+        let told = |cx: &mut TestAppContext| {
+            app.in_mic_window(cx, |window, _| {
+                [0usize, 1, 2, 3].map(|i| Some(window.try_find(("mic-gone", i))?.label()?.to_owned()))
+            })
+        };
+        let unusable = Some(UNUSABLE.to_owned());
+        let (missing, damaged) = (Look::Picture("gone.png".into()), Look::Picture("picture-1.png".into()));
+        // The first file is still looked at when the second is chosen.
+        for (looks, expected) in [
+            ([&missing, &damaged], unusable.clone()),
+            ([&damaged, &missing], Some(MISSING.to_owned())),
+            ([&damaged, &Mic::default().live], None),
+        ] {
+            for look in looks {
+                let change = Change::Look(false, look.clone());
+                app.shell.update(cx, |shell, cx| shell.change_mic(1, change, "", cx)).unwrap();
+            }
+            advance(cx, 20);
+            assert_eq!(told(cx), [unusable.clone(), unusable.clone(), expected, unusable.clone()], "{looks:?}");
+        }
+        app.click(cx, "add-mic");
+        assert_eq!(told(cx), [None, None, None, None], "another mic tray");
+    }
+
+    #[gpui_kit::test]
     fn a_screen_reader_says_that_a_file_is_missing(cx: &mut TestAppContext) {
         let (app, _folder) = open_with_files(cx, "window-read-out", None);
         let said = app.in_mic_window(cx, |window, _| {
