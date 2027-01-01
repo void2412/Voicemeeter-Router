@@ -1,0 +1,14 @@
+# Ignored files that Orca and Claude Code copy into a new worktree.
+# One path per line, no comments behind a path.
+
+# Claude Code permissions of this computer
+.claude/settings.local.json
+
+# Knowledge graph, so a new worktree can query it at once
+# Not .graphify_root: it holds the full path of this folder
+graphify-out/graph.json
+graphify-out/manifest.json
+graphify-out/GRAPH_REPORT.md
+graphify-out/.graphify_labels.json
+graphify-out/.graphify_python
+graphify-out/cache

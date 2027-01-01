@@ -1,9 +1,11 @@
-installed: []
+installed:
+- graphify
 settings:
   auto_execute_hooks: true
 hooks:
   after_implement:
-  # Local hook (no installed extension). Constitution: Development Workflow, knowledge graph upkeep.
+  # Local hook, not part of the speckit-graphifyy add-on (its uninstall.sh would remove this one too).
+  # Constitution: Development Workflow, knowledge graph upkeep.
   # Command has no dots on purpose: Spec Kit rewrites "." to "-" when building the invocation.
   - extension: graphify
     command: graphify --update
@@ -11,4 +13,31 @@ hooks:
     optional: false
     prompt: Refresh the graphify knowledge graph with the implementation changes?
     description: Incrementally update graphify-out/ after /speckit-implement
+    condition: null
+  before_plan:
+  - extension: graphify
+    command: speckit.graphify.context
+    enabled: true
+    optional: true
+    priority: 5
+    prompt: Generate graphify codebase context before planning?
+    description: Ground the plan in the existing dependency graph
+    condition: null
+  before_tasks:
+  - extension: graphify
+    command: speckit.graphify.context
+    enabled: true
+    optional: true
+    priority: 5
+    prompt: Generate graphify codebase context before task generation?
+    description: Verify task parallelism against real dependency edges
+    condition: null
+  before_implement:
+  - extension: graphify
+    command: speckit.graphify.context
+    enabled: true
+    optional: true
+    priority: 5
+    prompt: Generate graphify codebase context before implementation?
+    description: Pre-resolve per-task blast radius before parallel execution
     condition: null
