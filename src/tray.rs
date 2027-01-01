@@ -4,7 +4,7 @@
 
 use crate::app::TITLE;
 use crate::mic_art::{self, Rgb};
-use crate::mics::{Change, Stamp, State};
+use crate::mics::{Change, Mic, Stamp, State};
 use crate::mixer::Connection;
 use crate::startup::Startup;
 use gpui_kit::{App, Window};
@@ -16,10 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, MONITOR_DEFAULTTONULL,
-    MonitorFromWindow,
-};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
@@ -95,6 +92,8 @@ pub trait Tray {
     fn set_look(&self, look: Look);
     /// All mic trays that have an icon.
     fn set_mics(&self, mics: Vec<MicIcon>);
+    /// What the menus of the mic trays show besides that.
+    fn set_menus(&self, mics: BTreeMap<u16, Mic>);
     fn notify(&self, text: &str);
     fn hide(&self, window: &Window, cx: &mut App);
     /// Also brings it to the front.
@@ -113,6 +112,7 @@ struct Shared {
     added: AtomicBool,
     look: Mutex<Option<Look>>,
     mics: Mutex<Vec<MicIcon>>,
+    menus: Mutex<BTreeMap<u16, Mic>>,
     notices: Mutex<Vec<String>>,
 }
 
@@ -166,6 +166,10 @@ impl Tray for Windows {
     fn set_mics(&self, mics: Vec<MicIcon>) {
         *self.shared.mics.lock().unwrap() = mics;
         self.post(REFRESH);
+    }
+
+    fn set_menus(&self, mics: BTreeMap<u16, Mic>) {
+        *self.shared.menus.lock().unwrap() = mics;
     }
 
     fn notify(&self, text: &str) {
@@ -276,6 +280,11 @@ enum Entry {
         /// What is sent if the user chooses it.
         event: Option<Event>,
     },
+    /// Opens more of them.
+    Sub {
+        text: String,
+        entries: Vec<Entry>,
+    },
 }
 
 fn item(text: &str, event: impl Into<Option<Event>>) -> Entry {
@@ -293,8 +302,16 @@ fn own_entries(startup: bool) -> Vec<Entry> {
 }
 
 /// The entries in the menu of a mic tray. `startup`: whether the application starts with Windows.
-fn entries(mic: &MicIcon, startup: bool) -> Vec<Entry> {
+fn entries(mic: &MicIcon, settings: &Mic, startup: bool) -> Vec<Entry> {
     let mute = mic.state != State::Muted;
+    let change = |text: &str, tick, grey, change| {
+        let (text, event) = (text.into(), Some(Event::Mic(mic.number, change)));
+        Entry::Item { text, tick, grey, bold: false, event }
+    };
+    let size = |size: u16| {
+        let text = format!("{size}%{}", if size == Mic::default().size { " (default)" } else { "" });
+        change(&text, size == settings.size, false, Change::Size(size))
+    };
     vec![
         Entry::Item { text: mic.text(usize::MAX), tick: false, grey: true, bold: false, event: None },
         Entry::Item {
@@ -304,6 +321,14 @@ fn entries(mic: &MicIcon, startup: bool) -> Vec<Entry> {
             bold: true,
             event: Some(Event::Mic(mic.number, Change::Mute(mute, mic.stamp))),
         },
+        Entry::Separator,
+        change("Show overlay", settings.overlay, false, Change::Overlay(!settings.overlay)),
+        Entry::Sub {
+            text: format!("Overlay size ({}%)", settings.size),
+            entries: [60, 75, 100, 125, 150, 175, 200, 250, 300].map(size).into(),
+        },
+        change("Bring overlay here", false, false, Change::Bring),
+        change("Reset overlay position", false, !settings.overlay, Change::ResetPlace),
         Entry::Separator,
         item("Mic Tray page", Event::MicPage),
         startup_item(startup),
@@ -687,26 +712,11 @@ impl Taskbar for Real {
 /// The caller has to destroy it.
 fn make_icon(picture: &tiny_skia::Pixmap) -> windows::core::Result<HICON> {
     let (width, height) = (picture.width() as i32, picture.height() as i32);
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            // From the top down.
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    // Blue first, and each row of the mask has whole words.
-    let pixels: Vec<u8> = picture.data().as_chunks::<4>().0.iter().flat_map(|[r, g, b, a]| [*b, *g, *r, *a]).collect();
+    // Each row has whole words.
     let mask = vec![0u8; (width as usize).div_ceil(16) * 2 * height as usize];
-    // SAFETY: `bits` has room for exactly `pixels`, `mask` is as large as its bitmap, and Windows copies both bitmaps.
+    // SAFETY: `mask` is as large as its bitmap, and Windows copies both bitmaps.
     unsafe {
-        let mut bits = std::ptr::null_mut();
-        let colour = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+        let colour = mic_art::bitmap(picture)?;
         let mask = CreateBitmap(width, height, 1, 1, Some(mask.as_ptr().cast()));
         let icon =
             CreateIconIndirect(&ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: colour, ..Default::default() });
@@ -818,7 +828,10 @@ impl Thread {
         let startup = Startup::new().is_ok_and(|startup| startup.is_on());
         let entries = match menu {
             Menu::Own => own_entries(startup),
-            Menu::Mic(mic) => entries(mic, startup),
+            Menu::Mic(mic) => {
+                let settings = self.icons.shared.menus.lock().unwrap().get(&mic.number).cloned();
+                entries(mic, &settings.unwrap_or_default(), startup)
+            }
         };
         match self.choose(&entries, x, y) {
             Ok(Some(event)) => {
@@ -837,17 +850,8 @@ impl Thread {
         // SAFETY: the menu lives until the end of this block, and its window belongs to this thread.
         unsafe {
             let menu = CreatePopupMenu()?;
-            let filled = (1..).zip(entries).try_for_each(|(number, entry)| {
-                let Entry::Item { text, tick, grey, bold, .. } = entry else {
-                    return AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                };
-                let tick = if *tick { MF_CHECKED } else { MF_UNCHECKED };
-                let grey = if *grey { MF_GRAYED } else { MF_ENABLED };
-                // A single one would underline the next letter.
-                let text = HSTRING::from(text.replace('&', "&&"));
-                AppendMenuW(menu, MF_STRING | tick | grey, number, &text)?;
-                if *bold { SetMenuDefaultItem(menu, number as u32, 0) } else { Ok(()) }
-            });
+            let mut events = Vec::new();
+            let filled = fill(menu, entries, &mut events);
             // Without these two the menu would stay open after a click elsewhere (Microsoft's documentation).
             _ = SetForegroundWindow(window);
             let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
@@ -856,12 +860,38 @@ impl Thread {
             _ = DestroyMenu(menu);
             filled?;
             // 0 if the user has chosen nothing.
-            Ok(match (chosen.0 as usize).checked_sub(1).and_then(|index| entries.get(index)) {
-                Some(Entry::Item { event, .. }) => *event,
-                _ => None,
-            })
+            Ok((chosen.0 as usize).checked_sub(1).and_then(|index| events.get(index).copied().flatten()))
         }
     }
+}
+
+/// The number of an item, also in a menu within this one, is that of its event in `events`, counted from 1.
+unsafe fn fill(menu: HMENU, entries: &[Entry], events: &mut Vec<Option<Event>>) -> windows::core::Result<()> {
+    // A single one would underline the next letter.
+    let plain = |text: &str| HSTRING::from(text.replace('&', "&&"));
+    for entry in entries {
+        // SAFETY: the menus live until the caller destroys `menu`, which has the others in it.
+        unsafe {
+            match entry {
+                Entry::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, None)?,
+                Entry::Sub { text, entries } => {
+                    let sub = CreatePopupMenu()?;
+                    AppendMenuW(menu, MF_POPUP, sub.0 as usize, &plain(text))?;
+                    fill(sub, entries, events)?;
+                }
+                Entry::Item { text, tick, grey, bold, event } => {
+                    events.push(*event);
+                    let tick = if *tick { MF_CHECKED } else { MF_UNCHECKED };
+                    let grey = if *grey { MF_GRAYED } else { MF_ENABLED };
+                    AppendMenuW(menu, MF_STRING | tick | grey, events.len(), &plain(text))?;
+                    if *bold {
+                        SetMenuDefaultItem(menu, events.len() as u32, 0)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
@@ -886,11 +916,13 @@ pub mod fake {
         pub calls: RefCell<Vec<String>>,
         /// Each list of mic trays it was told.
         pub mics: RefCell<Vec<Vec<MicIcon>>>,
+        pub menus: RefCell<BTreeMap<u16, Mic>>,
     }
 
     impl Fake {
         pub fn new() -> Self {
-            Self { added: Cell::new(true), calls: RefCell::default(), mics: RefCell::default() }
+            let added = Cell::new(true);
+            Self { added, calls: RefCell::default(), mics: RefCell::default(), menus: RefCell::default() }
         }
 
         /// What was wanted since the last time.
@@ -912,6 +944,9 @@ pub mod fake {
         }
         fn set_mics(&self, mics: Vec<MicIcon>) {
             self.mics.borrow_mut().push(mics);
+        }
+        fn set_menus(&self, mics: BTreeMap<u16, Mic>) {
+            self.menus.replace(mics);
         }
         fn notify(&self, text: &str) {
             self.note(text);
@@ -1165,7 +1200,7 @@ mod tests {
         ] {
             for startup in [false, true] {
                 let mic = mic(1, state);
-                let mut entries = entries(&mic, startup);
+                let mut entries = entries(&mic, &Mic::default(), startup);
                 // What a grey entry would do does not matter.
                 if let (None, Some(Entry::Item { event, grey: true, .. })) = (other, entries.get_mut(1)) {
                     *event = None;
@@ -1186,6 +1221,68 @@ mod tests {
                 assert!(entries.starts_with(&first), "{entries:#?}");
                 assert!(entries.ends_with(&last), "{entries:#?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_menu_has_the_settings_of_the_overlay() {
+        let change = |text: &str, tick, grey, change| {
+            let (text, event) = (text.to_owned(), Some(Event::Mic(1, change)));
+            Entry::Item { text, tick, grey, bold: false, event }
+        };
+        for (overlay, size) in [(true, 100), (false, 82), (true, 300)] {
+            let sizes = [
+                (60, "60%"),
+                (75, "75%"),
+                (100, "100% (default)"),
+                (125, "125%"),
+                (150, "150%"),
+                (175, "175%"),
+                (200, "200%"),
+                (250, "250%"),
+                (300, "300%"),
+            ];
+            let expected = [
+                change("Show overlay", overlay, false, Change::Overlay(!overlay)),
+                Entry::Sub {
+                    text: format!("Overlay size ({size}%)"),
+                    entries: sizes.map(|(n, text)| change(text, n == size, false, Change::Size(n))).into(),
+                },
+                change("Bring overlay here", false, false, Change::Bring),
+                change("Reset overlay position", false, !overlay, Change::ResetPlace),
+                Entry::Separator,
+            ];
+            let entries = entries(&mic(1, Live), &Mic { overlay, size, ..Default::default() }, false);
+            assert_eq!(entries[3..8], expected);
+        }
+    }
+
+    #[test]
+    fn each_entry_sends_its_own_event() {
+        // Without opening it.
+        unsafe {
+            let (menu, mut events) = (CreatePopupMenu().unwrap(), Vec::new());
+            let entries = entries(&mic(1, Live), &Mic::default(), false);
+            fill(menu, &entries, &mut events).unwrap();
+            let mut wanted = Vec::new();
+            for (place, entry) in entries.iter().enumerate() {
+                match entry {
+                    Entry::Separator => (),
+                    Entry::Item { event, .. } => wanted.push((menu, place, *event)),
+                    Entry::Sub { entries, .. } => {
+                        let sub = GetSubMenu(menu, place as i32);
+                        wanted.extend(entries.iter().enumerate().map(|(place, entry)| match entry {
+                            Entry::Item { event, .. } => (sub, place, *event),
+                            other => panic!("{other:?}"),
+                        }));
+                    }
+                }
+            }
+            assert_eq!(wanted.len(), 17);
+            for (menu, place, event) in wanted {
+                assert_eq!(events[GetMenuItemID(menu, place as i32) as usize - 1], event);
+            }
+            DestroyMenu(menu).unwrap();
         }
     }
 

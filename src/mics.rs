@@ -196,6 +196,25 @@ pub enum Change {
     Click(State, Stamp),
     /// "Mute", or "Unmute" if false.
     Mute(bool, Stamp),
+    /// Whether it is shown.
+    Overlay(bool),
+    /// In percent.
+    Size(u16),
+    /// Brings the overlay onto the screen with the mouse.
+    Bring,
+    ResetPlace,
+}
+
+impl Change {
+    /// What it changes in the settings.
+    pub fn apply(self, mic: &mut Mic) {
+        match self {
+            Self::Overlay(on) => mic.overlay = on,
+            Self::Size(size) => mic.size = size,
+            Self::ResetPlace => mic.place = None,
+            Self::Click(..) | Self::Mute(..) | Self::Bring => (),
+        }
+    }
 }
 
 /// What is known of the mic trays while the application runs. `mics` are always those of the settings, as they are now.
@@ -263,15 +282,17 @@ impl Trays {
     /// Returns whether it was carried out, and not dropped because it was meant for something else.
     pub fn act(&mut self, number: u16, change: Change, mics: &BTreeMap<u16, Mic>, mixer: &mut Mixer) -> bool {
         let (Some(mic), Some(tray)) = (mics.get(&number), self.trays.get_mut(&number)) else { return false };
-        let (Change::Click(_, stamp) | Change::Mute(_, stamp)) = change;
+        let (Change::Click(_, stamp) | Change::Mute(_, stamp)) = change else { return false };
         if stamp != tray.stamp || tray.links != mic.apply_to || mic.state(mixer) == State::Unknown {
             return false;
         }
         let clicked = tray.wish.as_ref().filter(|wish| wish.by_click && wish.asked == tray.asked(mixer));
         let mute = match change {
             Change::Mute(mute, _) => mute,
-            Change::Click(State::Unknown, _) => return false,
-            Change::Click(shown, _) => clicked.map_or(shown == State::Live, |wish| !wish.mute),
+            Change::Click(shown, _) if shown != State::Unknown => {
+                clicked.map_or(shown == State::Live, |wish| !wish.mute)
+            }
+            _ => return false,
         };
         tray.links.iter().for_each(|target| mixer.set_mute(*target, mute));
         let by_click = matches!(change, Change::Click(..));

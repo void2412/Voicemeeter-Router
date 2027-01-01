@@ -15,6 +15,7 @@ use crate::mics::{Change, Mic, Stamp, Trays};
 use crate::mics_page::{self, Edit, MicsPage};
 use crate::mixer::{Cell, Connection, Line, Mixer};
 use crate::mixer_page::{AddEffects, MixerPage};
+use crate::overlay::{Overlay, Overlays, Placed};
 use crate::programs::Programs;
 use crate::properties;
 use crate::remote::{ConnectError, Remote};
@@ -30,7 +31,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyView, AnyWindowHandle, App, Context, Entity, StyleRefinement, WeakEntity, Window, div, px, rgb};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -125,6 +126,10 @@ pub struct Shell {
     mics: Trays,
     /// What the tray was told last about the mic trays.
     mic_icons: Vec<MicIcon>,
+    mic_menus: BTreeMap<u16, Mic>,
+    overlays: Option<Rc<dyn Overlays>>,
+    /// What they were told last.
+    shown_overlays: Vec<Overlay>,
     /// Only in the tray. `visible` is also false while minimized or on another virtual desktop.
     hidden: bool,
     /// Since when it is hidden without an icon.
@@ -297,6 +302,9 @@ impl Shell {
             look: None,
             mics: Trays::default(),
             mic_icons: Vec::new(),
+            mic_menus: BTreeMap::new(),
+            overlays: None,
+            shown_overlays: Vec::new(),
             hidden: false,
             unseen: None,
             warning,
@@ -315,6 +323,10 @@ impl Shell {
         if hidden {
             log::info!("started hidden");
         }
+    }
+
+    pub fn use_overlays(&mut self, overlays: Rc<dyn Overlays>) {
+        self.overlays = Some(overlays);
     }
 
     pub fn use_keys(&mut self, keys: Rc<dyn Keys>) {
@@ -370,6 +382,18 @@ impl Shell {
     /// Does what the user wants from a mic tray. `place`: where "Mute" and "Unmute" are, for the log.
     pub fn change_mic(&mut self, number: u16, change: Change, place: &str, cx: &mut Context<Self>) {
         let mics = self.settings.read(cx).mics.clone();
+        match change {
+            Change::Click(..) | Change::Mute(..) => (),
+            Change::Bring => {
+                let Some(mic) = mics.get(&number) else { return };
+                let overlay = overlay(number, mic, &mics, self.mixer.read(cx));
+                if let Some(overlays) = &self.overlays {
+                    overlays.bring(overlay);
+                }
+                return;
+            }
+            _ => return self.set_mic(number, |mic| change.apply(mic), cx),
+        }
         let done = self.mixer.update(cx, |mixer, cx| {
             cx.notify();
             self.mics.act(number, change, &mics, mixer)
@@ -379,16 +403,52 @@ impl Shell {
         }
         self.hotkeys.forget(&mics[&number].apply_to);
         let what = match change {
-            Change::Click(..) => "clicked".into(),
             Change::Mute(true, _) => format!("muted {place}"),
             Change::Mute(false, _) => format!("unmuted {place}"),
+            _ => "clicked".into(),
         };
         log::info!("mic tray {number}: {what}");
     }
 
-    /// Keeps the icons of the mic trays right. Call it after each step of the mixer.
+    /// Changes its settings from outside the window, so a failure becomes a notification.
+    fn set_mic(&mut self, number: u16, change: impl FnOnce(&mut Mic), cx: &mut Context<Self>) {
+        let saved = self.settings.update(cx, |settings, cx| {
+            if !settings.mics.contains_key(&number) {
+                return Ok(());
+            }
+            cx.notify();
+            settings.change(|settings| _ = settings.mics.get_mut(&number).map(change))
+        });
+        let Err(e) = saved else { return };
+        log::error!("mic tray {number} cannot be saved: {e}");
+        if let Some(tray) = &self.tray {
+            tray.notify(&tray::fit(&format!("It cannot be saved: {e}"), "", 255));
+        }
+        // An overlay that was dragged goes back.
+        if let Some(overlays) = &self.overlays {
+            overlays.show(self.shown_overlays.clone());
+        }
+    }
+
+    /// An overlay was dragged, or brought to the mouse.
+    pub fn placed(&mut self, placed: Placed, _: &mut Window, cx: &mut Context<Self>) {
+        let change = |mic: &mut Mic| (mic.overlay, mic.size, mic.place) = (true, placed.size, Some(placed.place));
+        self.set_mic(placed.number, change, cx);
+    }
+
+    /// Keeps the icons and the overlays of the mic trays right. Call it after each step of the mixer.
     fn step_mics(&mut self, cx: &mut Context<Self>) {
         let (mixer, mics) = (self.mixer.read(cx), &self.settings.read(cx).mics);
+        let shown = mics.iter().filter(|(_, mic)| mic.overlay && !mic.apply_to.is_empty());
+        let shown: Vec<_> = shown.map(|(number, mic)| overlay(*number, mic, mics, mixer)).collect();
+        if let Some(overlays) = self.overlays.as_ref().filter(|_| shown != self.shown_overlays) {
+            overlays.show(shown.clone());
+            self.shown_overlays = shown;
+        }
+        if let Some(tray) = self.tray.as_ref().filter(|_| *mics != self.mic_menus) {
+            tray.set_menus(mics.clone());
+            self.mic_menus = mics.clone();
+        }
         for (number, mute) in self.mics.step(mics, mixer) {
             let what = if mute { "mute" } else { "unmute" };
             let text = format!(": Voicemeeter did not carry out the {what}.");
@@ -925,6 +985,18 @@ impl Shell {
     }
 }
 
+/// The overlay of this mic tray, whether it is switched on or not.
+fn overlay(number: u16, mic: &Mic, mics: &BTreeMap<u16, Mic>, mixer: &Mixer) -> Overlay {
+    let several = mics.values().filter(|mic| !mic.apply_to.is_empty()).count() > 1;
+    let first = mic.apply_to.first().filter(|_| several);
+    let name = first.map(|target| match target {
+        Target::Line(line) => mixer.title(*line),
+        Target::Cell(..) => names(&[*target], mixer),
+    });
+    let state = mic.state(mixer);
+    Overlay { number, name, state, colour: mic_art::colour_of(mic, state), size: mic.size, place: mic.place }
+}
+
 #[cfg(test)]
 impl Shell {
     /// Every type, 100 items in all, an equalizer on for all buses, and more on for the first strip.
@@ -1042,6 +1114,7 @@ pub mod tests {
     use crate::keys::fake::{Fake as FakeKeys, key};
     use crate::mic_art;
     use crate::mics::{self, Change, Mic, Stamp, Trays};
+    use crate::overlay::{Overlay, Placed, fake::Fake as FakeOverlays};
     use crate::programs::{Item, fake::Fake as FakePrograms};
     use crate::remote::fake::Fake;
     use crate::remote::{Kind, Output, Stage};
@@ -1318,6 +1391,7 @@ pub mod tests {
         /// Weak, so that it goes away with the window.
         pub shell: WeakEntity<Shell>,
         tray: Rc<FakeTray>,
+        pub overlays: Rc<FakeOverlays>,
         pub keys: Rc<FakeKeys>,
         pub fake: Arc<Fake>,
         devices: Arc<FakeDevices>,
@@ -1340,19 +1414,21 @@ pub mod tests {
             let devices = Arc::new(FakeDevices::new(original_name));
             devices.buffers.lock().unwrap()[5] = 6144;
             cx.update(gpui_kit::init);
-            let keys = Rc::new(FakeKeys::default());
+            let (keys, overlays) = (Rc::new(FakeKeys::default()), Rc::new(FakeOverlays::default()));
+            let shown = overlays.clone();
             let (remote, names, icon, watched) = (fake.clone(), devices.clone(), tray.clone(), keys.clone());
             let window = cx.open_window(size(px(1500.), px(900.)), |window, cx| {
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(Ok(remote), Some(names), None, settings, window, cx);
                     shell.use_tray(icon, hidden);
+                    shell.use_overlays(shown);
                     shell.use_keys(watched);
                     shell
                 });
                 Root::new(shell, window, cx)
             });
             let (window, shell) = (window.into(), shell(cx, window.into()).downgrade());
-            let this = Self { window, shell, tray, keys, fake, devices, path };
+            let this = Self { window, shell, tray, overlays, keys, fake, devices, path };
             if hidden {
                 this.see(cx, false);
             }
@@ -2796,5 +2872,106 @@ pub mod tests {
             })
             .detach();
         });
+    }
+
+    impl WithTray {
+        /// What the overlays were told since the last time: number, text and size of each.
+        fn overlays(&self) -> Vec<Vec<(u16, String, u16)>> {
+            let text = |overlay: &Overlay| {
+                let (name, state) = mic_art::words(overlay.name.as_deref(), overlay.state);
+                (overlay.number, format!("{name}{state}"), overlay.size)
+            };
+            self.overlays.shown.take().iter().map(|all| all.iter().map(text).collect()).collect()
+        }
+
+        fn mic(&self, cx: &mut TestAppContext, number: u16) -> Mic {
+            self.act(cx, |shell, _, cx| shell.settings.read(cx).mics[&number].clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_overlay_says_the_state_without_the_icon(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "overlay", &[MIC], &[]);
+        let one = |text: &str| vec![(1, text.to_owned(), 100)];
+        assert_eq!(app.overlays(), [one("Mic live")]);
+        // The tray never answers, as while it waits for the taskbar. The window is hidden.
+        app.close(cx);
+        app.fake.put("Strip[0].Mute", 1.);
+        app.settle(cx);
+        assert_eq!(app.overlays(), [one("Mic muted")], "each state once, and nothing while nothing changes");
+        app.change_mics(cx, |mics| mics.get_mut(&1).unwrap().overlay = false);
+        assert_eq!(app.overlays(), [[]]);
+        app.change_mics(cx, |mics| _ = mics.insert(2, mic_tray(&[])));
+        assert!(app.overlays().is_empty(), "without links it does not count");
+        // The name, also if only one of the overlays is on.
+        app.change_mics(cx, |mics| {
+            mics.get_mut(&2).unwrap().apply_to = vec![Target::Cell(0, 5)];
+            mics.insert(3, mic_tray(&[Target::Line(Line::Bus(6)), MIC]));
+        });
+        let shown = app.overlays.shown.take().pop().unwrap();
+        let expected = app.act(cx, |shell, _, cx| {
+            let mixer = shell.mixer.read(cx);
+            [names(&[Target::Cell(0, 5)], mixer), mixer.title(Line::Bus(6))]
+        });
+        assert_eq!(shown.iter().map(|overlay| overlay.name.clone().unwrap()).collect::<Vec<_>>(), expected);
+        app.change_mics(cx, |mics| _ = mics.remove(&1));
+        assert!(app.overlays().is_empty(), "still two, and its own was off");
+        app.change_mics(cx, |mics| _ = mics.remove(&2));
+        assert_eq!(app.overlays.shown.take().pop().unwrap()[0].name, None);
+        app.fake.state().online = false;
+        app.settle(cx);
+        assert_eq!(app.overlays(), [[(3, "Unknown".to_owned(), 100)]]);
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_changes_the_overlay(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "overlay-menu", &[MIC], &[]);
+        app.change_mics(cx, |mics| _ = mics.insert(2, mic_tray(&[MIC])));
+        let (icons, other) = (app.tray.mics.borrow().len(), app.mic(cx, 2));
+        let menu = |cx: &mut TestAppContext, change| app.tray_events(cx, vec![Event::Mic(1, change)]);
+        menu(cx, Change::Size(250));
+        menu(cx, Change::Overlay(false));
+        assert_eq!((app.mic(cx, 1).size, app.mic(cx, 1).overlay), (250, false));
+        assert_eq!(app.tray.menus.borrow()[&1], app.mic(cx, 1), "the next menu shows it");
+        app.overlays.shown.take();
+        // Also while it is off.
+        menu(cx, Change::Bring);
+        let brought = app.overlays.brought.take();
+        assert_eq!(brought.iter().map(|overlay| (overlay.number, overlay.size)).collect::<Vec<_>>(), [(1, 250)]);
+        assert!(!app.mic(cx, 1).overlay, "only when it is there");
+        let placed = Placed { number: 1, size: 250, place: (-900, 80) };
+        app.act(cx, |shell, window, cx| shell.placed(placed, window, cx));
+        let mic = app.mic(cx, 1);
+        assert_eq!((mic.overlay, mic.size, mic.place), (true, 250, Some((-900, 80))));
+        assert_eq!(app.overlays.shown.take().pop().unwrap()[0].place, Some((-900, 80)));
+        menu(cx, Change::ResetPlace);
+        assert_eq!((app.mic(cx, 1).place, app.mic(cx, 1).size), (None, 250));
+        assert_eq!(app.mic(cx, 2), other, "only this one");
+        assert_eq!(app.tray.mics.borrow().len(), icons, "the icons stay as they are");
+        // What was open when it was deleted.
+        app.change_mics(cx, |mics| _ = mics.remove(&1));
+        menu(cx, Change::Overlay(true));
+        menu(cx, Change::Bring);
+        app.act(cx, |shell, window, cx| shell.placed(placed, window, cx));
+        assert!(app.overlays.brought.take().is_empty());
+        assert_eq!(app.act(cx, |shell, _, cx| shell.settings.read(cx).mics.len()), 1);
+    }
+
+    #[gpui_kit::test]
+    fn an_overlay_goes_back_if_it_cannot_be_saved(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "overlay-refused", &[MIC], &[]);
+        let before = app.mic(cx, 1);
+        let told = app.overlays.shown.take();
+        app.tray.take();
+        // A folder in the place of the file.
+        std::fs::remove_file(&app.path).unwrap();
+        std::fs::create_dir(&app.path).unwrap();
+        let placed = Placed { number: 1, size: 200, place: (5, 5) };
+        app.act(cx, |shell, window, cx| shell.placed(placed, window, cx));
+        let calls = app.tray.take();
+        std::fs::remove_dir(&app.path).unwrap();
+        assert!(matches!(&calls[..], [call] if call.starts_with("It cannot be saved: ")), "{calls:?}");
+        assert_eq!(app.mic(cx, 1), before);
+        assert_eq!(app.overlays.shown.take(), told);
     }
 }
