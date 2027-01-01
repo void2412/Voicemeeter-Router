@@ -7,8 +7,10 @@ use crate::flow_page::{Dots, FlowPage, Lines};
 use crate::fx;
 use crate::fx_page::FxPage;
 use crate::hotkeys::{self, Command, Target};
-use crate::hotkeys_page::{Choosing, HotkeysPage};
+use crate::hotkeys_page::{Choosing, HotkeysPage, names};
 use crate::keys::{self, Keys};
+use crate::mic_art;
+use crate::mics::{self, Change, Mic, Trays};
 use crate::mixer::{Cell, Connection, Line, Mixer};
 use crate::mixer_page::{AddEffects, MixerPage};
 use crate::programs::Programs;
@@ -17,7 +19,7 @@ use crate::remote::{ConnectError, Remote};
 use crate::settings::{SavedFormat, Settings, WindowsRename};
 use crate::settings_window::{self, SettingsWindow};
 use crate::sources::{Sources, find_missing, read_icons};
-use crate::tray::{Event, Look, STILL_RUNNING, Tray};
+use crate::tray::{self, Event, Look, MicIcon, STILL_RUNNING, Tray};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollbarMode;
@@ -116,6 +118,9 @@ pub struct Shell {
     connected: bool,
     /// What the icon shows.
     look: Option<Look>,
+    mics: Trays,
+    /// What the tray was told last about the mic trays.
+    mic_icons: Vec<MicIcon>,
     /// Only in the tray. `visible` is also false while minimized or on another virtual desktop.
     hidden: bool,
     /// Since when it is hidden without an icon.
@@ -280,6 +285,8 @@ impl Shell {
             hotkeys: hotkeys::State::default(),
             connected: false,
             look: None,
+            mics: Trays::default(),
+            mic_icons: Vec::new(),
             hidden: false,
             unseen: None,
             warning,
@@ -334,7 +341,63 @@ impl Shell {
             Event::Open => self.open(window, cx),
             Event::Exit => self.exit(window, cx),
             Event::Startup => self.startup_changed(cx),
+            Event::MicPage => self.open(window, cx),
+            Event::Mic(number, change) => self.change_mic(number, change, cx),
+            Event::Shown(number, state) => self.mics.shown(number, state),
         }
+    }
+
+    /// Does what the user wants from a mic tray.
+    fn change_mic(&mut self, number: u16, change: Change, cx: &mut Context<Self>) {
+        let mics = self.settings.read(cx).mics.clone();
+        let done = self.mixer.update(cx, |mixer, cx| {
+            cx.notify();
+            self.mics.act(number, change, &mics, mixer)
+        });
+        if !done {
+            return;
+        }
+        self.hotkeys.forget(&mics[&number].apply_to);
+        let what = match change {
+            Change::Click(..) => "clicked",
+            Change::Mute(true, _) => "muted from its menu",
+            Change::Mute(false, _) => "unmuted from its menu",
+        };
+        log::info!("mic tray {number}: {what}");
+    }
+
+    /// Keeps the icons of the mic trays right. Call it after each step of the mixer.
+    fn step_mics(&mut self, cx: &mut Context<Self>) {
+        let (mixer, mics) = (self.mixer.read(cx), &self.settings.read(cx).mics);
+        for (number, mute) in self.mics.step(mics, mixer) {
+            let what = if mute { "mute" } else { "unmute" };
+            let text = format!(": Voicemeeter did not carry out the {what}.");
+            if let Some(tray) = &self.tray {
+                // Windows takes 255 characters.
+                tray.notify(&tray::fit(&names(&mics[&number].apply_to, mixer), &text, 255));
+            }
+        }
+        let icon = |(number, mic): (&u16, &Mic)| {
+            let state = mic.state(mixer);
+            let look = if state == mics::State::Muted { &mic.muted } else { &mic.live };
+            let colour = if state == mics::State::Unknown { None } else { mic_art::colour(look) };
+            let (stamp, colour) = (self.mics.stamp(*number)?, colour.unwrap_or(mic_art::GREY));
+            Some(MicIcon { number: *number, names: names(&mic.apply_to, mixer), state, stamp, colour })
+        };
+        let icons: Vec<_> = mics.iter().filter(|(_, mic)| !mic.apply_to.is_empty()).filter_map(icon).collect();
+        if icons == self.mic_icons {
+            return;
+        }
+        for icon in &icons {
+            let before = self.mic_icons.iter().find(|before| before.number == icon.number);
+            if before.is_none_or(|before| before.state != icon.state) {
+                log::info!("mic tray {}: is {}", icon.number, icon.state.word().to_lowercase());
+            }
+        }
+        if let Some(tray) = &self.tray {
+            tray.set_mics(icons.clone());
+        }
+        self.mic_icons = icons;
     }
 
     /// Does what a hotkey is for.
@@ -797,6 +860,7 @@ impl Shell {
         {
             log::error!("the positions of the faders cannot be saved: {e}");
         }
+        self.step_mics(cx);
         self.step_hotkeys(cx);
         self.step_tray(now, cx);
     }
@@ -915,13 +979,16 @@ pub mod tests {
     use crate::device_names::fake::Fake as FakeDevices;
     use crate::hotkeys::{Action, Hotkey, tests::hotkey};
     use crate::keys::fake::{Fake as FakeKeys, key};
+    use crate::mic_art;
+    use crate::mics::{self, Change, Mic, Stamp, Trays};
     use crate::programs::{Item, fake::Fake as FakePrograms};
     use crate::remote::fake::Fake;
     use crate::remote::{Kind, Output, Stage};
     use crate::startup::tests::Key;
-    use crate::tray::fake::Fake as FakeTray;
+    use crate::tray::{MicIcon, fake::Fake as FakeTray};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{TestAppContext, VisualTestContext, WindowVisibility, base::Root, size};
+    use std::collections::BTreeMap;
 
     /// Opens the whole application on a fake Voicemeeter and lets it read once.
     pub fn open(cx: &mut TestAppContext, remote: Arc<Fake>, width: f32, height: f32) -> AnyWindowHandle {
@@ -1908,6 +1975,413 @@ pub mod tests {
         app.open(cx);
         advance(cx, 40);
         assert_eq!(warnings(cx), 0, "warned twice");
+    }
+
+    /// Keeps what each test logs, by thread, because there is only one logger.
+    struct TestLog;
+
+    thread_local! {
+        static LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    impl log::Log for TestLog {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.target().starts_with(env!("CARGO_CRATE_NAME"))
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                // It may be too late for a thread that ends.
+                _ = LINES.try_with(|lines| lines.borrow_mut().push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// What was logged since the last time.
+    pub fn take_log() -> Vec<String> {
+        _ = log::set_logger(&TestLog);
+        log::set_max_level(log::LevelFilter::Info);
+        LINES.take()
+    }
+
+    fn mic_tray(apply_to: &[Target]) -> Mic {
+        Mic { apply_to: apply_to.into(), ..Default::default() }
+    }
+
+    fn click(icon: &MicIcon) -> Event {
+        Event::Mic(icon.number, Change::Click(icon.state, icon.stamp))
+    }
+
+    /// From the menu that was opened on this icon.
+    fn from_menu(icon: &MicIcon, mute: bool) -> Event {
+        Event::Mic(icon.number, Change::Mute(mute, icon.stamp))
+    }
+
+    impl WithTray {
+        /// With one mic tray for these, and its icon.
+        fn with_mic(cx: &mut TestAppContext, name: &str, apply_to: &[Target], hotkeys: &[Hotkey]) -> Self {
+            let app = Self::new(cx, name, false, |s| {
+                s.tray_notice_shown = true;
+                s.mics.insert(1, mic_tray(apply_to));
+                s.hotkeys = hotkeys.into();
+            });
+            app.draw(cx);
+            app.fake.take_writes();
+            app
+        }
+
+        /// The mic trays as the tray was told last.
+        #[track_caller]
+        fn icons(&self) -> Vec<MicIcon> {
+            self.tray.mics.borrow().last().cloned().expect("the tray was told nothing about mic trays")
+        }
+
+        #[track_caller]
+        fn icon(&self) -> MicIcon {
+            self.icons().into_iter().next().expect("the tray was told that there are none")
+        }
+
+        /// Windows has taken the pictures of what the tray was told last.
+        #[track_caller]
+        fn draw(&self, cx: &mut TestAppContext) {
+            let icons = self.icons();
+            self.tray_events(cx, icons.iter().map(|icon| Event::Shown(icon.number, Some(icon.state))).collect());
+        }
+
+        /// All of them between two steps.
+        fn tray_events(&self, cx: &mut TestAppContext, events: Vec<Event>) {
+            self.act(cx, |shell, window, cx| {
+                events.into_iter().for_each(|event| shell.tray_event(event, window, cx));
+            });
+        }
+
+        /// Until Voicemeeter has confirmed everything, or ignored it twice.
+        fn settle(&self, cx: &mut TestAppContext) {
+            for _ in 0..80 {
+                self.fake.tick(20);
+                advance(cx, 20);
+            }
+        }
+
+        fn change_mics(&self, cx: &mut TestAppContext, change: impl FnOnce(&mut BTreeMap<u16, Mic>)) {
+            self.act(cx, |shell, _, cx| {
+                shell.settings.update(cx, |settings, _| settings.change(|s| change(&mut s.mics))).unwrap()
+            });
+            advance(cx, 60);
+        }
+
+        /// The notifications about mic trays.
+        fn take_notices(&self) -> Vec<String> {
+            self.tray.take().into_iter().filter(|call| call.contains("did not carry out")).collect()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_mic_tray_mutes_like_a_hotkey(cx: &mut TestAppContext) {
+        let all = [MIC, STREAM, IN_B1];
+        let app = WithTray::with_mic(cx, "mic-mute", &all, &[hotkey(Action::ToggleMute, ["F13"], &all)]);
+        app.fake.put("Strip[0].B1", 1.);
+        app.settle(cx);
+        app.draw(cx);
+        // The writes, the lines about them, and those about the mic tray's icon and menu.
+        let act = |cx: &mut TestAppContext, by: &str, mute: bool| {
+            app.fake.take_writes();
+            take_log();
+            let icon = app.icon();
+            match by {
+                "key" => app.press(cx, "F13"),
+                "icon" => app.tray_events(cx, vec![click(&icon)]),
+                _ => app.tray_events(cx, vec![from_menu(&icon, mute)]),
+            }
+            app.release(cx, "F13");
+            app.settle(cx);
+            app.draw(cx);
+            let (changes, others): (Vec<_>, Vec<_>) = take_log().into_iter().partition(|line| line.contains(" → "));
+            let done = |line: &String| line == "mic tray 1: clicked" || line.ends_with("muted from its menu");
+            (app.fake.take_writes(), changes, others.into_iter().filter(done).collect::<Vec<_>>())
+        };
+        for hidden in [false, true] {
+            if hidden {
+                assert!(!app.close(cx));
+            }
+            let by_key = [true, false].map(|mute| act(cx, "key", mute));
+            assert_eq!(by_key[0].0, ["Bus[6].Mute=1", "Strip[0].B1=0", "Strip[0].Mute=1"]);
+            assert_eq!(by_key[1].0, ["Bus[6].Mute=0", "Strip[0].B1=1", "Strip[0].Mute=0"]);
+            assert!(by_key.iter().all(|(_, changes, _)| changes.len() == 3), "{by_key:?}");
+            let menu = ["mic tray 1: muted from its menu", "mic tray 1: unmuted from its menu"];
+            for (by, lines) in [("icon", ["mic tray 1: clicked"; 2]), ("menu", menu)] {
+                for (i, mute) in [true, false].into_iter().enumerate() {
+                    let (writes, changes, others) = act(cx, by, mute);
+                    assert_eq!((&writes, &changes), (&by_key[i].0, &by_key[i].1), "{by}, hidden: {hidden}");
+                    assert_eq!(others, [lines[i]]);
+                }
+            }
+        }
+        assert_eq!(app.take_notices(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn what_a_mic_tray_did_survives_the_release_of_push_to_mute(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-push", &[MIC], &[hotkey(Action::PushToMute, ["F13"], &[MIC])]);
+        let live = app.icon();
+        let old = Event::Mic(1, Change::Mute(true, other_stamp(live.stamp)));
+        let muted =
+            |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| shell.mixer.read(cx).reported(MIC).unwrap();
+        // Before the key in the same step, after it in the same step, and while it is held. Then what is left.
+        for (case, before, same, held, expected) in [
+            ("the key alone", None, None, None, false),
+            ("a click, then the key", Some(click(&live)), None, None, true),
+            ("the key, then a click", None, Some(click(&live)), None, true),
+            ("Mute from before the key", None, None, Some(from_menu(&live, true)), true),
+            ("Unmute while it is held", None, None, Some(from_menu(&live, false)), false),
+            ("one that is dropped", None, None, Some(old), false),
+        ] {
+            app.fake.put("Strip[0].Mute", 0.);
+            app.settle(cx);
+            app.draw(cx);
+            app.act(cx, |shell, window, cx| {
+                before.into_iter().for_each(|event| shell.tray_event(event, window, cx));
+                shell.key_event(keys::Event::Down(key("F13")), window, cx);
+                same.into_iter().for_each(|event| shell.tray_event(event, window, cx));
+            });
+            app.settle(cx);
+            assert!(app.act(cx, muted), "{case}: held");
+            let opened = held == Some(from_menu(&live, false));
+            app.tray_events(cx, held.into_iter().collect());
+            app.settle(cx);
+            assert_eq!(app.act(cx, muted), !opened, "{case}: still held");
+            app.fake.take_writes();
+            app.release(cx, "F13");
+            app.settle(cx);
+            assert_eq!(app.act(cx, muted), expected, "{case}: released");
+            let writes: &[&str] = if expected || opened { &[] } else { &["Strip[0].Mute=0"] };
+            assert_eq!(app.fake.take_writes(), writes, "{case}");
+        }
+    }
+
+    /// One that no mic tray has any more.
+    fn other_stamp(present: Stamp) -> Stamp {
+        let mics = (1..=9).map(|number| (number, mic_tray(&[]))).collect();
+        let mut trays = Trays::default();
+        trays.step(&mics, &Mixer::new(Err(ConnectError::NotInstalled)));
+        (1..=9).rev().filter_map(|number| trays.stamp(number)).find(|stamp| *stamp != present).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_click_does_what_its_icon_shows_beside_toggle_mute(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-toggle", &[MIC], &[hotkey(Action::ToggleMute, ["F13"], &[MIC])]);
+        // The click always sees a live icon.
+        for (click_first, expected) in [(false, 1.), (true, 0.)] {
+            app.fake.put("Strip[0].Mute", 0.);
+            app.settle(cx);
+            app.draw(cx);
+            let event = click(&app.icon());
+            app.act(cx, |shell, window, cx| {
+                if click_first {
+                    shell.tray_event(event, window, cx);
+                }
+                shell.key_event(keys::Event::Down(key("F13")), window, cx);
+                shell.key_event(keys::Event::Up(key("F13")), window, cx);
+                if !click_first {
+                    shell.tray_event(event, window, cx);
+                }
+            });
+            app.settle(cx);
+            assert_eq!(app.fake.number("Strip[0].Mute"), expected, "click first: {click_first}");
+            assert_eq!(app.take_notices(), [""; 0]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_click_before_the_icon_has_changed_undoes_the_last_one(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-twice", &[MIC], &[]);
+        let live = app.icon();
+        // Voicemeeter has reported the mute, but Windows has not taken the new picture.
+        app.tray_events(cx, vec![click(&live)]);
+        app.settle(cx);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 1.);
+        app.tray_events(cx, vec![click(&live)]);
+        app.settle(cx);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 0.);
+        // With the new picture, a click is a new beginning.
+        app.draw(cx);
+        app.tray_events(cx, vec![click(&app.icon())]);
+        app.settle(cx);
+        app.draw(cx);
+        assert_eq!(app.icon().state, mics::State::Muted);
+        app.tray_events(cx, vec![click(&app.icon())]);
+        app.settle(cx);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 0.);
+    }
+
+    #[gpui_kit::test]
+    fn what_was_offered_before_voicemeeter_was_closed_does_nothing(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-stamp", &[MIC], &[]);
+        app.fake.put("Strip[0].Mute", 1.);
+        app.settle(cx);
+        app.draw(cx);
+        let old = app.icon();
+        assert_eq!(old.state, mics::State::Muted);
+        app.fake.state().online = false;
+        advance(cx, 100);
+        app.fake.state().online = true;
+        advance(cx, 100);
+        take_log();
+        app.tray_events(cx, vec![from_menu(&old, false), click(&old)]);
+        app.settle(cx);
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+        assert_eq!(app.take_notices(), [""; 0]);
+        let log = take_log();
+        assert!(!log.iter().any(|line| line.contains("menu") || line.contains("clicked")), "{log:?}");
+        // The new ones do.
+        app.draw(cx);
+        app.tray_events(cx, vec![from_menu(&app.icon(), false)]);
+        assert_eq!(app.fake.take_writes(), ["Strip[0].Mute=0"]);
+    }
+
+    #[gpui_kit::test]
+    fn an_icon_changes_when_voicemeeter_reports_it(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-report", &[MIC], &[]);
+        let says = |state| format!("mic tray 1: is {state}");
+        let states = || app.tray.mics.take().iter().map(|icons| icons[0].state).collect::<Vec<_>>();
+        let event = click(&app.icon());
+        states();
+        take_log();
+        app.tray_events(cx, vec![event]);
+        advance(cx, 200);
+        assert_eq!(app.fake.take_writes(), ["Strip[0].Mute=1"]);
+        assert_eq!(states(), [], "only asked for");
+        assert!(!take_log().contains(&says("muted")));
+        app.fake.tick(20);
+        advance(cx, 20);
+        assert_eq!(states(), [mics::State::Muted], "in the step in which it is reported");
+        assert!(take_log().contains(&says("muted")));
+        // Whoever changes it.
+        app.fake.put("Strip[0].Mute", 0.);
+        advance(cx, 20);
+        assert_eq!(states(), [mics::State::Live]);
+        app.fake.state().online = false;
+        advance(cx, 100);
+        assert_eq!(states(), [mics::State::Unknown]);
+        let log = take_log();
+        assert!(log.contains(&says("live")) && log.contains(&says("unknown")), "{log:?}");
+    }
+
+    #[gpui_kit::test]
+    fn icons_of_mic_trays_do_not_keep_the_window_hidden(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-unseen", &[MIC], &[]);
+        assert!(!app.close(cx));
+        app.tray.added.set(false);
+        app.tray.take();
+        app.draw(cx);
+        advance(cx, 20_000);
+        assert_eq!(app.tray.take(), [""; 0]);
+        advance(cx, 11_000);
+        assert_eq!(app.tray.take(), ["show"]);
+        assert!(app.close(cx), "it would run without a window and its own icon");
+    }
+
+    #[gpui_kit::test]
+    fn the_user_is_told_once_what_voicemeeter_did_not_do(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-ignored", &[MIC, IN_B1], &[]);
+        app.fake.put_text("Strip[0].Label", "Mic");
+        assert!(!app.close(cx));
+        for (mute, by_menu) in [(true, false), (false, false), (true, true), (false, true)] {
+            app.fake.state().ignore.clear();
+            app.fake.put("Strip[0].Mute", !mute as u8 as f32);
+            app.fake.put("Strip[0].B1", mute as u8 as f32);
+            app.settle(cx);
+            app.draw(cx);
+            assert_eq!(app.take_notices(), [""; 0]);
+            app.fake.state().ignore.insert("Strip[0].Mute".into());
+            let icon = app.icon();
+            app.tray_events(cx, vec![if by_menu { from_menu(&icon, mute) } else { click(&icon) }]);
+            (0..3).for_each(|_| app.settle(cx));
+            let what = if mute { "mute" } else { "unmute" };
+            let names = "Mic (Hardware In 1), Mic in B1";
+            let expected = format!("{names}: Voicemeeter did not carry out the {what}.");
+            assert_eq!(app.take_notices(), [expected], "by menu: {by_menu}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn without_voicemeeter_a_mic_tray_writes_nothing(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-offline", &[MIC], &[]);
+        app.fake.state().online = false;
+        advance(cx, 100);
+        app.draw(cx);
+        let icon = app.icon();
+        assert_eq!(icon.state, mics::State::Unknown);
+        // Also if the old picture was still there.
+        let as_live = MicIcon { state: mics::State::Live, ..icon.clone() };
+        app.tray_events(cx, vec![click(&icon), click(&as_live), from_menu(&icon, true), from_menu(&icon, false)]);
+        app.settle(cx);
+        app.fake.state().online = true;
+        app.settle(cx);
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+        assert_eq!(app.take_notices(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn the_tray_is_told_what_has_changed_and_nothing_else(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "mic-told", false, |s| {
+            s.mics.insert(1, mic_tray(&[MIC, IN_B1]));
+            s.mics.insert(2, mic_tray(&[]));
+            s.mics.insert(7, Mic { live: mics::Look::Cyan, ..mic_tray(&[STREAM]) });
+        });
+        let told = || app.tray.mics.take();
+        let first = app.icons();
+        let colours = [mics::Look::Green, mics::Look::Cyan].map(|look| mic_art::colour(&look).unwrap());
+        let (live, names) = (mics::State::Live, ["Hardware In 1, Hardware In 1 in B1", "B2"]);
+        let shown = |icon: &MicIcon| (icon.number, icon.names.clone(), icon.state, icon.colour);
+        let expected = [(1, names[0].into(), live, colours[0]), (7, names[1].into(), live, colours[1])];
+        assert_eq!(first.iter().map(shown).collect::<Vec<_>>(), expected);
+        // Once for each connection at most: unknown, then live.
+        assert!(told().len() <= 2);
+        advance(cx, 1000);
+        app.fake.put("Strip[3].Mute", 1.);
+        app.fake.put_text("Strip[3].Label", "Other");
+        advance(cx, 1000);
+        app.change_mics(cx, |mics| mics.get_mut(&1).unwrap().size = 150);
+        assert_eq!(told(), [] as [Vec<MicIcon>; 0], "nothing of this can be seen on an icon");
+
+        app.fake.put_text("Strip[0].Label", "Mic");
+        advance(cx, 1000);
+        let names = |lists: Vec<Vec<MicIcon>>| lists.iter().map(|icons| icons[0].names.clone()).collect::<Vec<_>>();
+        assert_eq!(names(told()), ["Mic (Hardware In 1), Mic in B1"]);
+        app.fake.put("Bus[6].Mute", 1.);
+        advance(cx, 1000);
+        let lists = told();
+        assert_eq!(lists.len(), 1);
+        let muted = (7, "B2".into(), mics::State::Muted, mic_art::colour(&mics::Look::Yellow).unwrap());
+        assert_eq!(shown(&lists[0][1]), muted);
+        app.fake.state().online = false;
+        advance(cx, 1000);
+        let lists = told();
+        assert_eq!(lists.len(), 1);
+        let unknown = |icon: &MicIcon| (icon.state, icon.colour) == (mics::State::Unknown, mic_art::GREY);
+        assert!(lists[0].iter().all(unknown), "{lists:?}");
+    }
+
+    #[gpui_kit::test]
+    fn only_complete_mic_trays_reach_the_tray(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "mic-incomplete", false, |s| _ = s.mics.insert(1, mic_tray(&[])));
+        app.fake.state().online = false;
+        advance(cx, 1000);
+        app.fake.state().online = true;
+        advance(cx, 1000);
+        app.change_mics(cx, |mics| _ = mics.insert(2, mic_tray(&[])));
+        let numbers = || {
+            let lists = app.tray.mics.take();
+            lists.iter().map(|icons| icons.iter().map(|icon| icon.number).collect()).collect::<Vec<Vec<_>>>()
+        };
+        assert_eq!(numbers(), [[0; 0]; 0]);
+        app.change_mics(cx, |mics| mics.get_mut(&2).unwrap().apply_to.push(MIC));
+        assert_eq!(numbers(), [[2]]);
+        // Otherwise its icon would stay.
+        app.change_mics(cx, |mics| mics.get_mut(&2).unwrap().apply_to.clear());
+        advance(cx, 1000);
+        assert_eq!(numbers(), [[0; 0]]);
     }
 
     /// To judge the look without touching Voicemeeter:

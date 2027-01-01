@@ -123,13 +123,13 @@ Title: Mic Tray. From top to bottom:
 
 ## Notification
 
-*names*: Voicemeeter did not carry out the mute. — or: … the unmute.
+*names*: Voicemeeter did not carry out the mute. — or: … the unmute. At most 255 characters; if it is longer, the names are cut and end with ….
 
 ## Log
 
 - Mutes as every other write, such as `Strip[0].Mute: 1 → 0`.
 - `mic trays: 1 → 2` when one is added or deleted.
-- `mic tray 1: clicked`, or `… muted from its menu` and `… unmuted from its menu`.
+- `mic tray 1: clicked`, or `… muted from its menu` and `… unmuted from its menu`. Not for one that does nothing, such as a click while unknown.
 - For each change of a state, whoever made it: `mic tray 1: is muted` (or `live`, `unknown`) at the step in which Voicemeeter reports it, `… icon shows muted` when Windows has taken the icon,
   `… overlay shows muted` when Windows has taken its picture, and `… plays muted` when the sound begins. SC-002 limits the time from the first of them to each other one.
 - `mic tray 1: no icon yet: ` with the reason, once, and `mic tray 1: icon added` when it is there after that.

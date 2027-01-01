@@ -163,6 +163,16 @@ pub enum State {
     Live,
 }
 
+impl State {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Muted => "Muted",
+            Self::Live => "Live",
+        }
+    }
+}
+
 impl Mic {
     /// As Voicemeeter reports it.
     pub fn state(&self, mixer: &Mixer) -> State {

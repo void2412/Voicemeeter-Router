@@ -68,7 +68,7 @@ pub struct HotkeysPage {
 impl EventEmitter<Choosing> for HotkeysPage {}
 
 /// "Mic (Hardware In 1)", or "Mic in Stream (B2)" for a cell. With the place of the strip if its name is there twice.
-pub fn name(target: Target, mixer: &Mixer) -> String {
+fn name(target: Target, mixer: &Mixer) -> String {
     match target {
         Target::Line(line) => place(line, mixer),
         Target::Cell(strip, bus) => {
@@ -78,6 +78,10 @@ pub fn name(target: Target, mixer: &Mixer) -> String {
             format!("{title} in {}", place(Line::Bus(bus), mixer))
         }
     }
+}
+
+pub fn names(targets: &[Target], mixer: &Mixer) -> String {
+    targets.iter().map(|target| name(*target, mixer)).collect::<Vec<_>>().join(", ")
 }
 
 /// Its place in `Target::all`.
@@ -394,7 +398,7 @@ impl HotkeysPage {
                 })
             });
 
-        let targets = hotkey.apply_to.iter().map(|target| name(*target, mixer)).collect::<Vec<_>>().join(", ");
+        let targets = names(&hotkey.apply_to, mixer);
         let is_open = self.open == Some(i) && mutes;
         let targets = if targets.is_empty() { "Choose what it applies to".to_owned() } else { targets };
         let targets = mutes.then(|| {

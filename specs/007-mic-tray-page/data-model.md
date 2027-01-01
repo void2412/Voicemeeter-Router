@@ -115,6 +115,9 @@ the next step, and notices also a change that was changed back.
 | Windows has added it and refused its version | It is taken away at once, and then as above |
 | A message comes from an icon that is not there | Nothing is done |
 | The taskbar has restarted | Every icon is added again, each with its own retries |
+| Its mic tray is deleted or has no links any more | It is taken away. If Windows refuses that, it counts as not there and this is tried again every second, until it succeeds or the taskbar has restarted |
+
+All of this is also true for the application's own icon. Before this feature, a refused change and a refused version of it were ignored.
 
 If Windows also refuses to take the icon away, the taskbar does not answer, and the old picture can stay until it does. A click on it then does nothing. Overlays, sounds, page and hotkeys go
 on, because nothing of them runs on the thread that waits for the taskbar.
