@@ -85,7 +85,7 @@ pub fn names(targets: &[Target], mixer: &Mixer) -> String {
 }
 
 /// Its place in `Target::all`.
-fn index(target: Target) -> usize {
+pub fn index(target: Target) -> usize {
     match target {
         Target::Line(line) => line.index(),
         Target::Cell(strip, bus) => 16 + 8 * strip + bus,
@@ -287,14 +287,7 @@ impl HotkeysPage {
     }
 
     fn toggle(&mut self, i: usize, target: Target, cx: &mut Context<Self>) {
-        let change = |hotkeys: &mut Vec<Hotkey>| {
-            let targets = &mut hotkeys[i].apply_to;
-            match targets.iter().position(|other| *other == target) {
-                Some(at) => _ = targets.remove(at),
-                None => targets.push(target),
-            }
-        };
-        self.change(change, cx);
+        self.change(|hotkeys| toggle(&mut hotkeys[i].apply_to, target), cx);
     }
 
     /// Whether hotkeys act over programs that run as administrator, and the switch for it.
@@ -460,6 +453,13 @@ impl HotkeysPage {
             .into_any_element()
     }
 
+    fn grid(&self, i: usize, hotkey: &Hotkey, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let page = cx.entity();
+        let toggle = move |target, _: &mut Window, cx: &mut App| page.update(cx, |page, cx| page.toggle(i, target, cx));
+        let label = format!("Hotkey {} applies to", i + 1);
+        grid(label, &hotkey.apply_to, (self.settings.read(cx), self.mixer.read(cx)), toggle, cx)
+    }
+
     /// The button with the keys. While they are chosen, a field that keeps all keys to itself.
     fn keys(&self, i: usize, keys: &[Key], cx: &Context<Self>) -> AnyElement {
         let is_field = self.chosen == Some(i);
@@ -508,44 +508,59 @@ impl HotkeysPage {
             .on_click(cx.listener(move |this, _, window, cx| this.start(i, window, cx)))
             .into_any_element()
     }
+}
 
-    /// Everything that can be muted, in the order of the Mixer page: strips and buses at the edges, cells between them.
-    fn grid(&self, i: usize, hotkey: &Hotkey, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let (settings, mixer) = (self.settings.read(cx), self.mixer.read(cx));
-        let field = |target: Target| {
-            let on = hotkey.apply_to.contains(&target);
-            let button = Button::new(("hotkey-target", index(target))).small().w_full().toggled(on);
-            let button = button.accessibility_label(name(target, mixer));
-            // Not marked by its colour alone.
-            let button = if on { button.primary().icon(IconName::Check) } else { button.outline() };
-            button.on_click(cx.listener(move |this, _, _, cx| this.toggle(i, target, cx)))
-        };
-        let heading = |line: Line| {
-            let title = mixer.title(line);
-            let position = (title != line.position()).then(|| line.position());
-            div()
-                .v_flex()
-                .gap_0p5()
-                .child(field(Target::Line(line)).child(div().min_w_0().truncate().child(title)))
-                .children(position.map(|text| div().text_xs().text_color(cx.theme().muted_foreground).child(text)))
-        };
-        let buses = settings.buses().map(|bus| div().flex_none().w(CELL).child(heading(Line::Bus(bus))));
-        let strips = settings.strips().map(|strip| {
-            let cells = settings.buses().map(|bus| div().flex_none().w(CELL).child(field(Target::Cell(strip, bus))));
-            let heading = div().flex_none().w(HEADING).child(heading(Line::Strip(strip)));
-            div().flex().items_start().gap_2().child(heading).children(cells)
-        });
+/// Everything that can be muted, in the order of the Mixer page: strips and buses at the edges, cells between them.
+/// `toggle` adds or takes away one of them.
+pub fn grid<F: Fn(Target, &mut Window, &mut App) + Clone + 'static>(
+    label: String,
+    chosen: &[Target],
+    (settings, mixer): (&Settings, &Mixer),
+    toggle: F,
+    cx: &App,
+) -> impl IntoElement + use<F> {
+    let field = |target: Target| {
+        let on = chosen.contains(&target);
+        let button = Button::new(("hotkey-target", index(target))).small().w_full().toggled(on);
+        let button = button.accessibility_label(name(target, mixer));
+        // Not marked by its colour alone.
+        let button = if on { button.primary().icon(IconName::Check) } else { button.outline() };
+        let toggle = toggle.clone();
+        button.on_click(move |_, window, cx| toggle(target, window, cx))
+    };
+    let heading = |line: Line| {
+        let title = mixer.title(line);
+        let position = (title != line.position()).then(|| line.position());
         div()
-            .id("hotkey-grid")
-            .role(Role::Group)
-            .aria_label(format!("Hotkey {} applies to", i + 1))
-            .test_support()
             .v_flex()
-            .overflow_x_scroll()
-            .pt_2()
-            .gap_2()
-            .child(div().flex().gap_2().child(div().flex_none().w(HEADING)).children(buses))
-            .children(strips)
+            .gap_0p5()
+            .child(field(Target::Line(line)).child(div().min_w_0().truncate().child(title)))
+            .children(position.map(|text| div().text_xs().text_color(cx.theme().muted_foreground).child(text)))
+    };
+    let buses = settings.buses().map(|bus| div().flex_none().w(CELL).child(heading(Line::Bus(bus))));
+    let strips = settings.strips().map(|strip| {
+        let cells = settings.buses().map(|bus| div().flex_none().w(CELL).child(field(Target::Cell(strip, bus))));
+        let heading = div().flex_none().w(HEADING).child(heading(Line::Strip(strip)));
+        div().flex().items_start().gap_2().child(heading).children(cells)
+    });
+    div()
+        .id("hotkey-grid")
+        .role(Role::Group)
+        .aria_label(label)
+        .test_support()
+        .v_flex()
+        .overflow_x_scroll()
+        .pt_2()
+        .gap_2()
+        .child(div().flex().gap_2().child(div().flex_none().w(HEADING)).children(buses))
+        .children(strips)
+}
+
+/// Takes it away if it is there.
+pub fn toggle(targets: &mut Vec<Target>, target: Target) {
+    match targets.iter().position(|other| *other == target) {
+        Some(at) => _ = targets.remove(at),
+        None => targets.push(target),
     }
 }
 

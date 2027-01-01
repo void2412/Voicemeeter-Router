@@ -10,7 +10,8 @@ use crate::hotkeys::{self, Command, Target};
 use crate::hotkeys_page::{Choosing, HotkeysPage, names};
 use crate::keys::{self, Keys};
 use crate::mic_art;
-use crate::mics::{self, Change, Mic, Trays};
+use crate::mics::{Change, Mic, Trays};
+use crate::mics_page::{self, MicsPage};
 use crate::mixer::{Cell, Connection, Line, Mixer};
 use crate::mixer_page::{AddEffects, MixerPage};
 use crate::programs::Programs;
@@ -89,6 +90,7 @@ pub enum Page {
     AudioFlow,
     SoundFx,
     Hotkeys,
+    MicTray,
 }
 
 pub struct Shell {
@@ -102,6 +104,7 @@ pub struct Shell {
     pub dots: Entity<Dots>,
     pub fx_page: Entity<FxPage>,
     pub hotkeys_page: Entity<HotkeysPage>,
+    pub mics_page: Entity<MicsPage>,
     pub sources: Entity<Sources>,
     /// Voicemeeter's devices, as Windows last listed them.
     devices: Vec<VirtualDevice>,
@@ -250,6 +253,7 @@ impl Shell {
         })
         .detach();
         let hotkeys_page = cx.new(|cx| HotkeysPage::new(mixer.clone(), settings.clone(), window, cx));
+        let mics_page = cx.new(|cx| MicsPage::new(mixer.clone(), settings.clone(), cx));
         cx.subscribe(&hotkeys_page, |this, _, Choosing(on): &Choosing, cx| {
             if let Some(keys) = &this.keys {
                 keys.choose(*on);
@@ -276,6 +280,7 @@ impl Shell {
             dots,
             fx_page,
             hotkeys_page,
+            mics_page,
             sources,
             devices: Vec::new(),
             visible: window.is_visible(),
@@ -341,7 +346,10 @@ impl Shell {
             Event::Open => self.open(window, cx),
             Event::Exit => self.exit(window, cx),
             Event::Startup => self.startup_changed(cx),
-            Event::MicPage => self.open(window, cx),
+            Event::MicPage => {
+                self.open(window, cx);
+                self.show(Page::MicTray, window, cx);
+            }
             Event::Mic(number, change) => self.change_mic(number, change, cx),
             Event::Shown(number, state) => self.mics.shown(number, state),
         }
@@ -379,9 +387,7 @@ impl Shell {
         }
         let icon = |(number, mic): (&u16, &Mic)| {
             let state = mic.state(mixer);
-            let look = if state == mics::State::Muted { &mic.muted } else { &mic.live };
-            let colour = if state == mics::State::Unknown { None } else { mic_art::colour(look) };
-            let (stamp, colour) = (self.mics.stamp(*number)?, colour.unwrap_or(mic_art::GREY));
+            let (stamp, colour) = (self.mics.stamp(*number)?, mic_art::colour_of(mic, state));
             Some(MicIcon { number: *number, names: names(&mic.apply_to, mixer), state, stamp, colour })
         };
         let icons: Vec<_> = mics.iter().filter(|(_, mic)| !mic.apply_to.is_empty()).filter_map(icon).collect();
@@ -914,6 +920,7 @@ impl Render for Shell {
                 .child(self.meters.clone()),
             Page::SoundFx => area.child(self.fx_page.clone().cached(whole)),
             Page::Hotkeys => area.child(self.hotkeys_page.clone().cached(whole)),
+            Page::MicTray => area.child(self.mics_page.clone().cached(whole)),
         };
         div()
             .v_flex()
@@ -940,6 +947,7 @@ impl Render for Shell {
                             .child(button("Audio Map").disabled(true))
                             .child(page("Sound Fx", Page::SoundFx))
                             .child(page("Hotkeys", Page::Hotkeys))
+                            .child(page(mics_page::TITLE, Page::MicTray))
                             .child(div().flex_1())
                             .child(
                                 button(settings_window::TITLE)

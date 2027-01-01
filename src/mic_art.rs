@@ -1,6 +1,6 @@
 //! The pictures of the mic trays. The symbols and their colours are those of MicTray 1.2.0.
 
-use crate::mics::{Look, State};
+use crate::mics::{Look, Mic, State};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 pub type Rgb = [u8; 3];
@@ -22,6 +22,16 @@ pub fn colour(look: &Look) -> Option<Rgb> {
         Look::Own(colour) => *colour,
         Look::Picture(_) => return None,
     })
+}
+
+/// Of the symbol that it has in this state.
+pub fn colour_of(mic: &Mic, state: State) -> Rgb {
+    let look = match state {
+        State::Live => &mic.live,
+        State::Muted => &mic.muted,
+        State::Unknown => return GREY,
+    };
+    colour(look).unwrap_or(GREY)
 }
 
 /// A disc with a microphone, a crossed out one or a question mark. `side` is in pixels and not 0.

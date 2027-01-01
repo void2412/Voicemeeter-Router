@@ -19,6 +19,7 @@ mod keys;
 mod logfile;
 mod mic_art;
 mod mics;
+mod mics_page;
 mod mixer;
 mod mixer_page;
 mod outputs;
