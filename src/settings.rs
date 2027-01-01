@@ -4,12 +4,13 @@ use crate::buffers::CHOICES;
 use crate::fx::{self, Effect, Type, Values};
 use crate::hotkeys::{self, Hotkey};
 use crate::icons::{self, LineIcon};
+use crate::mics::{self, Mic};
 use crate::mixer::{Line, MAX_LEVEL, MIN_LEVEL};
 use crate::remote::{Kind, Output};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -212,6 +213,12 @@ pub struct Settings {
     returns: BTreeMap<Type, BTreeMap<String, Return>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hotkeys: Vec<Hotkey>,
+    /// By number, in the file as `mic-1`.
+    #[serde(with = "mics::names", skip_serializing_if = "BTreeMap::is_empty")]
+    pub mics: BTreeMap<u16, Mic>,
+    /// Their numbers since the application started, also of deleted ones.
+    #[serde(skip)]
+    used_mics: BTreeSet<u16>,
     /// The item that is being edited, with its unsaved values.
     #[serde(skip)]
     pub draft: Option<(String, Effect)>,
@@ -239,6 +246,8 @@ impl Default for Settings {
             uses: BTreeMap::new(),
             returns: BTreeMap::new(),
             hotkeys: Vec::new(),
+            mics: BTreeMap::new(),
+            used_mics: BTreeSet::new(),
             draft: None,
             path: PathBuf::new(),
         }
@@ -310,6 +319,8 @@ impl Settings {
         }
         settings.check_effects().map_err(|e| format!("{}\n\n{e}", path.display()))?;
         hotkeys::check(&settings.hotkeys).map_err(|e| format!("{}\n\n{e}", path.display()))?;
+        mics::check(&settings.mics).map_err(|e| format!("{}\n\n{e}", path.display()))?;
+        settings.used_mics = settings.mics.keys().copied().collect();
         settings.words = settings.words.tidy();
         settings.path = path.to_owned();
         Ok(settings)
@@ -496,6 +507,15 @@ impl Settings {
         self.buffers.insert(buffer_entry(vaio), samples);
     }
 
+    /// Adds a mic tray under the first free number that was not used since the application started. `None` if none is left.
+    pub fn add_mic(&mut self) -> Option<u16> {
+        let is_free = |number: &u16| !self.used_mics.contains(number) && !self.mics.contains_key(number);
+        let number = mics::NUMBERS.into_iter().find(is_free)?;
+        self.used_mics.insert(number);
+        self.mics.insert(number, Mic::default());
+        Some(number)
+    }
+
     /// Where the application keeps its files.
     pub fn folder(&self) -> &Path {
         self.path.parent().unwrap_or(Path::new(""))
@@ -516,15 +536,24 @@ impl Settings {
             fs::create_dir_all(folder)?;
         }
         let text = toml::to_string(self).map_err(io::Error::other)?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, format!("# windows_rename: \"ask\", \"both\" or \"voicemeeter-only\"\n{text}"))?;
-        fs::rename(&temporary, &self.path)
+        // A file of the user's with such a name stays as it is.
+        let names = (1..).map(|i| self.path.with_extension(format!("{i}.tmp")));
+        let names = std::iter::once(self.path.with_extension("tmp")).chain(names);
+        let (temporary, mut file) = names
+            .map(|name| fs::File::create_new(&name).map(|file| (name, file)))
+            .find(|file| !file.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists))
+            .unwrap()?;
+        let written = write!(file, "# windows_rename: \"ask\", \"both\" or \"voicemeeter-only\"\n{text}");
+        drop(file);
+        written.and_then(|()| fs::rename(&temporary, &self.path)).inspect_err(|_| _ = fs::remove_file(&temporary))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkeys::Target;
+    use crate::mics::{Device, Look};
 
     struct Folder(PathBuf);
     impl Folder {
@@ -838,5 +867,216 @@ mod tests {
         fs::create_dir(folder.file()).unwrap();
         assert!(settings.change(|s| s.words.strip = "Channel".into()).unwrap_err().contains("settings.toml"));
         assert_eq!(settings.words.strip, "Strip");
+    }
+
+    /// The names of everything in the folder.
+    fn names(folder: &Folder) -> Vec<String> {
+        let names = fs::read_dir(&folder.0).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    }
+
+    /// As in the contract of spec 007.
+    const MIC: &str = r##"# mic-1 to mic-999
+[mics.mic-1]
+# As for hotkeys: strips, buses, and cells as strip/bus.
+apply_to = ["strip-1"]
+# green, yellow, white, cyan, lavender, red, a colour such as "#36ec97", or a picture in the folder mic-trays, ending with .png.
+live = "green"
+muted = "yellow"
+overlay = true
+# Percent, 60 to 300
+size = 82
+# Of the top left corner, in pixels. Missing: top right of the main screen.
+place = [168, 0]
+sounds = true
+# In the folder mic-trays. Missing: the built-in tones.
+live_sound = "sound-1.wav"
+muted_sound = "sound-2.wav"
+# Missing: as Windows' volume mixer says.
+output = { id = "{0.0.0.00000000}.{...}", name = "Speakers" }
+"##;
+
+    #[test]
+    fn mic_trays_are_kept() {
+        let folder = Folder::new("mics");
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        settings.change(|_| ()).unwrap();
+        assert!(!fs::read_to_string(folder.file()).unwrap().contains("mics"));
+
+        fs::write(folder.file(), MIC).unwrap();
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        let expected = Mic {
+            apply_to: vec![Target::Line(Line::Strip(0))],
+            live: Look::Green,
+            muted: Look::Yellow,
+            overlay: true,
+            size: 82,
+            place: Some((168, 0)),
+            sounds: true,
+            live_sound: Some("sound-1.wav".into()),
+            muted_sound: Some("sound-2.wav".into()),
+            output: Some(Device { id: "{0.0.0.00000000}.{...}".into(), name: "Speakers".into() }),
+        };
+        assert_eq!(settings.mics, BTreeMap::from([(1, expected)]));
+        // The same entries, and no others such as a stamp.
+        settings.change(|_| ()).unwrap();
+        let entries = |text: &str| toml::from_str::<toml::Table>(text).unwrap()["mics"].clone();
+        assert_eq!(entries(&fs::read_to_string(folder.file()).unwrap()), entries(MIC));
+    }
+
+    #[test]
+    fn every_value_of_a_mic_tray_can_be_kept() {
+        let folder = Folder::new("mic-values");
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        let looks = [
+            (Look::Green, "green"),
+            (Look::Yellow, "yellow"),
+            (Look::White, "white"),
+            (Look::Cyan, "cyan"),
+            (Look::Lavender, "lavender"),
+            (Look::Red, "red"),
+            (Look::Own([0x36, 0xec, 0x97]), "#36ec97"),
+            (Look::Own([0, 0, 10]), "#00000a"),
+            // Nothing says that the file is there.
+            (Look::Picture("Mein Bild.png".into()), "Mein Bild.png"),
+        ];
+        for (look, name) in looks {
+            for (size, place) in [(60, None), (300, Some((-1920, -40)))] {
+                let mic = Mic {
+                    apply_to: Target::all().collect(),
+                    live: look.clone(),
+                    muted: look.clone(),
+                    overlay: false,
+                    size,
+                    place,
+                    sounds: false,
+                    live_sound: None,
+                    muted_sound: Some("Mikrofon aus.wav".into()),
+                    output: None,
+                };
+                settings.change(|s| s.mics = BTreeMap::from([(1, mic.clone()), (999, mic)])).unwrap();
+                assert_eq!(Settings::load(&folder.file()).unwrap().mics, settings.mics);
+                let text = fs::read_to_string(folder.file()).unwrap();
+                assert!(text.contains(&format!("live = \"{name}\"")), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mic_tray_without_entries_has_the_first_values() {
+        let folder = Folder::new("mic-first");
+        fs::write(folder.file(), "[mics.mic-7]\n").unwrap();
+        let first = Mic {
+            apply_to: vec![],
+            live: Look::Green,
+            muted: Look::Yellow,
+            overlay: true,
+            size: 100,
+            place: None,
+            sounds: true,
+            live_sound: None,
+            muted_sound: None,
+            output: None,
+        };
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        // A new one has the same.
+        assert_eq!(settings.add_mic(), Some(1));
+        assert_eq!(settings.mics, BTreeMap::from([(1, first.clone()), (7, first)]));
+    }
+
+    #[test]
+    fn wrong_mic_trays_are_named() {
+        let folder = Folder::new("wrong-mics");
+        let load = |text: &str| {
+            fs::write(folder.file(), text).unwrap();
+            Settings::load(&folder.file())
+        };
+        // Each of the others differs from this one in one entry.
+        load(MIC).unwrap();
+        assert!(load("[mics.mic-1]\nsize = 20").unwrap_err().contains("mics.mic-1: size 20 is not between 60 and 300"));
+        let out = [r"..\x", "../x", r"a\x", "a/x", "/x", r"C:\x", "C:x", "x.txt:x", r"\\server\share\x"];
+        let files = |ending: &'static str| out.map(|name| format!("'{name}{ending}'"));
+        let looks =
+            ["'gren'", "'Green'", "''", "'#36ec9'", "'#36ec9g'", "'#36ec9711'", "'36ec97'", "'picture-1.jpg'", "1"];
+        let looks = [&looks.map(String::from)[..], &files(".png")].concat();
+        let sounds = [&["'sound-1.mp3'", "'sound-1'", "''", "1"].map(String::from)[..], &files(".wav")].concat();
+        let others = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        for (entry, values) in [
+            (
+                "apply_to",
+                others(&["['strip-9']", "['strip-1/strip-2']", "['strip-1', 'bus-2', 'strip-1']", "'strip-1'"]),
+            ),
+            ("live", looks.clone()),
+            ("muted", looks),
+            ("size", others(&["59", "301", "-82", "82.5", "70000"])),
+            ("place", others(&["[168]", "[168.5, 0]"])),
+            ("live_sound", sounds.clone()),
+            ("muted_sound", sounds),
+            ("output", others(&["{ name = 'Speakers' }", "{ id = '{0}' }", "'Speakers'"])),
+            ("hotkey", others(&["'M'"])),
+        ] {
+            for value in values {
+                let error = load(&format!("[mics.mic-1]\n{entry} = {value}")).expect_err(&format!("{entry} = {value}"));
+                assert!(error.contains(entry) && error.contains("settings.toml"), "{entry} = {value}\n{error}");
+            }
+        }
+        for name in ["mic-0", "mic-1000", "mic-01", "mic-+1", "mic--1", "mic-", "mic-one", "1", "Mic-1"] {
+            let error = load(&format!("[mics.{name:?}]")).expect_err(name);
+            assert!(error.contains(name) && error.contains("settings.toml"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_number_of_a_deleted_mic_tray_is_free_only_after_a_new_start() {
+        let folder = Folder::new("mic-numbers");
+        fs::write(folder.file(), "[mics.mic-2]\n").unwrap();
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        let add = |settings: &mut Settings| {
+            let mut number = None;
+            settings.change(|s| number = s.add_mic()).unwrap();
+            number
+        };
+        assert_eq!([add(&mut settings), add(&mut settings)], [Some(1), Some(3)]);
+        // One that was added and one from the file.
+        settings.change(|s| s.mics.retain(|number, _| *number == 3)).unwrap();
+        assert_eq!(add(&mut settings), Some(4));
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        assert_eq!([add(&mut settings), add(&mut settings), add(&mut settings)], [Some(1), Some(2), Some(5)]);
+        // The last one is 999, also if others were deleted.
+        let last = std::iter::from_fn(|| settings.add_mic()).last();
+        settings.mics.remove(&1);
+        assert_eq!((last, settings.add_mic(), settings.mics.len()), (Some(999), None, 998));
+    }
+
+    #[test]
+    fn saving_leaves_other_temporary_files_alone() {
+        let folder = Folder::new("temporary");
+        for name in ["settings.tmp", "settings-1.tmp"] {
+            fs::write(folder.0.join(name), format!("{name} of the user")).unwrap();
+        }
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        settings.change(|s| s.words.strip = "Channel".into()).unwrap();
+        for name in ["settings.tmp", "settings-1.tmp"] {
+            let text = fs::read_to_string(folder.0.join(name)).ok();
+            assert_eq!(text, Some(format!("{name} of the user")), "{name}");
+        }
+        assert_eq!(names(&folder), ["settings-1.tmp", "settings.tmp", "settings.toml"]);
+        assert_eq!(Settings::load(&folder.file()).unwrap().words.strip, "Channel");
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_temporary_file() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let folder = Folder::new("failed-temporary");
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        settings.change(|s| s.words.strip = "Channel".into()).unwrap();
+        let (text, before) = (fs::read_to_string(folder.file()).unwrap(), settings.clone());
+        // Others may read it, but not replace it.
+        let _open = fs::OpenOptions::new().read(true).share_mode(1).open(folder.file()).unwrap();
+        assert!(settings.change(|s| s.words.strip = "Other".into()).is_err());
+        assert_eq!((fs::read_to_string(folder.file()).unwrap(), settings), (text, before));
+        assert_eq!(names(&folder), ["settings.toml"]);
     }
 }

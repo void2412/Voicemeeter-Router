@@ -68,7 +68,7 @@ pub struct HotkeysPage {
 impl EventEmitter<Choosing> for HotkeysPage {}
 
 /// "Mic (Hardware In 1)", or "Mic in Stream (B2)" for a cell. With the place of the strip if its name is there twice.
-fn name(target: Target, mixer: &Mixer) -> String {
+pub fn name(target: Target, mixer: &Mixer) -> String {
     match target {
         Target::Line(line) => place(line, mixer),
         Target::Cell(strip, bus) => {

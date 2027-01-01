@@ -173,7 +173,7 @@ Voicemeeter → Mixer → Shell (every 20 ms) → tray thread: icon, tooltip, me
   as in MicTray.
 - Order: write the copy, then save the settings. If that fails, the settings stay as they were. No file there is ever overwritten or deleted, also not the new copy ([why](./research.md#10-chosen-files)).
 - All settings are saved by `Settings::change` on the main thread, one after the other, as today. Its temporary file is from now on made
-  with `File::create_new` under the first free name (`settings.tmp`, `settings-1.tmp`, …), so that a file of the user's with that name is not lost, and is taken away again if saving fails.
+  with `File::create_new` under the first free name (`settings.tmp`, `settings.1.tmp`, …), so that a file of the user's with that name is not lost, and is taken away again if saving fails.
 - A name in the settings file must be a plain file name without `:`, so that it cannot lead out of that folder.
 
 ### Changes to other specifications

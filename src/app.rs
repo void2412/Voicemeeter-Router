@@ -365,13 +365,8 @@ impl Shell {
         }
         self.mixer.update(cx, |mixer, cx| {
             for command in commands {
-                match command {
-                    Command::Mute(Target::Line(Line::Strip(strip)), mute) => mixer.set_strip_mute(strip, mute),
-                    Command::Mute(Target::Line(Line::Bus(bus)), mute) => mixer.set_bus_mute(bus, mute),
-                    Command::Mute(Target::Cell(strip, bus), mute) => {
-                        mixer.set_cell(strip, bus, if mute { Cell::Muted } else { Cell::On });
-                    }
-                    Command::Show(_) => (),
+                if let Command::Mute(target, mute) = command {
+                    mixer.set_mute(target, mute);
                 }
             }
             cx.notify();

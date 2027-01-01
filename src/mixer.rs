@@ -2,6 +2,7 @@
 //! Fields and limits: data-model.md.
 
 use crate::fx::{self, Type, Values};
+use crate::hotkeys::Target;
 use crate::remote::{Code, ConnectError, Kind, Output, POTATO, Remote, Stage};
 use crate::settings::Faders;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -126,6 +127,8 @@ pub struct Mixer {
     inputs: Vec<Output>,
     /// What the user asked for and Voicemeeter has not confirmed yet, by parameter name.
     pending: BTreeMap<String, Change>,
+    /// How often a change was asked for, by parameter name, also of what was wanted already.
+    asked: HashMap<String, u64>,
     /// New names Voicemeeter has not reported yet, by parameter name.
     names: BTreeMap<String, NewName>,
     /// Newly chosen devices Voicemeeter has not reported yet.
@@ -240,6 +243,14 @@ fn silences(parameter: &str, value: f32) -> bool {
     if parameter.ends_with(".Mute") { value != 0.0 } else { value == 0.0 && !is_level(parameter) }
 }
 
+/// The parameter that mutes something, and whether it is on while that is muted.
+fn mute_of(target: Target) -> (String, bool) {
+    match target {
+        Target::Line(line) => (format!("{}.Mute", line.parameter()), true),
+        Target::Cell(strip, bus) => (format!("Strip[{strip}].{}", BUSES[bus]), false),
+    }
+}
+
 fn vaio_extensions() -> impl Iterator<Item = String> {
     Line::all().filter(|line| line.index() % 8 < DEVICE_BUSES).map(|line| format!("{}.VAIO", line.parameter()))
 }
@@ -285,6 +296,7 @@ impl Mixer {
             outputs: Vec::new(),
             inputs: Vec::new(),
             pending: BTreeMap::new(),
+            asked: HashMap::new(),
             names: BTreeMap::new(),
             devices: BTreeMap::new(),
             watched: BTreeMap::new(),
@@ -1041,12 +1053,25 @@ impl Mixer {
         self.ask(format!("Bus[{bus}].Mute"), mute as u8 as f32);
     }
 
+    /// Mutes or unmutes it as a click on the Mixer page does.
+    pub fn set_mute(&mut self, target: Target, mute: bool) {
+        match target {
+            Target::Line(Line::Strip(strip)) => self.set_strip_mute(strip, mute),
+            Target::Line(Line::Bus(bus)) => self.set_bus_mute(bus, mute),
+            Target::Cell(strip, bus) => self.set_cell(strip, bus, if mute { Cell::Muted } else { Cell::On }),
+        }
+    }
+
     pub fn set_bus_level(&mut self, bus: usize, level: f32) {
         self.ask(format!("Bus[{bus}].Gain"), clamp(level));
     }
 
     fn ask(&mut self, parameter: String, target: f32) {
-        if self.connection != Connection::Connected || target.is_nan() || self.number(&parameter) == target {
+        if self.connection != Connection::Connected || target.is_nan() {
+            return;
+        }
+        *self.asked.entry(parameter.clone()).or_default() += 1;
+        if self.number(&parameter) == target {
             return;
         }
         let new = Change { target, written: None, repeated: false, sent: false, overtakes: false };
@@ -1128,6 +1153,24 @@ impl Mixer {
             level: self.number(&format!("Bus[{i}].Gain")),
             device: self.device(Line::Bus(i)),
         }
+    }
+
+    /// Whether something is muted, as Voicemeeter last reported it, without what was only asked for. An empty cell is
+    /// muted too. `None` while there is no connection.
+    pub fn reported(&self, target: Target) -> Option<bool> {
+        let (parameter, when_muted) = mute_of(target);
+        let value = self.numbers.get(&parameter).filter(|_| self.connection == Connection::Connected)?;
+        Some((*value != 0.0) == when_muted)
+    }
+
+    /// Whether its mute is asked for, but neither confirmed nor refused yet.
+    pub fn is_changing_mute(&self, target: Target) -> bool {
+        self.pending.contains_key(&mute_of(target).0)
+    }
+
+    /// Another number means that something has asked for a change of its mute, also one that is there already.
+    pub fn times_asked(&self, target: Target) -> u64 {
+        self.asked.get(&mute_of(target).0).copied().unwrap_or_default()
     }
 
     /// The value to show: what the user asked for, until Voicemeeter confirms or refuses it.
@@ -2118,5 +2161,62 @@ mod tests {
         rig.steps(30);
         assert_eq!((rig.fake.take_writes(), rig.mixer.take_released()), (vec![], vec![]));
         assert_eq!(rig.mixer.take_errors(), [""; 0]);
+    }
+
+    #[test]
+    fn the_reported_mute_is_the_one_of_voicemeeter() {
+        // Each strip, bus and cell for itself. A cell that is on is not muted, also if its strip is.
+        let muted = |target| match target {
+            Target::Line(Line::Strip(i)) => i % 2 == 0,
+            Target::Line(Line::Bus(i)) => i % 3 == 0,
+            Target::Cell(strip, bus) => (strip + bus) % 3 == 0,
+        };
+        let rig = Rig::new(|f| {
+            for i in 0..8 {
+                f.put(&format!("Strip[{i}].Mute"), muted(Target::Line(Line::Strip(i))) as u8 as f32);
+                f.put(&format!("Bus[{i}].Mute"), muted(Target::Line(Line::Bus(i))) as u8 as f32);
+                for (j, bus) in BUSES.iter().enumerate() {
+                    f.put(&format!("Strip[{i}].{bus}"), !muted(Target::Cell(i, j)) as u8 as f32);
+                }
+            }
+        });
+        for target in Target::all() {
+            assert_eq!(rig.mixer.reported(target), Some(muted(target)), "{target}");
+        }
+    }
+
+    #[test]
+    fn what_was_only_asked_for_is_not_reported() {
+        let targets = [Target::Line(Line::Strip(0)), Target::Line(Line::Bus(6)), Target::Cell(0, 5)];
+        for (ignored, mute) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut rig = Rig::new(|f| {
+                f.put("Strip[0].Mute", !mute as u8 as f32);
+                f.put("Bus[6].Mute", !mute as u8 as f32);
+                f.put("Strip[0].B1", mute as u8 as f32);
+            });
+            rig.fake.state().deaf = ignored;
+            rig.mixer.set_strip_mute(0, mute);
+            rig.mixer.set_bus_mute(6, mute);
+            rig.mixer.set_cell(0, 5, if mute { Cell::Muted } else { Cell::On });
+            assert_eq!(targets.map(|target| rig.mixer.reported(target)), [Some(!mute); 3]);
+            // Written, but not answered yet.
+            rig.steps(1);
+            assert_eq!(targets.map(|target| rig.mixer.reported(target)), [Some(!mute); 3]);
+            rig.steps(1);
+            assert_eq!(targets.map(|target| rig.mixer.reported(target)), [Some(mute != ignored); 3]);
+        }
+    }
+
+    #[test]
+    fn nothing_is_reported_without_a_connection() {
+        let fake = Arc::new(Fake::potato());
+        let mut mixer = Mixer::new(Ok(fake.clone()));
+        let all = |mixer: &Mixer| Target::all().map(|target| mixer.reported(target)).collect::<HashSet<_>>();
+        assert_eq!(all(&mixer), [None].into(), "before the first report");
+        for (online, expected) in [(true, true), (false, false), (true, true)] {
+            fake.state().online = online;
+            mixer.step(Instant::now());
+            assert_eq!(!all(&mixer).contains(&None), expected);
+        }
     }
 }
