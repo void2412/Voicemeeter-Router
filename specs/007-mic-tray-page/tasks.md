@@ -126,10 +126,10 @@ change, and the new size in its tray menu.
 
 **Independent Test**: Choose another colour for muted and a picture for live, and see both in the tray, in the list and in the overlay.
 
-- [ ] T036 [US5] Write tests in `src/mic_art.rs`: PNG, ICO, JPEG and BMP become 64 by 64 pixels, keep their proportions and transparency; refused are other files, damaged ones and too large ones; a missing picture gives the first colour (depends on T035)
-- [ ] T037 [US5] Write the reading of pictures in `src/mic_art.rs`; the copies are kept as the sounds are in T034 (depends on T036)
-- [ ] T038 [US5] Write tests in `src/app.rs`, `src/tray.rs` and `src/mic_window.rs`: a new colour or picture is on the icon, in the list, in the menu and on the overlay at once; the entries of the looks in the menu, in order; a refused file shows the reason and leaves the look; closing a dialog changes nothing, and neither does a colour or picture that is chosen after its mic tray was deleted (depends on T037)
-- [ ] T039 [US5] Write the looks in the menu in `src/tray.rs`, with the colour dialog on a thread of its own, and the part "Look" of the window in `src/mic_window.rs`, with `Mic.live` and `Mic.muted` as defined in `data-model.md` (depends on T038)
+- [X] T036 [US5] Write tests in `src/mic_art.rs`: PNG, ICO, JPEG and BMP become 64 by 64 pixels, keep their proportions and transparency; refused are other files, damaged ones and too large ones; a missing picture gives the first colour (depends on T035)
+- [X] T037 [US5] Write the reading of pictures in `src/mic_art.rs`; the copies are kept as the sounds are in T034 (depends on T036)
+- [X] T038 [US5] Write tests in `src/app.rs`, `src/tray.rs` and `src/mic_window.rs`: a new colour or picture is on the icon, in the list, in the menu and on the overlay at once; the entries of the looks in the menu, in order; a refused file shows the reason and leaves the look; closing a dialog changes nothing, and neither does a colour or picture that is chosen after its mic tray was deleted (depends on T037)
+- [X] T039 [US5] Write the looks in the menu in `src/tray.rs`, with the colour dialog on a thread of its own, and the part "Look" of the window in `src/mic_window.rs`, with `Mic.live` and `Mic.muted` as defined in `data-model.md` (depends on T038)
 - [ ] T040 [US5] ASK FIRST: build the release version, agree on the strips and the cell, write down their state, and go through steps 1, 3 and 8 to 19 of `specs/007-mic-tray-page/quickstart.md` with the user. The script of step 18 is not kept in the repository; its numbers are. Give everything its state back and write the outcome into Results (depends on T039)
 
 **Checkpoint**: All five stories work.

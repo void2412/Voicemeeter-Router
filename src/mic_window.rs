@@ -1,12 +1,12 @@
-//! The window of one mic tray: what it is linked to, its state, its overlay and its sounds. Texts: contracts/external-interfaces.md of spec 007.
+//! The window of one mic tray: what it is linked to, its state, its overlay, its looks and its sounds. Texts: contracts/external-interfaces.md of spec 007.
 
 use crate::app::Shell;
 use crate::fx_page::{note, status, words};
 use crate::hotkeys::Target;
 use crate::hotkeys_page::{grid, names, toggle};
-use crate::mic_art;
-use crate::mics::{self, Change, Mic, SIZES, State};
-use crate::mics_page::{CHOOSE, TITLE, symbol};
+use crate::mic_art::{self, Pictures};
+use crate::mics::{self, Change, Look, Mic, SIZES, State};
+use crate::mics_page::{CHOOSE, TITLE, mark, symbol};
 use crate::mixer::Mixer;
 use crate::properties;
 use crate::settings::Settings;
@@ -16,7 +16,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, FocusHandle, KeyDownEvent, Role, WeakEntity, Window, WindowBounds, WindowOptions, div, px,
@@ -32,8 +34,9 @@ pub struct MicWindow {
     mixer: Entity<Mixer>,
     settings: Entity<Settings>,
     sources: Entity<Sources>,
-    /// Of the sounds for live and for muted: the user has chosen one, and the file is gone.
-    gone: [bool; 2],
+    pictures: Entity<Pictures>,
+    /// Of the sounds for live and for muted, and the pictures for them: the user has chosen one, and the file is gone.
+    gone: [bool; 4],
     /// Why the last change failed.
     error: Option<String>,
     focus: FocusHandle,
@@ -47,7 +50,7 @@ pub struct MicWindow {
 
 /// Wide enough for the whole grid, if the screen is.
 pub fn window_options(cx: &App) -> WindowOptions {
-    let mut wanted = size(px(960.), px(900.));
+    let mut wanted = size(px(960.), px(1020.));
     if let Some(display) = cx.primary_display() {
         wanted = wanted.min(&(display.bounds().size - size(px(40.), px(80.))));
     }
@@ -59,12 +62,13 @@ impl MicWindow {
     pub fn new(
         number: u16,
         shell: WeakEntity<Shell>,
-        (mixer, settings, sources): (Entity<Mixer>, Entity<Settings>, Entity<Sources>),
+        (mixer, settings, sources, pictures): (Entity<Mixer>, Entity<Settings>, Entity<Sources>, Entity<Pictures>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&mixer, |_, _, cx| cx.notify()).detach();
         cx.observe(&sources, |_, _, cx| cx.notify()).detach();
+        cx.observe(&pictures, |_, _, cx| cx.notify()).detach();
         // The user may have taken a file away.
         cx.observe_window_activation(window, Self::follow_settings).detach();
         cx.observe_in(&settings, window, |this, _, window, cx| this.follow_settings(window, cx)).detach();
@@ -84,9 +88,21 @@ impl MicWindow {
             cx.notify();
         })
         .detach();
-        let (gone, error) = ([false; 2], None);
-        let mut this =
-            Self { number, shell, mixer, settings, sources, gone, error, focus, mute_focus, size, sizing: false };
+        let (gone, error) = ([false; 4], None);
+        let mut this = Self {
+            number,
+            shell,
+            mixer,
+            settings,
+            sources,
+            pictures,
+            gone,
+            error,
+            focus,
+            mute_focus,
+            size,
+            sizing: false,
+        };
         this.follow_settings(window, cx);
         this
     }
@@ -104,8 +120,9 @@ impl MicWindow {
         let settings = self.settings.read(cx);
         if let Some(mic) = settings.mics.get(&self.number) {
             let folder = settings.folder().join(mics::FOLDER);
-            let gone = |file: &Option<String>| file.as_ref().is_some_and(|file| !folder.join(file).is_file());
-            self.gone = [gone(&mic.live_sound), gone(&mic.muted_sound)];
+            let picture = |look: &Look| if let Look::Picture(file) = look { Some(file.clone()) } else { None };
+            let files = [mic.live_sound.clone(), mic.muted_sound.clone(), picture(&mic.live), picture(&mic.muted)];
+            self.gone = files.map(|file| file.is_some_and(|file| !folder.join(file).is_file()));
         }
         match settings.mics.get(&self.number).map(|mic| mic.size as f32) {
             None => window.remove_window(),
@@ -169,7 +186,7 @@ impl MicWindow {
         div()
             .h_flex()
             .gap_3()
-            .child(symbol(state, mic_art::colour_of(mic, state), window, cx))
+            .child(mark(mic, state, self.pictures.read(cx), window, cx))
             .child(
                 div()
                     .id("mic-heading")
@@ -236,6 +253,50 @@ impl MicWindow {
 }
 
 impl MicWindow {
+    /// The look for muted, or for live.
+    fn look(
+        &self,
+        muted: bool,
+        title: &'static str,
+        mic: &Mic,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (i, present) = (muted as usize, mic.look(muted));
+        let state = if muted { State::Muted } else { State::Live };
+        let button = |id: &'static str, n: usize, text: &str, chosen: bool| {
+            let button = Button::new((id, n)).small().selected(chosen).toggled(chosen);
+            button.accessibility_label(format!("{title}: {text}"))
+        };
+        let colours = Look::COLOURS.into_iter().enumerate().map(|(n, (look, name))| {
+            let drawn = symbol(state, mic_art::colour(&look).unwrap_or(mic_art::GREY), None, window, cx);
+            let (name, chosen) = (mics::title(name), look == *present);
+            let choose = cx.listener(move |this, _, _, cx| this.change(|mic| *mic.look_mut(muted) = look.clone(), cx));
+            button("mic-colour", 6 * i + n, &name, chosen).tooltip(name).child(drawn).on_click(choose)
+        });
+        let ask = |change: fn(bool) -> Change| {
+            cx.listener(move |this: &mut Self, _, _, cx| {
+                this.ask(cx, |shell, number, cx| shell.change_mic(number, change(muted), "", cx));
+            })
+        };
+        // What was chosen there.
+        let drawn = |chosen: bool| chosen.then(|| mark(mic, state, self.pictures.read(cx), window, cx));
+        let (own, picture) = (matches!(present, Look::Own(_)), matches!(present, Look::Picture(_)));
+        let own = button("mic-own-colour", i, "Own colour…", own).children(drawn(own)).child("Own colour…");
+        let picture = button("mic-picture", i, "Picture…", picture).children(drawn(picture)).child("Picture…");
+        let row = div()
+            .h_flex()
+            .flex_wrap()
+            .gap_2()
+            .text_sm()
+            .child(div().w(px(104.)).child(title))
+            .children(colours)
+            .child(own.on_click(ask(Change::AskColour)))
+            .child(picture.on_click(ask(Change::AskPicture)));
+        let gone = self.gone[2 + i].then(|| file_gone(2 + i, cx));
+        div().v_flex().gap_1().child(row).children(gone)
+    }
+
     fn sounds(&self, mic: &Mic, cx: &Context<Self>) -> impl IntoElement + use<> {
         let play = cx.listener(|this, on: &bool, _, cx| this.change(|mic| mic.sounds = *on, cx));
         let devices = self.sources.read(cx).outputs();
@@ -310,15 +371,16 @@ impl MicWindow {
             .child(button("mic-sound-choose", "Choose…").on_click(choose))
             .child(button("mic-sound-built-in", "Built-in").disabled(file.is_none()).on_click(built_in))
             .child(button("mic-sound-test", "Test").on_click(test));
-        let gone = self.gone[i].then(|| {
-            div().id(("mic-sound-gone", i)).test_support().text_sm().text_color(cx.theme().warning).child(FILE_GONE)
-        });
+        let gone = self.gone[i].then(|| file_gone(i, cx));
         div().v_flex().gap_1().child(row).children(gone)
     }
 }
 
-/// Below a chosen file.
-const FILE_GONE: &str = "The file is missing, so the built-in one is used.";
+/// Below a chosen file, which is the one with this place in `gone`.
+fn file_gone(i: usize, cx: &App) -> impl IntoElement + use<> {
+    let text = div().id(("mic-gone", i)).test_support().text_sm().text_color(cx.theme().warning);
+    text.child("The file is missing, so the built-in one is used.")
+}
 
 impl Render for MicWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -330,7 +392,10 @@ impl Render for MicWindow {
         // It is gone just before the window closes.
         let parts = self.settings.read(cx).mics.get(&self.number).map(|mic| {
             let parts = div().v_flex().gap_6().child(self.heading(mic, window, cx));
-            parts.child(self.links(mic, cx)).child(self.overlay(mic, cx)).child(self.sounds(mic, cx))
+            let looks = [("Live icon", false), ("Muted icon", true)];
+            let looks = looks.map(|(title, muted)| self.look(muted, title, mic, window, cx));
+            let looks = div().v_flex().gap_2().child(div().font_semibold().child("Look")).children(looks);
+            parts.child(self.links(mic, cx)).child(self.overlay(mic, cx)).child(looks).child(self.sounds(mic, cx))
         });
         div()
             .v_flex()
@@ -810,14 +875,14 @@ pub mod tests {
         assert_eq!(app.mic(cx, 1).live_sound.as_deref(), Some("sound-2.wav"));
         assert_eq!(app.mic(cx, 2), mic(&[GAME]));
         app.click(cx, ("mic-edit", 1usize));
-        assert!(!app.in_mic_window(cx, |window, _| window.try_find(("mic-sound-gone", 1usize)).is_some()));
+        assert!(!app.in_mic_window(cx, |window, _| window.try_find(("mic-gone", 1usize)).is_some()));
         std::fs::remove_file(folder.mic_trays().join("sound-1.wav")).unwrap();
         app.click(cx, ("mic-edit", 2usize));
         app.click(cx, ("mic-edit", 1usize));
-        assert!(app.in_mic_window(cx, |window, _| window.try_find(("mic-sound-gone", 1usize)).is_some()));
+        assert!(app.in_mic_window(cx, |window, _| window.try_find(("mic-gone", 1usize)).is_some()));
         app.in_mic_window(cx, |window, cx| window.click(("mic-sound-built-in", 1usize), cx));
         assert_eq!(sounds(&app, cx), ["Unmute sound: Own file", "Mute sound: Built-in"]);
-        assert!(!app.in_mic_window(cx, |window, _| window.try_find(("mic-sound-gone", 1usize)).is_some()));
+        assert!(!app.in_mic_window(cx, |window, _| window.try_find(("mic-gone", 1usize)).is_some()));
 
         // Deleted while the dialog is open, and the window gone with it.
         choose(cx, 1);
@@ -830,5 +895,65 @@ pub mod tests {
         app.tray.take();
         answer(&app, cx, Some(from));
         assert_eq!(app.tray.take(), ["It cannot be used: it is not a WAV file"]);
+    }
+
+    /// What is chosen for live and for muted: the names of the buttons.
+    fn looks(app: &WithTray, cx: &mut TestAppContext) -> [Vec<String>; 2] {
+        app.in_mic_window(cx, |window, _| {
+            [0usize, 1].map(|i| {
+                let colours = (0..6).map(|n| ("mic-colour", 6 * i + n));
+                let all = colours.chain([("mic-own-colour", i), ("mic-picture", i)]).map(|id| window.find(id));
+                let chosen = all.filter(|button| button.checked() == Some(true));
+                chosen.map(|button| button.label().unwrap().to_owned()).collect()
+            })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_looks_are_set_in_the_window(cx: &mut TestAppContext) {
+        let (app, folder) = open_in_folder(cx, "window-looks");
+        app.act(cx, |shell, _, _| shell.use_colours(|present| (present != [1, 2, 3]).then_some([1, 2, 3])));
+        assert_eq!(looks(&app, cx), [["Live icon: Green"], ["Muted icon: Yellow"]]);
+        // Red for muted, with the keyboard.
+        app.in_mic_window(cx, |window, cx| press_on(window, ("mic-colour", 11usize), "enter", cx));
+        assert_eq!(looks(&app, cx), [["Live icon: Green"], ["Muted icon: Red"]]);
+        app.in_mic_window(cx, |window, cx| window.click(("mic-colour", 2usize), cx));
+        assert_eq!(app.mic(cx, 1), Mic { live: Look::White, muted: Look::Red, ..mic(&[MIC]) });
+        // The dialog begins with the present colour. The second time the user closes it.
+        for _ in 0..2 {
+            app.in_mic_window(cx, |window, cx| window.click(("mic-own-colour", 0usize), cx));
+            advance(cx, 20);
+            assert_eq!(app.mic(cx, 1).live, Look::Own([1, 2, 3]));
+        }
+        assert_eq!(looks(&app, cx), [["Live icon: Own colour…"], ["Muted icon: Red"]]);
+
+        let from = folder.beside("photo.png");
+        let choose = |cx: &mut TestAppContext, i: usize| {
+            app.in_mic_window(cx, |window, cx| window.click(("mic-picture", i), cx));
+        };
+        choose(cx, 1);
+        answer(&app, cx, None);
+        assert_eq!((app.mic(cx, 1).muted, error(&app, cx)), (Look::Red, None));
+        std::fs::write(&from, "no picture").unwrap();
+        choose(cx, 1);
+        answer(&app, cx, Some(from.clone()));
+        assert_eq!(error(&app, cx).as_deref(), Some("It cannot be used: it is not a PNG, ICO, JPEG or BMP file"));
+        assert_eq!(app.mic(cx, 1).muted, Look::Red);
+        image::RgbaImage::new(9, 9).save(&from).unwrap();
+        choose(cx, 1);
+        answer(&app, cx, Some(from.clone()));
+        assert_eq!((app.mic(cx, 1).muted, error(&app, cx)), (Look::Picture("picture-1.png".into()), None));
+        assert_eq!(looks(&app, cx), [["Live icon: Own colour…"], ["Muted icon: Picture…"]]);
+        assert_eq!(app.mic(cx, 2), mic(&[GAME]), "only this one");
+
+        // The user takes the copy away.
+        let gone = |cx: &mut TestAppContext| {
+            app.click(cx, ("mic-edit", 2usize));
+            app.click(cx, ("mic-edit", 1usize));
+            app.in_mic_window(cx, |window, _| [2usize, 3].map(|i| window.try_find(("mic-gone", i)).is_some()))
+        };
+        assert_eq!(gone(cx), [false, false]);
+        std::fs::remove_file(folder.mic_trays().join("picture-1.png")).unwrap();
+        assert_eq!(gone(cx), [false, true]);
     }
 }

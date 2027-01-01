@@ -117,6 +117,7 @@ fn main() {
                             Shell::follow(events, Shell::tray_event, window, cx);
                         }
                         shell.use_overlays(shown);
+                        shell.use_colours(tray::ask_colour);
                         shell.use_sounds(Rc::new(sounds::Windows::new(folder.join(mics::FOLDER))));
                         Shell::follow(placed, Shell::placed, window, cx);
                         if let Some((keys, events)) = keys {

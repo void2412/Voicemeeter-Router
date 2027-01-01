@@ -9,7 +9,7 @@ use crate::fx_page::FxPage;
 use crate::hotkeys::{self, Command, Target};
 use crate::hotkeys_page::{Choosing, HotkeysPage, names};
 use crate::keys::{self, Keys};
-use crate::mic_art;
+use crate::mic_art::{self, Pictures, Rgb};
 use crate::mic_window::{self, MicWindow};
 use crate::mics::{self, Change, Mic, Stamp, Trays};
 use crate::mics_page::{self, Edit, MicsPage};
@@ -132,6 +132,10 @@ pub struct Shell {
     mic_icons: Vec<MicIcon>,
     mic_menus: Menus,
     sounds: Option<Rc<dyn Sounds>>,
+    /// Of the mic trays.
+    pictures: Entity<Pictures>,
+    /// Asks the user for a colour, beginning with this one, and waits for the answer.
+    ask_colour: Arc<dyn Fn(Rgb) -> Option<Rgb> + Send + Sync>,
     overlays: Option<Rc<dyn Overlays>>,
     /// What they were told last.
     shown_overlays: Vec<Overlay>,
@@ -267,7 +271,8 @@ impl Shell {
         })
         .detach();
         let hotkeys_page = cx.new(|cx| HotkeysPage::new(mixer.clone(), settings.clone(), window, cx));
-        let mics_page = cx.new(|cx| MicsPage::new(mixer.clone(), settings.clone(), cx));
+        let pictures = cx.new(|_| Pictures::default());
+        let mics_page = cx.new(|cx| MicsPage::new(mixer.clone(), settings.clone(), pictures.clone(), cx));
         cx.subscribe(&mics_page, |this, _, Edit(number): &Edit, cx| this.open_mic(*number, cx)).detach();
         cx.subscribe(&hotkeys_page, |this, _, Choosing(on): &Choosing, cx| {
             if let Some(keys) = &this.keys {
@@ -309,6 +314,8 @@ impl Shell {
             mic_icons: Vec::new(),
             mic_menus: Menus::default(),
             sounds: None,
+            pictures,
+            ask_colour: Arc::new(|_| None),
             overlays: None,
             shown_overlays: Vec::new(),
             hidden: false,
@@ -337,6 +344,10 @@ impl Shell {
 
     pub fn use_sounds(&mut self, sounds: Rc<dyn Sounds>) {
         self.sounds = Some(sounds);
+    }
+
+    pub fn use_colours(&mut self, ask: impl Fn(Rgb) -> Option<Rgb> + Send + Sync + 'static) {
+        self.ask_colour = Arc::new(ask);
     }
 
     pub fn use_keys(&mut self, keys: Rc<dyn Keys>) {
@@ -396,7 +407,7 @@ impl Shell {
             Change::Click(..) | Change::Mute(..) => (),
             Change::Bring => {
                 let Some(mic) = mics.get(&number) else { return };
-                let overlay = overlay(number, mic, &mics, self.mixer.read(cx));
+                let overlay = overlay(number, mic, &mics, self.mixer.read(cx), self.pictures.read(cx));
                 if let Some(overlays) = &self.overlays {
                     overlays.bring(overlay);
                 }
@@ -406,6 +417,23 @@ impl Shell {
                 if let (Some(sounds), Some(mic)) = (&self.sounds, mics.get(&number)) {
                     sounds.play(mic.sound(number, muted));
                 }
+                return;
+            }
+            Change::AskPicture(muted) => {
+                let set = move |mic: &mut Mic, name| *mic.look_mut(muted) = mics::Look::Picture(name);
+                return self.choose_file(number, mic_art::copy, set, cx);
+            }
+            Change::AskColour(muted) => {
+                let state = if muted { mics::State::Muted } else { mics::State::Live };
+                let Some(present) = mics.get(&number).map(|mic| mic_art::colour_of(mic, state)) else { return };
+                let ask = self.ask_colour.clone();
+                let chosen = cx.background_executor().spawn(async move { ask(present) });
+                cx.spawn(async move |this, cx| {
+                    let Some(colour) = chosen.await else { return };
+                    let set = |mic: &mut Mic| *mic.look_mut(muted) = mics::Look::Own(colour);
+                    this.update(cx, |this, cx| this.set_mic(number, set, cx)).ok();
+                })
+                .detach();
                 return;
             }
             _ => return self.set_mic(number, |mic| change.apply(mic), cx),
@@ -442,14 +470,29 @@ impl Shell {
 
     /// Lets the user choose a file for the sound of this mic tray, for muted or for live.
     pub fn choose_sound(&mut self, number: u16, muted: bool, cx: &mut Context<Self>) {
+        self.choose_file(number, sounds::copy, move |mic, name| *mic.sound_mut(muted) = Some(name), cx);
+    }
+
+    /// `copy` checks the chosen file and copies it into the folder mic-trays, `set` notes its name there.
+    fn choose_file(
+        &mut self,
+        number: u16,
+        copy: fn(&std::path::Path, &std::path::Path) -> Result<String, String>,
+        set: impl FnOnce(&mut Mic, String) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        // The menu may have been open when it was deleted.
+        if !self.settings.read(cx).mics.contains_key(&number) {
+            return;
+        }
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let (chosen, folder) = (cx.prompt_for_paths(options), self.settings.read(cx).folder().join(mics::FOLDER));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(files))) = chosen.await else { return };
             let Some(file) = files.into_iter().next() else { return };
-            let copied = cx.background_executor().spawn(async move { sounds::copy(&file, &folder) }).await;
+            let copied = cx.background_executor().spawn(async move { copy(&file, &folder) }).await;
             this.update(cx, |this, cx| match copied {
-                Ok(name) => this.set_mic(number, |mic| *mic.sound_mut(muted) = Some(name), cx),
+                Ok(name) => this.set_mic(number, |mic| set(mic, name), cx),
                 Err(e) => this.mic_problem(number, format!("It cannot be used: {e}"), cx),
             })
             .ok();
@@ -476,19 +519,26 @@ impl Shell {
 
     /// Keeps the icons and the overlays of the mic trays right. Call it after each step of the mixer.
     fn step_mics(&mut self, cx: &mut Context<Self>) {
-        let (mixer, mics) = (self.mixer.read(cx), &self.settings.read(cx).mics);
+        if self.settings.read(cx).mics != self.mic_menus.mics {
+            let (settings, folder) = (self.settings.clone(), self.settings.read(cx).folder().join(mics::FOLDER));
+            self.pictures.update(cx, |pictures, cx| {
+                pictures.update(&settings.read(cx).mics, &folder);
+                cx.notify();
+            });
+        }
+        let (mixer, mics, pictures) = (self.mixer.read(cx), &self.settings.read(cx).mics, self.pictures.read(cx));
         let shown = mics.iter().filter(|(_, mic)| mic.overlay && !mic.apply_to.is_empty());
-        let shown: Vec<_> = shown.map(|(number, mic)| overlay(*number, mic, mics, mixer)).collect();
+        let shown: Vec<_> = shown.map(|(number, mic)| overlay(*number, mic, mics, mixer, pictures)).collect();
         if let Some(overlays) = self.overlays.as_ref().filter(|_| shown != self.shown_overlays) {
             overlays.show(shown.clone());
             self.shown_overlays = shown;
         }
         let devices = if mics.is_empty() { Vec::new() } else { self.sources.read(cx).outputs() };
-        if let Some(tray) = &self.tray
-            && (mics, &devices) != (&self.mic_menus.mics, &self.mic_menus.devices)
-        {
+        if (mics, &devices) != (&self.mic_menus.mics, &self.mic_menus.devices) {
             self.mic_menus = Menus { mics: mics.clone(), devices };
-            tray.set_menus(self.mic_menus.clone());
+            if let Some(tray) = &self.tray {
+                tray.set_menus(self.mic_menus.clone());
+            }
         }
         for (number, mute) in self.mics.step(mics, mixer) {
             let what = if mute { "mute" } else { "unmute" };
@@ -501,7 +551,8 @@ impl Shell {
         let icon = |(number, mic): (&u16, &Mic)| {
             let state = mic.state(mixer);
             let (stamp, colour) = (self.mics.stamp(*number)?, mic_art::colour_of(mic, state));
-            Some(MicIcon { number: *number, names: names(&mic.apply_to, mixer), state, stamp, colour })
+            let (names, picture) = (names(&mic.apply_to, mixer), pictures.of(mic, state));
+            Some(MicIcon { number: *number, names, state, stamp, colour, picture })
         };
         let icons: Vec<_> = mics.iter().filter(|(_, mic)| !mic.apply_to.is_empty()).filter_map(icon).collect();
         if icons == self.mic_icons {
@@ -667,7 +718,7 @@ impl Shell {
         if self.show_mic(number, cx) || self.opening_mic.replace(number).is_some() {
             return;
         }
-        let entities = (self.mixer.clone(), self.settings.clone(), self.sources.clone());
+        let entities = (self.mixer.clone(), self.settings.clone(), self.sources.clone(), self.pictures.clone());
         let shell = cx.entity().downgrade();
         let window = gpui_kit::open_window(mic_window::window_options(cx), cx, move |window, cx| {
             cx.new(|cx| MicWindow::new(number, shell, entities, window, cx))
@@ -1033,7 +1084,7 @@ impl Shell {
 }
 
 /// The overlay of this mic tray, whether it is switched on or not.
-fn overlay(number: u16, mic: &Mic, mics: &BTreeMap<u16, Mic>, mixer: &Mixer) -> Overlay {
+fn overlay(number: u16, mic: &Mic, mics: &BTreeMap<u16, Mic>, mixer: &Mixer, pictures: &Pictures) -> Overlay {
     let several = mics.values().filter(|mic| !mic.apply_to.is_empty()).count() > 1;
     let first = mic.apply_to.first().filter(|_| several);
     let name = first.map(|target| match target {
@@ -1041,7 +1092,8 @@ fn overlay(number: u16, mic: &Mic, mics: &BTreeMap<u16, Mic>, mixer: &Mixer) -> 
         Target::Cell(..) => names(&[*target], mixer),
     });
     let state = mic.state(mixer);
-    Overlay { number, name, state, colour: mic_art::colour_of(mic, state), size: mic.size, place: mic.place }
+    let (colour, picture) = (mic_art::colour_of(mic, state), pictures.of(mic, state));
+    Overlay { number, name, state, colour, picture, size: mic.size, place: mic.place }
 }
 
 #[cfg(test)]
@@ -3141,5 +3193,93 @@ pub mod tests {
         assert!(missing(cx));
         app.connect_outputs(cx, &["Headphones", "speakers"]);
         assert!(!missing(cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_look_is_everywhere_at_once(cx: &mut TestAppContext) {
+        use crate::mics::Look;
+        let folder = mics::tests::Folder::new("looks");
+        let app = WithTray::at(cx, folder.beside("settings.toml"), false, |s| {
+            s.tray_notice_shown = true;
+            s.mics = [(1, mic_tray(&[MIC])), (2, mic_tray(&[MIC]))].into();
+        });
+        app.act(cx, |shell, _, _| shell.use_colours(|present| (present != [1, 2, 3]).then_some([1, 2, 3])));
+        let settle = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                app.fake.tick(20);
+                advance(cx, 20);
+            }
+        };
+        let menu = |cx: &mut TestAppContext, number, change| {
+            app.tray_events(cx, vec![Event::Mic(number, change)]);
+            settle(cx);
+        };
+        // Colour and picture of both: on the icon, and on the overlay.
+        let seen = || {
+            let icons = app.tray.mics.borrow().last().unwrap().clone();
+            let icons: Vec<_> = icons.into_iter().map(|icon| (icon.colour, icon.picture)).collect();
+            let overlays = app.overlays.shown.borrow().last().unwrap().clone();
+            let overlays: Vec<_> = overlays.into_iter().map(|overlay| (overlay.colour, overlay.picture)).collect();
+            assert_eq!(icons, overlays);
+            icons
+        };
+        let list = |cx: &mut TestAppContext| {
+            app.act(cx, |shell, _, cx| {
+                let (mics, pictures) = (&shell.settings.read(cx).mics, shell.pictures.read(cx));
+                mics.values().map(|mic| pictures.of(mic, mics::State::Live)).collect::<Vec<_>>()
+            })
+        };
+        let green = mic_art::colour(&Look::Green).unwrap();
+        settle(cx);
+        assert_eq!(seen(), [(green, None), (green, None)]);
+        menu(cx, 1, Change::Look(false, Look::Red));
+        assert_eq!(seen(), [(mic_art::colour(&Look::Red).unwrap(), None), (green, None)]);
+        // The second time the user closes the dialog.
+        for _ in 0..2 {
+            menu(cx, 1, Change::AskColour(false));
+            assert_eq!(seen(), [([1, 2, 3], None), (green, None)]);
+        }
+        assert_eq!(app.tray.menus.borrow().mics[&1], app.mic(cx, 1), "the next menu shows it");
+
+        let from = folder.beside("photo.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([9, 8, 7, 255])).save(&from).unwrap();
+        let answer = |cx: &mut TestAppContext, file: Option<&std::path::PathBuf>| {
+            let file = file.cloned();
+            cx.simulate_path_prompt_response(|_| file.map(|file| vec![file]));
+            settle(cx);
+        };
+        menu(cx, 1, Change::AskPicture(false));
+        answer(cx, None);
+        assert_eq!(seen(), [([1, 2, 3], None), (green, None)]);
+        menu(cx, 1, Change::AskPicture(false));
+        answer(cx, Some(&from));
+        // Its own copy is used.
+        std::fs::remove_file(&from).unwrap();
+        let picture = seen()[0].1.clone().expect("a picture");
+        assert_eq!(seen(), [(green, Some(picture.clone())), (green, None)]);
+        assert_eq!(list(cx), [Some(picture.clone()), None]);
+        assert_eq!(app.tray.menus.borrow().mics[&1].live, Look::Picture("picture-1.png".into()));
+        // A refused one: without a window, the reason is a notification.
+        app.tray.take();
+        std::fs::write(&from, "no picture").unwrap();
+        menu(cx, 1, Change::AskPicture(false));
+        answer(cx, Some(&from));
+        assert_eq!(app.tray.take(), ["It cannot be used: it is not a PNG, ICO, JPEG or BMP file"]);
+        assert_eq!(seen()[0].1, Some(picture));
+
+        // Deleted while a dialog is open.
+        image::RgbaImage::new(9, 9).save(&from).unwrap();
+        menu(cx, 2, Change::AskPicture(true));
+        app.act(cx, |shell, _, cx| {
+            shell.use_colours(|_| Some([4, 5, 6]));
+            // The answer comes after this block.
+            shell.change_mic(2, Change::AskColour(true), "", cx);
+            shell.settings.update(cx, |settings, _| settings.change(|settings| _ = settings.mics.remove(&2))).unwrap();
+        });
+        answer(cx, Some(&from));
+        assert_eq!(app.act(cx, |shell, _, cx| shell.settings.read(cx).mics.keys().copied().collect::<Vec<_>>()), [1]);
+        menu(cx, 2, Change::AskColour(true));
+        menu(cx, 2, Change::AskPicture(true));
+        assert!(!cx.did_prompt_for_paths(), "nothing is asked for one that is gone");
     }
 }

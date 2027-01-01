@@ -3,7 +3,7 @@
 
 use crate::fx_page::{status, words};
 use crate::hotkeys_page::names;
-use crate::mic_art::{self, Rgb};
+use crate::mic_art::{self, Chosen, Pictures, Rgb};
 use crate::mics::{Mic, State};
 use crate::mixer::Mixer;
 use crate::settings::Settings;
@@ -28,6 +28,7 @@ pub struct Edit(pub u16);
 pub struct MicsPage {
     mixer: Entity<Mixer>,
     settings: Entity<Settings>,
+    pictures: Entity<Pictures>,
     add_focus: FocusHandle,
     /// Why the last change failed.
     error: Option<String>,
@@ -36,11 +37,15 @@ pub struct MicsPage {
 
 impl EventEmitter<Edit> for MicsPage {}
 
-/// The symbol as it is in the tray.
-pub fn symbol(state: State, colour: Rgb, window: &Window, cx: &App) -> AnyElement {
+/// The symbol or the picture, as it is in the tray.
+pub fn mark(mic: &Mic, state: State, pictures: &Pictures, window: &Window, cx: &App) -> AnyElement {
+    symbol(state, mic_art::colour_of(mic, state), pictures.of(mic, state).as_ref(), window, cx)
+}
+
+pub fn symbol(state: State, colour: Rgb, picture: Option<&Chosen>, window: &Window, cx: &App) -> AnyElement {
     let size = px(24.);
     let side = f32::from(size) * window.scale_factor();
-    match mic_art::symbol(state, colour, side.round() as u32).encode_png() {
+    match mic_art::mark(state, colour, picture, side.round() as u32).encode_png() {
         Ok(png) => {
             let picture = Arc::new(Image::from_bytes(ImageFormat::Png, png));
             img(picture).flex_none().size(size).into_any_element()
@@ -50,11 +55,17 @@ pub fn symbol(state: State, colour: Rgb, window: &Window, cx: &App) -> AnyElemen
 }
 
 impl MicsPage {
-    pub fn new(mixer: Entity<Mixer>, settings: Entity<Settings>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mixer: Entity<Mixer>,
+        settings: Entity<Settings>,
+        pictures: Entity<Pictures>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&pictures, |_, _, cx| cx.notify()).detach();
         cx.observe(&mixer, |_, _, cx| cx.notify()).detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         let add_focus = cx.focus_handle().tab_stop(true);
-        Self { mixer, settings, add_focus, error: None, scroll: ScrollHandle::new() }
+        Self { mixer, settings, pictures, add_focus, error: None, scroll: ScrollHandle::new() }
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
@@ -135,7 +146,7 @@ impl MicsPage {
         let edit = button("mic-edit", "Edit").on_click(cx.listener(move |_, _, _, cx| cx.emit(Edit(number))));
         let delete = button("mic-delete", "Delete")
             .on_click(cx.listener(move |this, _, window, cx| this.delete(number, window, cx)));
-        let icon = state.map(|state| symbol(state, mic_art::colour_of(mic, state), window, cx));
+        let icon = state.map(|state| mark(mic, state, self.pictures.read(cx), window, cx));
         div()
             .id(("mic", number as usize))
             .role(Role::ListItem)

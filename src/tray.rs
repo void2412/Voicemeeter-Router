@@ -3,8 +3,8 @@
 //! specs 004 and 007.
 
 use crate::app::TITLE;
-use crate::mic_art::{self, Rgb};
-use crate::mics::{Change, Device, Mic, Stamp, State};
+use crate::mic_art::{self, Chosen, Rgb};
+use crate::mics::{self, Change, Device, Mic, Stamp, State};
 use crate::mixer::Connection;
 use crate::startup::Startup;
 use gpui_kit::{App, Window};
@@ -15,9 +15,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, MONITOR_DEFAULTTONULL, MonitorFromWindow};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, DeleteObject, GetMonitorInfoW, HBITMAP, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{CC_ENABLEHOOK, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
     NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -53,6 +57,8 @@ pub struct MicIcon {
     pub stamp: Stamp,
     /// Of the symbol for this state.
     pub colour: Rgb,
+    /// Instead of the symbol.
+    pub picture: Option<Chosen>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +261,7 @@ enum Picture {
     /// The number in assets/app.rc.
     Own(usize),
     Symbol(State, Rgb),
+    Chosen(Chosen),
 }
 
 /// The calls to Windows for the icons, so that tests can refuse each of them. They return whether Windows has done it.
@@ -286,6 +293,14 @@ enum Entry {
         bold: bool,
         /// What is sent if the user chooses it.
         event: Option<Event>,
+    },
+    /// The symbol in this colour is beside it.
+    Colour {
+        text: String,
+        tick: bool,
+        state: State,
+        colour: Rgb,
+        event: Event,
     },
     /// Opens more of them.
     Sub {
@@ -319,6 +334,26 @@ fn entries(mic: &MicIcon, settings: &Mic, devices: &[Device], startup: bool) -> 
         let text = format!("{size}%{}", if size == Mic::default().size { " (default)" } else { "" });
         change(&text, size == settings.size, false, Change::Size(size))
     };
+    let looks = |text: &str, muted: bool| {
+        let present = settings.look(muted);
+        let mut entries: Vec<_> = mics::Look::COLOURS
+            .into_iter()
+            .map(|(look, name)| {
+                let first = if look == *Mic::default().look(muted) { " (default)" } else { "" };
+                let (name, tick) = (mics::title(name), look == *present);
+                let (state, colour) = (if muted { State::Muted } else { State::Live }, mic_art::colour(&look));
+                let event = Event::Mic(mic.number, Change::Look(muted, look));
+                Entry::Colour { text: name + first, tick, state, colour: colour.unwrap_or(mic_art::GREY), event }
+            })
+            .collect();
+        let (own, picture) = (matches!(present, mics::Look::Own(_)), matches!(present, mics::Look::Picture(_)));
+        entries.extend([
+            Entry::Separator,
+            change("Own colour…", own, false, Change::AskColour(muted)),
+            change("Picture…", picture, false, Change::AskPicture(muted)),
+        ]);
+        Entry::Sub { text: text.into(), entries }
+    };
     let outputs = settings.outputs(devices).into_iter();
     let mut outputs: Vec<_> = outputs
         .map(|(output, text)| change(&text, settings.plays_on(output.as_ref()), false, Change::Output(output)))
@@ -341,6 +376,9 @@ fn entries(mic: &MicIcon, settings: &Mic, devices: &[Device], startup: bool) -> 
         },
         change("Bring overlay here", false, false, Change::Bring),
         change("Reset overlay position", false, !settings.overlay, Change::ResetPlace),
+        Entry::Separator,
+        looks("Live icon", false),
+        looks("Muted icon", true),
         Entry::Separator,
         change("Play sounds", settings.sounds, false, Change::Sounds(!settings.sounds)),
         Entry::Sub { text: "Output of the sounds".into(), entries: outputs },
@@ -366,7 +404,8 @@ impl MicIcon {
 
     fn face(&self) -> Face {
         let id = MIC + self.number as u32;
-        Face { id, tooltip: self.text(127), picture: Picture::Symbol(self.state, self.colour) }
+        let symbol = Picture::Symbol(self.state, self.colour);
+        Face { id, tooltip: self.text(127), picture: self.picture.clone().map_or(symbol, Picture::Chosen) }
     }
 }
 
@@ -671,18 +710,25 @@ impl Real {
         }
         // SAFETY: only asks for two numbers.
         let (width, height) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
-        match face.picture {
-            Picture::Own(number) => {
+        let drawn = match &face.picture {
+            Picture::Own(_) => None,
+            Picture::Symbol(state, colour) => Some(mic_art::symbol(*state, *colour, width as u32)),
+            Picture::Chosen(picture) => Some(mic_art::mark(State::Unknown, mic_art::GREY, Some(picture), width as u32)),
+        };
+        match (&face.picture, drawn) {
+            (Picture::Own(number), _) => {
                 // SAFETY: the icon is part of the executable. A shared one needs no cleaning up.
-                let icon =
-                    unsafe { LoadImageW(Some(self.module), PCWSTR(number as _), IMAGE_ICON, width, height, LR_SHARED) };
+                let icon = unsafe {
+                    LoadImageW(Some(self.module), PCWSTR(*number as _), IMAGE_ICON, width, height, LR_SHARED)
+                };
                 match icon {
                     Ok(icon) => data.hIcon = HICON(icon.0),
                     Err(e) => log::error!("the picture of the tray icon cannot be loaded: {e}"),
                 }
                 self.tell(what, &data)
             }
-            Picture::Symbol(state, colour) => match make_icon(&mic_art::symbol(state, colour, width as u32)) {
+            (_, None) => false,
+            (_, Some(picture)) => match make_icon(&picture) {
                 Ok(icon) => {
                     data.hIcon = icon;
                     let done = self.tell(what, &data);
@@ -873,14 +919,15 @@ impl Thread {
         // SAFETY: the menu lives until the end of this block, and its window belongs to this thread.
         unsafe {
             let menu = CreatePopupMenu()?;
-            let mut events = Vec::new();
-            let filled = fill(menu, entries, &mut events);
+            let (mut events, mut symbols) = (Vec::new(), Vec::new());
+            let filled = fill(menu, entries, &mut events, &mut symbols);
             // Without these two the menu would stay open after a click elsewhere (Microsoft's documentation).
             _ = SetForegroundWindow(window);
             let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
             let chosen = TrackPopupMenu(menu, flags, x, y, None, window, None);
             _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
             _ = DestroyMenu(menu);
+            symbols.into_iter().for_each(|symbol| _ = DeleteObject(symbol.into()));
             filled?;
             // 0 if the user has chosen nothing.
             Ok((chosen.0 as usize).checked_sub(1).and_then(|index| events.get(index).cloned().flatten()))
@@ -888,8 +935,14 @@ impl Thread {
     }
 }
 
-/// The number of an item, also in a menu within this one, is that of its event in `events`, counted from 1.
-unsafe fn fill(menu: HMENU, entries: &[Entry], events: &mut Vec<Option<Event>>) -> windows::core::Result<()> {
+/// The number of an item, also in a menu within this one, is that of its event in `events`, counted from 1. The caller has to
+/// delete `symbols` after the menu.
+unsafe fn fill(
+    menu: HMENU,
+    entries: &[Entry],
+    events: &mut Vec<Option<Event>>,
+    symbols: &mut Vec<HBITMAP>,
+) -> windows::core::Result<()> {
     // A single one would underline the next letter.
     let plain = |text: &str| HSTRING::from(text.replace('&', "&&"));
     for entry in entries {
@@ -900,7 +953,22 @@ unsafe fn fill(menu: HMENU, entries: &[Entry], events: &mut Vec<Option<Event>>) 
                 Entry::Sub { text, entries } => {
                     let sub = CreatePopupMenu()?;
                     AppendMenuW(menu, MF_POPUP, sub.0 as usize, &plain(text))?;
-                    fill(sub, entries, events)?;
+                    fill(sub, entries, events, symbols)?;
+                }
+                Entry::Colour { text, tick, state, colour, event } => {
+                    events.push(Some(event.clone()));
+                    let tick = if *tick { MF_CHECKED } else { MF_UNCHECKED };
+                    AppendMenuW(menu, MF_STRING | tick, events.len(), &plain(text))?;
+                    let side = GetSystemMetrics(SM_CXSMICON) as u32;
+                    let symbol = mic_art::bitmap(&mic_art::symbol(*state, *colour, side))?;
+                    symbols.push(symbol);
+                    let info = MENUITEMINFOW {
+                        cbSize: size_of::<MENUITEMINFOW>() as u32,
+                        fMask: MIIM_BITMAP,
+                        hbmpItem: symbol,
+                        ..Default::default()
+                    };
+                    SetMenuItemInfoW(menu, events.len() as u32, false, &info)?;
                 }
                 Entry::Item { text, tick, grey, bold, event } => {
                     events.push(event.clone());
@@ -915,6 +983,51 @@ unsafe fn fill(menu: HMENU, entries: &[Entry], events: &mut Vec<Option<Event>>) 
         }
     }
     Ok(())
+}
+
+/// Windows' dialog for a colour, on a thread of its own, so that nothing waits for it but the caller. `None` if the user closes it.
+pub fn ask_colour(present: Rgb) -> Option<Rgb> {
+    std::thread::spawn(move || {
+        // The user's own colours in the dialog, until the application ends.
+        static OWN: Mutex<[COLORREF; 16]> = Mutex::new([COLORREF(0xff_ffff); 16]);
+        let mut own = *OWN.lock().unwrap();
+        let [r, g, b] = present;
+        let mut dialog = CHOOSECOLORW {
+            lStructSize: size_of::<CHOOSECOLORW>() as u32,
+            rgbResult: COLORREF(u32::from_le_bytes([r, g, b, 0])),
+            lpCustColors: own.as_mut_ptr(),
+            Flags: CC_FULLOPEN | CC_RGBINIT | CC_ENABLEHOOK,
+            lpfnHook: Some(place_dialog),
+            ..Default::default()
+        };
+        // SAFETY: `dialog` is complete, and lives until the dialog is closed.
+        let chosen = unsafe { ChooseColorW(&mut dialog) }.as_bool();
+        *OWN.lock().unwrap() = own;
+        let [r, g, b, _] = dialog.rgbResult.0.to_le_bytes();
+        chosen.then_some([r, g, b])
+    })
+    .join()
+    .unwrap_or(None)
+}
+
+/// It has no window above it, so Windows would open it in a corner, maybe behind others.
+unsafe extern "system" fn place_dialog(dialog: HWND, message: u32, _: WPARAM, _: LPARAM) -> usize {
+    if message == WM_INITDIALOG {
+        let (mut mouse, mut area) = (POINT::default(), RECT::default());
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: Windows fills what it is given, and the dialog belongs to this thread.
+        unsafe {
+            _ = GetCursorPos(&mut mouse);
+            _ = GetMonitorInfoW(MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST), &mut info);
+            _ = GetWindowRect(dialog, &mut area);
+            let work = info.rcWork;
+            let x = (work.left + work.right - (area.right - area.left)) / 2;
+            let y = (work.top + work.bottom - (area.bottom - area.top)) / 2;
+            _ = SetWindowPos(dialog, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            _ = SetForegroundWindow(dialog);
+        }
+    }
+    0
 }
 
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
@@ -1106,7 +1219,7 @@ mod tests {
     /// "Mic 1" is the name of number 1. Its stamp is the first one.
     fn mic(number: u16, state: State) -> MicIcon {
         let stamp = stamps()[number as usize - 1];
-        MicIcon { number, names: format!("Mic {number}"), state, stamp, colour: GREEN }
+        MicIcon { number, names: format!("Mic {number}"), state, stamp, colour: GREEN, picture: None }
     }
 
     fn click(mic: &MicIcon) -> Event {
@@ -1322,28 +1435,69 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_has_the_looks() {
+        use crate::mics::Look::{self, *};
+        let names = ["Green", "Yellow", "White", "Cyan", "Lavender", "Red"];
+        for (live, muted) in
+            [(Green, Yellow), (Red, White), (Own([1, 2, 3]), Green), (Yellow, Look::Picture("picture-1.png".into()))]
+        {
+            let settings = Mic { live: live.clone(), muted: muted.clone(), ..Default::default() };
+            let all = entries(&mic(1, Live), &settings, &[], false);
+            assert_eq!(all[10], Entry::Separator);
+            for (i, (text, is_muted, present, first)) in
+                [("Live icon", false, live, "Green"), ("Muted icon", true, muted, "Yellow")].into_iter().enumerate()
+            {
+                let Entry::Sub { text: shown, entries } = &all[8 + i] else { panic!("{all:?}") };
+                assert_eq!((shown.as_str(), entries.len()), (text, 9));
+                for ((entry, name), (look, _)) in entries.iter().zip(names).zip(Look::COLOURS) {
+                    let expected = Entry::Colour {
+                        text: if name == first { format!("{name} (default)") } else { name.into() },
+                        tick: look == present,
+                        state: if is_muted { Muted } else { Live },
+                        colour: mic_art::colour(&look).unwrap(),
+                        event: Event::Mic(1, Change::Look(is_muted, look)),
+                    };
+                    assert_eq!(*entry, expected);
+                }
+                let last = |text: &str, tick, change| {
+                    let (text, event) = (text.to_owned(), Some(Event::Mic(1, change)));
+                    Entry::Item { text, tick, grey: false, bold: false, event }
+                };
+                let expected = [
+                    Entry::Separator,
+                    last("Own colour…", matches!(present, Own(_)), Change::AskColour(is_muted)),
+                    last("Picture…", matches!(present, Look::Picture(_)), Change::AskPicture(is_muted)),
+                ];
+                assert_eq!(entries[6..], expected);
+            }
+        }
+    }
+
+    #[test]
     fn each_entry_sends_its_own_event() {
         // Without opening it.
         unsafe {
             let (menu, mut events) = (CreatePopupMenu().unwrap(), Vec::new());
             let entries = entries(&mic(1, Live), &Mic::default(), &[], false);
-            fill(menu, &entries, &mut events).unwrap();
+            fill(menu, &entries, &mut events, &mut Vec::new()).unwrap();
             let mut wanted = Vec::new();
             for (place, entry) in entries.iter().enumerate() {
                 match entry {
                     Entry::Separator => (),
                     Entry::Item { event, .. } => wanted.push((menu, place, event.clone())),
+                    Entry::Colour { .. } => panic!("{entry:?}"),
                     Entry::Sub { entries, .. } => {
                         let sub = GetSubMenu(menu, place as i32);
                         wanted.extend(entries.iter().enumerate().filter_map(|(place, entry)| match entry {
                             Entry::Item { event, .. } => Some((sub, place, event.clone())),
+                            Entry::Colour { event, .. } => Some((sub, place, Some(event.clone()))),
                             Entry::Separator => None,
                             other => panic!("{other:?}"),
                         }));
                     }
                 }
             }
-            assert_eq!(wanted.len(), 21);
+            assert_eq!(wanted.len(), 37);
             for (menu, place, event) in wanted {
                 assert_eq!(events[GetMenuItemID(menu, place as i32) as usize - 1], event);
             }

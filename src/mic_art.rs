@@ -1,7 +1,12 @@
 //! The pictures of the mic trays. The symbols, their colours and the overlay are those of MicTray 1.2.0.
 
-use crate::mics::{Look, Mic, State};
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+use crate::mics::{self, Look, Mic, State};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use tiny_skia::{
+    Color, FillRule, IntSize, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+};
 use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::{Error, Result, w};
@@ -27,14 +32,126 @@ pub fn colour(look: &Look) -> Option<Rgb> {
     })
 }
 
-/// Of the symbol that it has in this state.
+/// Of the symbol that it has in this state. With a picture it is the first one, in case the picture is missing.
 pub fn colour_of(mic: &Mic, state: State) -> Rgb {
-    let look = match state {
-        State::Live => &mic.live,
-        State::Muted => &mic.muted,
-        State::Unknown => return GREY,
-    };
-    colour(look).unwrap_or(GREY)
+    if state == State::Unknown {
+        return GREY;
+    }
+    let muted = state == State::Muted;
+    colour(mic.look(muted)).or_else(|| colour(Mic::default().look(muted))).unwrap_or(GREY)
+}
+
+/// A picture of the user's, as large as `SIDE`. It is equal only to itself.
+#[derive(Clone)]
+pub struct Chosen(Arc<Pixmap>);
+
+impl PartialEq for Chosen {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Chosen {}
+
+impl std::fmt::Debug for Chosen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Chosen({:p})", self.0)
+    }
+}
+
+const SIDE: u32 = 64;
+const LARGEST_SIDE: u32 = 8192;
+const LARGEST_FILE: u64 = 50_000_000;
+
+/// The pictures that the mic trays have now.
+#[derive(Default)]
+pub struct Pictures(BTreeMap<String, Chosen>);
+
+impl Pictures {
+    /// Reads what is new. One that is missing is looked for again each time.
+    pub fn update(&mut self, mics: &BTreeMap<u16, Mic>, folder: &Path) {
+        let mut before = std::mem::take(&mut self.0);
+        for look in mics.values().flat_map(|mic| [&mic.live, &mic.muted]) {
+            let Look::Picture(file) = look else { continue };
+            if self.0.contains_key(file) {
+                continue;
+            }
+            let read = || read_picture(&folder.join(file)).map(|picture| Chosen(Arc::new(picture)));
+            match before.remove(file).map_or_else(read, Ok) {
+                Ok(picture) => _ = self.0.insert(file.clone(), picture),
+                Err(e) => log::warn!("{file}: the first colour is used: {e}"),
+            }
+        }
+    }
+
+    /// `None` if it has none in this state, or if that is missing.
+    pub fn of(&self, mic: &Mic, state: State) -> Option<Chosen> {
+        match mic.look(state == State::Muted) {
+            Look::Picture(file) if state != State::Unknown => self.0.get(file).cloned(),
+            _ => None,
+        }
+    }
+}
+
+fn read_picture(path: &Path) -> std::result::Result<Pixmap, String> {
+    parse_picture(mics::read(path, LARGEST_FILE, "it is larger than 50 MB")?)
+}
+
+/// In the middle of a transparent square, as large as possible.
+fn parse_picture(bytes: Vec<u8>) -> std::result::Result<Pixmap, String> {
+    use image::{DynamicImage, ImageDecoder as _, ImageFormat::*, RgbaImage, imageops};
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    let mut reader = reader.with_guessed_format().map_err(|e| e.to_string())?;
+    if !matches!(reader.format(), Some(Png | Ico | Jpeg | Bmp)) {
+        return Err("it is not a PNG, ICO, JPEG or BMP file".into());
+    }
+    let mut limits = image::Limits::default();
+    // Enough for the largest one with 16 bits for each part, and its halves.
+    limits.max_alloc = Some(1 << 30);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|e| format!("it is damaged: {e}"))?;
+    let (width, height) = decoder.dimensions();
+    if width.max(height) > LARGEST_SIDE {
+        return Err(format!("it is larger than {LARGEST_SIDE} by {LARGEST_SIDE} pixels"));
+    }
+    // Photos say how the camera was held.
+    let turned = decoder.orientation().map_err(|e| format!("it is damaged: {e}"))?;
+    let mut picture = DynamicImage::from_decoder(decoder).map_err(|e| format!("it is damaged: {e}"))?;
+    picture.apply_orientation(turned);
+    let mut picture = picture.into_rgba8();
+    // What is transparent must not colour its edge.
+    for pixel in picture.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let pixel_now = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+        pixel.0 = [pixel_now.red(), pixel_now.green(), pixel_now.blue(), a];
+    }
+    let (width, height) = picture.dimensions();
+    let scale = SIDE as f32 / width.max(height) as f32;
+    let [width, height] = [width, height].map(|side| ((side as f32 * scale).round() as u32).clamp(1, SIDE));
+    let small = imageops::resize(&picture, width, height, imageops::FilterType::Triangle);
+    let mut square = RgbaImage::new(SIDE, SIDE);
+    imageops::replace(&mut square, &small, ((SIDE - width) / 2) as i64, ((SIDE - height) / 2) as i64);
+    pixmap(square).ok_or_else(|| "it is damaged".into())
+}
+
+fn pixmap(premultiplied: image::RgbaImage) -> Option<Pixmap> {
+    let size = IntSize::from_wh(premultiplied.width(), premultiplied.height())?;
+    Pixmap::from_vec(premultiplied.into_raw(), size)
+}
+
+/// Copies a picture that the user has chosen into the folder mic-trays, as small as it is needed. Returns its name there.
+pub fn copy(from: &Path, folder: &Path) -> std::result::Result<String, String> {
+    let png = read_picture(from)?.encode_png().map_err(|e| e.to_string())?;
+    mics::keep(folder, "picture", "png", &png)
+}
+
+/// What the user sees for a state: the picture, or the symbol if there is none.
+pub fn mark(state: State, colour: Rgb, picture: Option<&Chosen>, side: u32) -> Pixmap {
+    let small = picture.and_then(|Chosen(picture)| {
+        let picture = image::RgbaImage::from_raw(SIDE, SIDE, picture.data().to_vec())?;
+        pixmap(image::imageops::resize(&picture, side, side, image::imageops::FilterType::Triangle))
+    });
+    small.unwrap_or_else(|| symbol(state, colour, side))
 }
 
 /// A disc with a microphone, a crossed out one or a question mark. `side` is in pixels and not 0.
@@ -107,7 +224,8 @@ pub fn overlay_size(name: Option<&str>, scale: f32) -> Result<(u32, u32)> {
     Ok(((width * scale).round() as u32, (HEIGHT * scale).round() as u32))
 }
 
-pub fn overlay(name: Option<&str>, state: State, colour: Rgb, scale: f32) -> Result<Pixmap> {
+/// `mark`: the symbol or picture, from its side in pixels.
+pub fn overlay(name: Option<&str>, state: State, mark: impl Fn(u32) -> Pixmap, scale: f32) -> Result<Pixmap> {
     let (width, height) = overlay_size(name, scale)?;
     let mut to = Canvas { picture: Pixmap::new(width, height).ok_or_else(Error::empty)?, scale };
     let right = width as f32 / scale;
@@ -118,7 +236,7 @@ pub fn overlay(name: Option<&str>, state: State, colour: Rgb, scale: f32) -> Res
     to.picture.stroke_path(&edge, &paint([0x4c, 0x56, 0x66]), &stroke, units, None);
     let side = (28. * scale).round() as u32;
     let (x, y) = ((10. * scale).round() as i32, (height as i32 - side as i32) / 2);
-    let mark = symbol(state, colour, side);
+    let mark = mark(side);
     to.picture.draw_pixmap(x, y, mark.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     // The corner with which its size is changed.
     for n in [0., 4., 8.] {
@@ -307,6 +425,7 @@ fn paint([r, g, b]: Rgb) -> Paint<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mics::tests::Folder;
 
     const STATES: [State; 3] = [State::Live, State::Muted, State::Unknown];
     /// Of an icon in the tray, from 100% to 300%.
@@ -413,7 +532,7 @@ mod tests {
         for (scale, size) in [(1., (154, 44)), (1.25, (193, 55)), (0.6, (92, 26)), (3.75, (578, 165))] {
             assert_eq!(overlay_size(None, scale).unwrap(), size);
             for state in STATES {
-                let picture = overlay(None, state, GREEN, scale).unwrap();
+                let picture = overlay(None, state, |side| symbol(state, GREEN, side), scale).unwrap();
                 assert_eq!((picture.width(), picture.height()), size);
             }
         }
@@ -427,7 +546,7 @@ mod tests {
                 let size = overlay_size(Some(name), scale).unwrap();
                 assert!(size.0 as f32 <= (MAX_WIDTH * scale).round() && size.0 as f32 >= (WIDTH * scale).floor());
                 for state in STATES {
-                    let picture = overlay(Some(name), state, GREEN, scale).unwrap();
+                    let picture = overlay(Some(name), state, |side| symbol(state, GREEN, side), scale).unwrap();
                     assert_eq!((picture.width(), picture.height()), size, "the size does not change with the state");
                     let columns = text_columns(&picture, scale);
                     let (first, last) = (columns[0] as f32 / scale, *columns.last().unwrap() as f32 / scale);
@@ -445,7 +564,7 @@ mod tests {
         // If the end were cut instead, all of them would look alike.
         let long = "A very long name of a strip that nobody can read at once";
         let right_half = |state| {
-            let picture = overlay(Some(long), state, GREEN, 1.).unwrap();
+            let picture = overlay(Some(long), state, |side| symbol(state, GREEN, side), 1.).unwrap();
             let pixel = |i: u32| picture.pixel(160 + i % 95, i / 95).unwrap();
             (0..95 * 44).map(|i| pixel(i).green() > 128).collect::<Vec<_>>()
         };
@@ -456,10 +575,136 @@ mod tests {
     #[test]
     fn an_overlay_has_round_transparent_corners() {
         for name in [None, Some("Voice of the game")] {
-            let picture = overlay(name, State::Live, GREEN, 1.25).unwrap();
+            let picture = overlay(name, State::Live, |side| symbol(State::Live, GREEN, side), 1.25).unwrap();
             let (x, y) = (picture.width() - 1, picture.height() - 1);
             assert_eq!([(0, 0), (x, 0), (0, y), (x, y)].map(|(x, y)| picture.pixel(x, y).unwrap().alpha()), [0; 4]);
             assert_eq!(picture.pixel(x / 2, 3).unwrap().alpha(), 255);
         }
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    /// The file of a picture with this size, with the colour of each place.
+    fn file(format: image::ImageFormat, width: u32, height: u32, colour: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        let picture = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(colour(x, y)));
+        let picture = image::DynamicImage::from(picture);
+        // JPEG has no transparency.
+        let jpeg = format == image::ImageFormat::Jpeg;
+        let picture = if jpeg { picture.into_rgb8().into() } else { picture };
+        let mut file = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut file, format).unwrap();
+        file.into_inner()
+    }
+
+    fn rgba(picture: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let pixel = picture.pixel(x, y).unwrap();
+        [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+    }
+
+    #[test]
+    fn a_picture_keeps_its_proportions_and_its_transparency() {
+        use image::ImageFormat::*;
+        for format in [Png, Ico, Jpeg, Bmp] {
+            for (width, height) in [(200, 100), (100, 200), (20, 10), (64, 64), (256, 1), (1, 256)] {
+                let picture = parse_picture(file(format, width, height, |_, _| RED)).unwrap();
+                assert_eq!((picture.width(), picture.height()), (64, 64));
+                let filled = (0..64 * 64).filter(|i| rgba(&picture, i % 64, i / 64)[3] == 255).count() as u32;
+                let [wide, high] = [width, height].map(|side| (side * 64 / width.max(height)).max(1));
+                assert_eq!(filled, wide * high, "{format:?}, {width} by {height}");
+                let [r, g, b, a] = rgba(&picture, 32 - (wide == 1) as u32, 32 - (high == 1) as u32);
+                assert!(r > 250 && g < 5 && b < 5 && a == 255, "{format:?}: {r} {g} {b} {a}");
+            }
+        }
+        // Transparent green on the left: nothing of it is seen, not even at the edge.
+        for format in [Png, Ico] {
+            let half = |x, _| if x < 50 { [0, 255, 0, 0] } else { RED };
+            let picture = parse_picture(file(format, 100, 100, half)).unwrap();
+            assert_eq!((rgba(&picture, 10, 32), rgba(&picture, 54, 32)), ([0; 4], RED));
+            assert!((0..64).all(|x| rgba(&picture, x, 32)[1] == 0), "{format:?}");
+            let small = mark(State::Live, GREEN, Some(&Chosen(Arc::new(picture))), 16);
+            assert_eq!((small.width(), rgba(&small, 2, 8), rgba(&small, 13, 8)), (16, [0; 4], RED));
+        }
+    }
+
+    #[test]
+    fn a_photo_is_shown_as_the_camera_was_held() {
+        // Orientation 6: what is on the left in the file belongs at the top.
+        let blue = [0, 0, 255, 255];
+        let mut photo = file(image::ImageFormat::Jpeg, 64, 64, |x, _| if x < 32 { RED } else { blue });
+        let exif = b"\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        photo.splice(2..2, *exif);
+        let picture = parse_picture(photo).unwrap();
+        let [top, bottom] = [8, 56].map(|y| [8, 56].map(|x| rgba(&picture, x, y)));
+        assert!(
+            top.iter().all(|pixel| pixel[0] > 200) && bottom.iter().all(|pixel| pixel[2] > 200),
+            "{top:?} {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn what_is_no_usable_picture_is_refused() {
+        use image::ImageFormat::*;
+        for bytes in [b"".as_slice(), b"no picture", b"GIF89a\x01\0\x01\0\0\0\0;", b"<svg/>"] {
+            assert_eq!(parse_picture(bytes.into()).unwrap_err(), "it is not a PNG, ICO, JPEG or BMP file");
+        }
+        for format in [Png, Ico, Jpeg, Bmp] {
+            let whole = file(format, 100, 100, |x, y| [x as u8, y as u8, 0, 255]);
+            for length in [whole.len() / 40, whole.len() / 2] {
+                // Of a JPEG, as browsers do, what is there may be shown.
+                match parse_picture(whole[..length.max(10)].into()) {
+                    Err(reason) => assert!(reason.starts_with("it is damaged"), "{format:?}: {reason}"),
+                    Ok(_) => assert_eq!((format, length), (Jpeg, whole.len() / 2)),
+                }
+            }
+        }
+        for (width, height) in [(8193, 1), (1, 8193)] {
+            let reason = parse_picture(file(Png, width, height, |_, _| RED)).unwrap_err();
+            assert_eq!(reason, "it is larger than 8192 by 8192 pixels");
+        }
+        assert!(parse_picture(file(Png, 8192, 1, |_, _| RED)).is_ok());
+        // One that says it is huge is refused before there is memory for it.
+        let mut huge = file(Bmp, 1, 1, |_, _| RED);
+        huge[18..26].copy_from_slice(&[0x60, 0xea, 0, 0, 0x60, 0xea, 0, 0]);
+        assert_eq!(parse_picture(huge).unwrap_err(), "it is larger than 8192 by 8192 pixels");
+
+        let folder = Folder::new("large-picture");
+        let large = folder.beside("large.png");
+        std::fs::File::create(&large).unwrap().set_len(LARGEST_FILE + 1).unwrap();
+        assert_eq!(copy(&large, &folder.mic_trays()).unwrap_err(), "it is larger than 50 MB");
+        assert!(copy(&folder.beside("missing.png"), &folder.mic_trays()).is_err());
+        assert!(folder.files().is_empty(), "nothing is copied");
+    }
+
+    #[test]
+    fn a_missing_picture_gives_the_first_colour() {
+        let folder = Folder::new("pictures");
+        let from = folder.beside("photo.bmp");
+        std::fs::write(&from, file(image::ImageFormat::Bmp, 300, 200, |_, _| RED)).unwrap();
+        assert_eq!(copy(&from, &folder.mic_trays()), Ok("picture-1.png".into()));
+        std::fs::remove_file(&from).unwrap();
+        let [there, gone] = ["picture-1.png", "picture-2.png"].map(|name| Look::Picture(name.into()));
+        let mic = Mic { live: gone.clone(), muted: there.clone(), ..Default::default() };
+        let mics = BTreeMap::from([(1, mic.clone()), (2, Mic { live: there, muted: gone, ..Default::default() })]);
+        let mut pictures = Pictures::default();
+        pictures.update(&mics, &folder.mic_trays());
+        assert_eq!((pictures.of(&mic, State::Live), pictures.of(&mic, State::Unknown)), (None, None));
+        assert_eq!(
+            STATES.map(|state| colour_of(&mic, state)),
+            [&Look::Green, &Look::Yellow]
+                .map(|look| colour(look).unwrap())
+                .into_iter()
+                .chain([GREY])
+                .collect::<Vec<_>>()[..]
+        );
+        let muted = pictures.of(&mic, State::Muted).unwrap();
+        assert_eq!(pictures.of(&mics[&2], State::Live), Some(muted.clone()), "one file, one picture");
+        assert_eq!(rgba(&mark(State::Muted, GREY, Some(&muted), 32), 16, 16), RED);
+        let symbols = mark(State::Live, GREEN, None, 32) == symbol(State::Live, GREEN, 32);
+        assert!(symbols);
+        // What was read stays, also if the user has now deleted the file. What has come back is found.
+        std::fs::rename(folder.mic_trays().join("picture-1.png"), folder.mic_trays().join("picture-2.png")).unwrap();
+        pictures.update(&mics, &folder.mic_trays());
+        assert_eq!(pictures.of(&mic, State::Muted), Some(muted));
+        assert!(pictures.of(&mic, State::Live).is_some());
     }
 }

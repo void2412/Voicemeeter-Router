@@ -4,7 +4,6 @@
 use crate::app::TITLE;
 use crate::mics::{self, Sound};
 use std::cell::OnceCell;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
@@ -39,13 +38,7 @@ const SECONDS: u64 = 60;
 const LARGEST_FILE: u64 = 100 << 20;
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    file.take(LARGEST_FILE + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > LARGEST_FILE {
-        return Err(format!("it is longer than {SECONDS} seconds"));
-    }
-    Ok(bytes)
+    mics::read(path, LARGEST_FILE, &format!("it is longer than {SECONDS} seconds"))
 }
 
 /// Copies a file that the user has chosen into the folder mic-trays, if it can be played. Returns its name there.

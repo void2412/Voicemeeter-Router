@@ -1,7 +1,7 @@
 //! The overlays of the mic trays: small windows over all others that say the state. Plain windows of Windows, because GPUI
 //! would draw each of them 120 times a second (research.md of spec 007, 2). Where they may be: data-model.md there.
 
-use crate::mic_art::{self, Rgb};
+use crate::mic_art::{self, Chosen, Rgb};
 use crate::mics::{SIZES, State};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -26,6 +26,8 @@ pub struct Overlay {
     pub name: Option<String>,
     pub state: State,
     pub colour: Rgb,
+    /// Instead of the symbol.
+    pub picture: Option<Chosen>,
     /// In percent.
     pub size: u16,
     /// The top left corner in pixels. `None`: wherever there is room.
@@ -338,7 +340,9 @@ impl<D: Desk> Rules<D> {
     /// Returns whether Windows has taken the picture. If not, nothing stays there that says an old state.
     fn draw(&self, number: u16) -> bool {
         let Some(Shown { overlay, area, there: before, .. }) = self.get(number) else { return false };
-        let picture = mic_art::overlay(overlay.name.as_deref(), overlay.state, overlay.colour, self.pixels(&overlay));
+        let (name, state, scale) = (overlay.name.as_deref(), overlay.state, self.pixels(&overlay));
+        let mark = |side| mic_art::mark(state, overlay.colour, overlay.picture.as_ref(), side);
+        let picture = mic_art::overlay(name, state, mark, scale);
         let there = picture.as_ref().is_ok_and(|picture| self.desk.show(number, (area.left, area.top), picture));
         if !there {
             if before {
@@ -970,7 +974,7 @@ mod tests {
     }
 
     fn overlay(number: u16, state: State) -> Overlay {
-        Overlay { number, name: None, state, colour: mic_art::GREY, size: 100, place: None }
+        Overlay { number, name: None, state, colour: mic_art::GREY, picture: None, size: 100, place: None }
     }
 
     struct Rig {

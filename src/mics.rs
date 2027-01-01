@@ -7,7 +7,7 @@ use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::ops::RangeInclusive;
 use std::path::Path;
 
@@ -55,7 +55,7 @@ impl Default for Mic {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Look {
     Green,
@@ -79,6 +79,11 @@ impl Look {
         (Self::Lavender, "lavender"),
         (Self::Red, "red"),
     ];
+}
+
+/// The name of a colour as the user reads it.
+pub fn title(name: &str) -> String {
+    name[..1].to_uppercase() + &name[1..]
 }
 
 impl From<Look> for String {
@@ -170,6 +175,14 @@ pub fn change(settings: &mut Settings, number: u16, change: impl FnOnce(&mut Mic
     settings.change(|settings| _ = settings.mics.get_mut(&number).map(change))
 }
 
+/// Reads a file that the user has chosen. `largest`: how many bytes it may have; `too_large` is the reason if it has more.
+pub fn read(path: &Path, largest: u64, too_large: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    file.take(largest + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > largest { Err(too_large.into()) } else { Ok(bytes) }
+}
+
 /// Writes a new file into the folder mic-trays, such as `sound-1.wav` with the kind "sound" and the ending "wav". Returns
 /// its name. No file there is ever overwritten or deleted.
 pub fn keep(folder: &Path, kind: &str, ending: &str, content: &[u8]) -> Result<String, String> {
@@ -234,6 +247,14 @@ impl Mic {
         Sound { mics: vec![number], muted, file, output: self.output.as_ref().map(|device| device.id.clone()) }
     }
 
+    pub fn look(&self, muted: bool) -> &Look {
+        if muted { &self.muted } else { &self.live }
+    }
+
+    pub fn look_mut(&mut self, muted: bool) -> &mut Look {
+        if muted { &mut self.muted } else { &mut self.live }
+    }
+
     pub fn sound_mut(&mut self, muted: bool) -> &mut Option<String> {
         if muted { &mut self.muted_sound } else { &mut self.live_sound }
     }
@@ -275,6 +296,12 @@ pub enum Change {
     /// Brings the overlay onto the screen with the mouse.
     Bring,
     ResetPlace,
+    /// For muted, or for live if false.
+    Look(bool, Look),
+    /// Asks the user for a colour, for muted or for live.
+    AskColour(bool),
+    /// The same for a picture.
+    AskPicture(bool),
     /// Whether they are played.
     Sounds(bool),
     /// Where they are played. `None`: where Windows' volume mixer wants them.
@@ -292,7 +319,9 @@ impl Change {
             Self::ResetPlace => mic.place = None,
             Self::Sounds(on) => mic.sounds = on,
             Self::Output(output) => mic.output = output,
+            Self::Look(muted, look) => *mic.look_mut(muted) = look,
             Self::Click(..) | Self::Mute(..) | Self::Bring | Self::Test(_) => (),
+            Self::AskColour(_) | Self::AskPicture(_) => (),
         }
     }
 }
