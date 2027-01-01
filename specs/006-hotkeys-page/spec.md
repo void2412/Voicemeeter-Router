@@ -162,7 +162,9 @@ the strip muted. Sign in to Windows again and repeat it, without being asked.
 - A cell is empty (off) and a hotkey applies to it: it counts as muted, so unmuting sends the strip to that bus.
 - A strip is muted and "Push to talk" applies only to its cell: the cell opens, but nothing is heard, because the strip is muted.
 - "Push to talk" is held while a program that runs as administrator comes to the front, and User Story 5 is switched off: the release cannot be
-  noticed, so it is muted within 1 second, also if the keys are still held.
+  noticed, so it is muted within 1 second, also if the keys are still held. If they are still held when another program is in front again, it opens again
+  until they are released (decided by the user on 2027-01-02, so that the next press counts after a release that nobody could notice). "Toggle mute" can
+  mute in this case, but not unmute; so after such a release, unmuting can need a second press.
 - Windows shows its own window for a permission or the sign-in: no hotkey acts there, whatever is switched on.
 - The part that runs with administrator rights is missing or does not start: hotkeys work as without it, and the page says so.
 - The application was updated and that part is still from the version before: the same, and the page says to switch it off and on again.

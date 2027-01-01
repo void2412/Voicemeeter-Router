@@ -61,7 +61,7 @@ that they begin nothing again. In the same way, a key that is down already when 
 
 | When | Then also |
 |---|---|
-| Windows calls a held key "up" without having reported its release (locked, sleep, a program with more rights in front) | The key counts as up. Concerns the hotkeys with this key |
+| Windows calls a held key "up" without having reported its release (locked, sleep, a program with more rights in front) | The key counts as up. Concerns the hotkeys with this key. If Windows reports it again while it is still held, it counts as a press; the application cannot tell the difference. So "Push to talk" opens again until it is released. Only "Toggle mute" does not unmute with such a key until its release was reported, because that could be the same hold. It still mutes |
 | The list of hotkeys changes | Keys that are down count for no hotkey until they were released, also not for a new one. Targets of a complete "Push to talk" that were not targets of one before are muted. The others stay as they are |
 | Keys are being chosen | Nothing acts until that ends |
 | Voicemeeter is gone | Nothing is written, muted cells stay shown as muted, and the state is forgotten |
@@ -95,11 +95,13 @@ Several can be shown at once.
 |---|---|---|
 | Not needed | The application itself has administrator rights, or Windows has user account control switched off | Not shown; a text says that it works already |
 | Not possible | The user has no administrator rights | Cannot be changed; a text says why |
-| Off | There is no task | Off |
 | Asking | Windows' permission window is open | Cannot be changed |
+| Off | There is no task | Off |
 | On, starting | The task was run, the second process has not reported within 10 seconds yet | On |
 | On, works | It has reported with the same version | On |
 | On, does not work | It has not reported, or has ended | On, with a text |
 | On, outdated | It has reported with another version | On, with a text. Its reports are not used |
+
+The first row that fits counts. While there is no hotkey, the task is not run, and the state stays "On, starting".
 
 Nothing of this is in the settings file. The task is the only truth.

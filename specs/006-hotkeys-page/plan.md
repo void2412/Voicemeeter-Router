@@ -136,9 +136,17 @@ Windows → thread in keys.rs → channel → Shell → rules in hotkeys.rs → 
 
 - **Switching on** starts the executable again with `--allow-keys` through Windows' permission window. That process copies the executable to
   `Program Files`, makes the task and ends. Its exit code says whether it worked.
+- The process with administrator rights trusts nothing that a program without them could have prepared: it asks Windows for the folder of programs, not
+  the environment, and deletes a task of this name before it makes its own, because an older one would keep its owner and its rights. The task belongs
+  to the administrators, since an owner may always change rights. Windows is told not to add rights for the user by itself.
 - **The task** runs the copy with `--watch-keys` and the highest rights, on demand only. The user may start it and not change it.
 - **At the start** of the application the task is run, if it exists and there are hotkeys. The second process finds the window of the thread, reports
-  itself, and gets the codes of the chosen keys. From then on only its reports count, so that no press counts twice.
+  itself, and gets the codes of the chosen keys. From then on only its reports count, so that no press counts twice. Choosing keys stays with the
+  application, whose window is in front then.
+- **Whenever the listener changes**, in both directions, held keys count as up, as a guess, and begin nothing again until they were released.
+- **For a second after choosing keys** no press that the second process reports counts, because it may belong to the choosing and come late. Releases count.
+- **If the second process says nothing** about a held key for 0.9 seconds, the key counts as up too, as a guess. The application cannot ask Windows itself then:
+  Windows says "up" for everything over a program that runs as administrator.
 - **It ends** with the application, because it waits for the end of that process. If it ends earlier, the application notices it in the same way and
   listens itself again.
 - **Switching off** starts the executable with `--forbid-keys`, which ends the second process as the Task Manager would, and deletes the task and the copy. Windows asks for

@@ -1,5 +1,6 @@
 //! The window: title bar, sidebar, and the two loops that keep the page up to date.
 
+use crate::administrator::Permission;
 use crate::controls::Meters;
 use crate::device_names::{self, DeviceNames, VirtualDevice, original_name};
 use crate::flow_page::{Dots, FlowPage, Lines};
@@ -301,6 +302,10 @@ impl Shell {
         self.keys = Some(keys);
     }
 
+    pub fn use_permission(&mut self, permission: Arc<dyn Permission>, cx: &mut Context<Self>) {
+        self.hotkeys_page.update(cx, |page, cx| page.use_permission(permission, cx));
+    }
+
     /// Passes on what a thread reports, such as the one of the icon or of the keys.
     pub fn follow<T: Send + 'static>(
         events: Receiver<T>,
@@ -340,6 +345,7 @@ impl Shell {
             keys::Event::Up(key) => self.hotkeys.release(key, false),
             keys::Event::Guess(key) => self.hotkeys.release(key, true),
             keys::Event::Chosen(keys) => return self.hotkeys_page.update(cx, |page, cx| page.choose(keys, cx)),
+            keys::Event::Part(part) => return self.hotkeys_page.update(cx, |page, cx| page.set_part(part, cx)),
         };
         let page = commands.iter().find_map(|command| match command {
             Command::Show(page) => Some(*page),

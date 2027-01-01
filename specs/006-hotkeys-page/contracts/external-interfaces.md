@@ -43,14 +43,17 @@ Capital and small letters count as the same when the file is read.
 | `--forbid-keys` | The switch, with administrator rights | Ends the second process, deletes the task and the copy. Exit code as above |
 | `--watch-keys` | The task | Watches keys for the running application, and ends with it |
 
-With one of them, the application does nothing else: it reads no settings, opens no window, and does not close a running application.
+The copy in the folder for programs accepts only `--watch-keys` and ends at once otherwise. The argument has to be the only one and exactly like this. With one of them, the application does nothing else: it reads no settings, opens no window, and does not close a running application.
 
 ## In Windows, while the switch is on
 
 | What | Where | Rights |
 |---|---|---|
-| Copy of the executable | `Voicemeeter Router\voicemeeter-router.exe` in Windows' folder for programs | As that folder: users may read and run it |
-| Task `Voicemeeter Router keys` | Task Scheduler, main folder | Administrators and the system: everything. The user: read and run. Highest rights, only on demand, several at once, also on battery, without a time limit |
+| Copy of the executable | `Voicemeeter Router keys\voicemeeter-router-keys.exe` in Windows' folder for programs | As that folder: users may read and run it |
+| Task `Voicemeeter Router keys` | Task Scheduler, main folder | It belongs to the administrators. Administrators and the system: everything. The user: read and run. Nobody else: nothing. Highest rights, only on demand, several at once, also on battery, without a time limit, with the normal priority of programs |
+
+The names of the task and of the folder belong to this switch alone: a task of this name and the copy are replaced and removed, whoever made them.
+Anything else in the folder makes both jobs fail. A failed removal leaves the task, so that the switch stays on.
 
 ## Between the two processes
 
@@ -59,11 +62,17 @@ One message of Windows with the registered name `VoicemeeterRouterKeys`, between
 | Direction | First number | Second number |
 |---|---|---|
 | Second process → application | Its window | Its version, from 1000 |
-| Application → second process | 0 | 0: forget all keys |
-| Application → second process | A key code | 1: watch it |
+| Application → second process | A key code | 1: belongs to the next list |
+| Application → second process | 0 | 0: the list is complete. Watch exactly the keys sent since the last 0 |
 | Second process → application | A key code | 1: down, 0: up, 2: up as a guess ([data-model.md](../data-model.md#when-hotkeys-are-let-go)) |
 
-The second process accepts nothing else from a program without administrator rights. The version changes when this table does.
+The list changes at once, so that a key which stays in it can be held meanwhile and its release is still reported. A list without keys ends the watching.
+
+So that both sides know the same, the second process also reports "up as a guess" for each key of a new list that is up, and when a key is up that was held
+before it was chosen. While a key is held, it repeats "down" every 100 ms; that is no new press. If a message cannot be delivered, it ends.
+
+The second process accepts nothing else from a program without administrator rights. The application uses the second process only if its window belongs to
+the copy in the folder for programs, and ignores reports of keys it has not asked for. The version changes when this table does.
 
 ## Texts
 

@@ -70,7 +70,9 @@ computer without pressing a key or opening a window.
   It learns nothing it could not learn otherwise while other programs are in front, and it gets no rights. Checking who asks does not help: a
   program of the user can change our application. Not at the lock screen or in Windows' permission window. The user should know this before
   switching it on.
-- **Not tried**: Making the task needs the user's permission. It is the first check of that part.
+- Every program of the user may end the second process, as it may end every program that runs as administrator (seen with 23 of them). The application
+  then listens itself again, and held keys count as released.
+- **Tried** on 2027-01-02 with the user: see Results in [quickstart.md](./quickstart.md), 16 and 17.
 
 ## 6. The last write before the end
 

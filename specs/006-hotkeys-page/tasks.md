@@ -123,14 +123,14 @@ works with the new keys.
 **Independent Test**: Switch it on, allow it, bring a program that runs as administrator to the front, press the keys of "Toggle mute", and see
 the strip muted. Sign in to Windows again and repeat it, without being asked.
 
-- [ ] T027 [US5] Add the features of the `windows` crate for the Task Scheduler to `Cargo.toml`. Write tests in a new `src/administrator.rs`, named in `src/main.rs`: the description of the task has the settings and rights of `contracts/external-interfaces.md`, In Windows, also with special characters in the path; the three arguments are recognised and nothing else is; every row of "Over programs that run as administrator" in `data-model.md` follows from what Windows and the second process say (depends on T026)
-- [ ] T028 [US5] Write `--allow-keys` and `--forbid-keys` in `src/administrator.rs` as in `plan.md`, Over programs that run as administrator, and handle the arguments in `src/main.rs` before anything else (depends on T027)
-- [ ] T029 [US5] ASK FIRST, the user answers Windows' permission window: run `--allow-keys`, start the task without administrator rights, try step 16 of `specs/006-hotkeys-page/quickstart.md`, run `--forbid-keys`, and confirm that nothing is left. If the task cannot be started, or can be changed, stop here, put User Story 5 off in `spec.md` and `docs/todo.md`, take the code of T027 and T028 out, and tell the user (depends on T028)
-- [ ] T030 [US5] Write tests in `src/keys.rs` for the messages of `contracts/external-interfaces.md`, Between the two processes: a wrong version is not used; the second process accepts only that message and only possible keys; while it reports, the application's own reports do not count; when it ends, the application listens itself again and held keys count as released (depends on T029)
-- [ ] T031 [US5] Write `--watch-keys` in `src/administrator.rs` and `src/keys.rs`: the same thread code, the message in both directions, and its end with the application. It must not read the settings or open Voicemeeter (depends on T030)
-- [ ] T032 [US5] Write tests in `src/hotkeys_page.rs`: the switch and its text in every state of "Over programs that run as administrator" in `data-model.md`; a refused permission leaves the switch as it was, in both directions; nothing of it is in the settings file (depends on T031)
-- [ ] T033 [US5] Put the switch on the page in `src/hotkeys_page.rs`, with the states of `Administrator` as defined in `data-model.md`, and start the task in `src/app.rs` when there are hotkeys that can act, both without blocking the window (depends on T032)
-- [ ] T034 [US5] ASK FIRST: build the release version and go through steps 8 and 13 to 17 of `specs/006-hotkeys-page/quickstart.md` with the user. Write the outcome into its Results. At the end the switch is as the user wants it (depends on T033)
+- [x] T027 [US5] Add the features of the `windows` crate for the Task Scheduler to `Cargo.toml`. Write tests in a new `src/administrator.rs`, named in `src/main.rs`: the description of the task has the settings and rights of `contracts/external-interfaces.md`, In Windows, also with special characters in the path; the three arguments are recognised and nothing else is; every row of "Over programs that run as administrator" in `data-model.md` follows from what Windows and the second process say (depends on T026)
+- [x] T028 [US5] Write `--allow-keys` and `--forbid-keys` in `src/administrator.rs` as in `plan.md`, Over programs that run as administrator, and handle the arguments in `src/main.rs` before anything else (depends on T027)
+- [x] T029 [US5] ASK FIRST, the user answers Windows' permission window: run `--allow-keys`, start the task without administrator rights, try step 16 of `specs/006-hotkeys-page/quickstart.md`, run `--forbid-keys`, and confirm that nothing is left. If the task cannot be started, or can be changed, stop here, put User Story 5 off in `spec.md` and `docs/todo.md`, take the code of T027 and T028 out, and tell the user (depends on T028). Done on 2027-01-02: it starts without a question, cannot be changed, and nothing was left. That the process has administrator rights is still to be confirmed in T034
+- [x] T030 [US5] Write tests in `src/keys.rs` for the messages of `contracts/external-interfaces.md`, Between the two processes: a wrong version is not used; the second process accepts only that message and only possible keys; while it reports, the application's own reports do not count; when it ends, the application listens itself again and held keys count as released (depends on T029)
+- [x] T031 [US5] Write `--watch-keys` in `src/administrator.rs` and `src/keys.rs`: the same thread code, the message in both directions, and its end with the application. It must not read the settings or open Voicemeeter (depends on T030)
+- [x] T032 [US5] Write tests in `src/hotkeys_page.rs`: the switch and its text in every state of "Over programs that run as administrator" in `data-model.md`; a refused permission leaves the switch as it was, in both directions; nothing of it is in the settings file (depends on T031)
+- [x] T033 [US5] Put the switch on the page in `src/hotkeys_page.rs`, with the states of `Administrator` as defined in `data-model.md`, and start the task in `src/app.rs` when there are hotkeys that can act, both without blocking the window (depends on T032)
+- [x] T034 [US5] ASK FIRST: build the release version and go through steps 8 and 13 to 17 of `specs/006-hotkeys-page/quickstart.md` with the user. Write the outcome into its Results. At the end the switch is as the user wants it (depends on T033). Done on 2027-01-02 for steps 14, 16 and 17; steps 8, 13 and the rest of 15 are open, see `docs/todo.md`
 
 **Checkpoint**: All five stories work.
 
@@ -138,9 +138,9 @@ the strip muted. Sign in to Windows again and repeat it, without being asked.
 
 ## Phase 9: Polish
 
-- [ ] T035 [P] Bring the earlier documents into line: the new page in the side bar in `specs/001-mixer-page/spec.md`, `hotkeys` and the log lines in `specs/001-mixer-page/contracts/settings-and-log.md` (depends on T034)
-- [ ] T036 [P] In `docs/todo.md`, mark item 3 as done, bring "Now" and the suggested order up to date, and note for MicTray what this feature already does for its hotkey (depends on T034)
-- [ ] T037 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` once more (depends on T001 to T036)
+- [x] T035 [P] Bring the earlier documents into line: the new page in the side bar in `specs/001-mixer-page/spec.md`, `hotkeys` and the log lines in `specs/001-mixer-page/contracts/settings-and-log.md` (depends on T034)
+- [x] T036 [P] In `docs/todo.md`, mark item 3 as done, bring "Now" and the suggested order up to date, and note for MicTray what this feature already does for its hotkey (depends on T034)
+- [x] T037 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` once more (depends on T001 to T036)
 - [ ] T038 Refresh the knowledge graph in `graphify-out/` (depends on T037)
 
 ---

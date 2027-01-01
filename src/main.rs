@@ -1,6 +1,7 @@
 // No console window beside the application.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod administrator;
 mod app;
 mod buffers;
 mod controls;
@@ -42,6 +43,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn main() {
+    if let Some(code) = administrator::start(std::env::args()) {
+        std::process::exit(code);
+    }
     // Before anything else, so that the one before has saved its settings and left Voicemeeter.
     let instance = claim_instance();
     let folder = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(app::TITLE);
@@ -106,6 +110,7 @@ fn main() {
                         if let Some((keys, events)) = keys {
                             shell.use_keys(Rc::new(keys));
                             Shell::follow(events, Shell::key_event, window, cx);
+                            shell.use_permission(Arc::new(administrator::Windows), cx);
                         }
                         shell
                     })

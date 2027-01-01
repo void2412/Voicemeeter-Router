@@ -1,6 +1,7 @@
 //! The Hotkeys page: a line for each hotkey, changed in place and kept at once. What a hotkey does is in hotkeys.rs.
 //! Texts: contracts/external-interfaces.md of spec 006.
 
+use crate::administrator::{Account, Administrator, Part, Permission};
 use crate::fx_page::{note, place, status, words};
 use crate::hotkeys::{Action, Hotkey, Target, notes};
 use crate::keys::Key;
@@ -10,16 +11,25 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Role, ScrollHandle, Window, div, px,
+    Role, ScrollHandle, Task, Window, div, px,
 };
+use std::sync::Arc;
+use std::time::Duration;
 
 const NOT_YET: &str = "There are no hotkeys yet.";
 const CHOOSING: &str = "Press keys… (Esc: cancel)";
 const MUTED: &str = "Muted from now on, except while you hold the keys.";
+const NOT_OVER: &str = "Hotkeys do not act while a program that runs as administrator is in front.";
+const OFF: &str = "Off: hotkeys do not act while such a program is in front. Windows asks for your permission.";
+const ON: &str = "Only a small part that watches the keys has administrator rights. Other programs of yours could ask it for keys, too.";
+const OVER: &str = "Also over programs that run as administrator";
+/// For the second process to report.
+const PATIENCE: Duration = Duration::from_secs(10);
 const HEADING: Pixels = px(150.);
 const CELL: Pixels = px(86.);
 
@@ -39,6 +49,20 @@ pub struct HotkeysPage {
     /// Why the last change failed.
     error: Option<String>,
     scroll: ScrollHandle,
+    /// `None` if Windows does not report keys.
+    permission: Option<Arc<dyn Permission>>,
+    account: Account,
+    /// Windows' permission window is open.
+    asking: bool,
+    /// Whether the task is there.
+    allowed: bool,
+    part: Part,
+    /// Asks Windows whether the task is there.
+    reading: Option<Task<()>>,
+    /// Starts the second process, and waits for its report.
+    starting: Option<Task<()>>,
+    /// Why it was not switched on or off, or not started.
+    refused: Option<String>,
 }
 
 impl EventEmitter<Choosing> for HotkeysPage {}
@@ -67,7 +91,11 @@ fn index(target: Target) -> usize {
 impl HotkeysPage {
     pub fn new(mixer: Entity<Mixer>, settings: Entity<Settings>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&mixer, |_, _, cx| cx.notify()).detach();
-        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        cx.observe(&settings, |this, _, cx| {
+            this.start_part(cx);
+            cx.notify();
+        })
+        .detach();
         let field = cx.focus_handle().tab_stop(true);
         cx.on_focus_out(&field, window, |this, _, _, cx| this.stop(cx)).detach();
         cx.observe_window_activation(window, |this, window, cx| {
@@ -86,7 +114,104 @@ impl HotkeysPage {
             add_focus: cx.focus_handle().tab_stop(true),
             error: None,
             scroll: ScrollHandle::new(),
+            permission: None,
+            account: Account::CannotAllow,
+            asking: false,
+            allowed: false,
+            part: Part::Waiting,
+            reading: None,
+            starting: None,
+            refused: None,
         }
+    }
+
+    pub fn use_permission(&mut self, permission: Arc<dyn Permission>, cx: &mut Context<Self>) {
+        self.account = permission.account();
+        self.permission = Some(permission);
+        self.read_allowed(cx);
+    }
+
+    /// Asks Windows whether the task is there, which can also be deleted in the Task Scheduler.
+    fn read_allowed(&mut self, cx: &mut Context<Self>) {
+        // The answer to an open question brings the state too.
+        let can_allow = self.account == Account::CanAllow && !self.asking;
+        let Some(permission) = self.permission.clone().filter(|_| can_allow) else { return };
+        let allowed = cx.background_executor().spawn(async move { permission.is_allowed() });
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let allowed = allowed.await;
+            this.update(cx, |this, cx| this.set_allowed(allowed, cx)).ok();
+        }));
+    }
+
+    fn set_allowed(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        self.allowed = allowed;
+        if !allowed {
+            self.starting = None;
+        }
+        if self.starting.is_none() {
+            // What it was before no longer counts.
+            self.part = Part::Waiting;
+        }
+        self.start_part(cx);
+        cx.notify();
+    }
+
+    /// What the second process says about itself.
+    pub fn set_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        self.part = part;
+        if part == Part::Gone {
+            self.read_allowed(cx);
+        }
+        cx.notify();
+    }
+
+    /// Once, as soon as it is allowed and there is a hotkey that can act.
+    fn start_part(&mut self, cx: &mut Context<Self>) {
+        let can_act = self.settings.read(cx).hotkeys.iter().any(Hotkey::is_complete);
+        let Some(permission) = self.permission.clone().filter(|_| self.allowed && !self.asking && can_act) else {
+            return;
+        };
+        if self.starting.is_some() {
+            return;
+        }
+        let started = cx.background_executor().spawn(async move { permission.start() });
+        self.starting = Some(cx.spawn(async move |this, cx| {
+            let started = started.await;
+            if let Err(e) = &started {
+                log::error!("the part with administrator rights does not start: {e}");
+            } else {
+                cx.background_executor().timer(PATIENCE).await;
+            }
+            this.update(cx, |this, cx| {
+                if this.part == Part::Waiting {
+                    this.part = Part::Gone;
+                    this.refused = started.err();
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn allow(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(permission) = self.permission.clone().filter(|_| !self.asking) else { return };
+        (self.asking, self.refused, self.reading) = (true, None, None);
+        cx.notify();
+        let answer = cx.background_executor().spawn(async move { (permission.ask(on), permission.is_allowed()) });
+        cx.spawn(async move |this, cx| {
+            let (answer, allowed) = answer.await;
+            let word = |on| if on { "on" } else { "off" };
+            match &answer {
+                Ok(()) => log::info!("keys over administrator programs: {} → {}", word(!on), word(on)),
+                Err(e) => log::error!("keys over administrator programs: {} → {} failed ({e})", word(!on), word(on)),
+            }
+            this.update(cx, |this, cx| {
+                (this.asking, this.refused) = (false, answer.err());
+                this.set_allowed(allowed, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Ends choosing keys without a change.
@@ -168,6 +293,61 @@ impl HotkeysPage {
         self.change(change, cx);
     }
 
+    /// Whether hotkeys act over programs that run as administrator, and the switch for it.
+    fn over(&self, cx: &Context<Self>) -> AnyElement {
+        if self.permission.is_none() {
+            return note(NOT_OVER, cx).into_any_element();
+        }
+        let state = Administrator::new(self.account, self.asking, self.allowed, self.part);
+        let (line, problem) = match state {
+            Administrator::NotNeeded => {
+                return note("Hotkeys also act over programs that run as administrator.", cx).into_any_element();
+            }
+            Administrator::NotPossible => (format!("{NOT_OVER} Your Windows account cannot allow it."), None),
+            Administrator::Off => (OFF.into(), None),
+            Administrator::Asking => ("Waiting for your permission…".into(), None),
+            Administrator::Starting | Administrator::Works => (ON.into(), None),
+            Administrator::DoesNotWork => (
+                ON.into(),
+                Some(
+                    "The part with administrator rights does not run. Hotkeys do not act over such programs. Switch it off and on again.",
+                ),
+            ),
+            Administrator::Outdated => (
+                ON.into(),
+                Some("The part with administrator rights is from another version. Switch it off and on again."),
+            ),
+        };
+        let fixed = matches!(state, Administrator::NotPossible | Administrator::Asking);
+        let switch = Switch::new(OVER)
+            .checked(self.allowed)
+            .disabled(fixed)
+            .accessibility_label(OVER)
+            .on_change(cx.listener(|this, on: &bool, _, cx| this.allow(*on, cx)));
+        div()
+            .v_flex()
+            .gap_1()
+            .max_w(px(700.))
+            .child(
+                div()
+                    .h_flex()
+                    .gap_4()
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().child(OVER))
+                            .child(note(line, cx)),
+                    )
+                    .child(switch),
+            )
+            .children(problem.map(|text| status("over-problem", text.into(), cx.theme().warning)))
+            .children(self.refused.clone().map(|text| status("over-refused", text, cx.theme().danger)))
+            .into_any_element()
+    }
+
     fn head(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let add = Button::new("add-hotkey")
             .primary()
@@ -186,9 +366,9 @@ impl HotkeysPage {
                     .v_flex()
                     .gap_1()
                     .child(div().text_lg().font_semibold().child("Hotkeys"))
-                    .child(words("Hotkeys act in every program, also while this window is hidden.").text_sm())
-                    .child(note("Hotkeys do not act while a program that runs as administrator is in front.", cx)),
+                    .child(words("Hotkeys act in every program, also while this window is hidden.").text_sm()),
             )
+            .child(self.over(cx))
             .child(div().h_flex().child(add))
             .children(error.map(|error| status("hotkeys-error", error, cx.theme().danger)))
     }
@@ -391,6 +571,7 @@ impl Render for HotkeysPage {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::administrator::{VERSION, fake::Fake};
     use crate::app::tests::{WithTray, advance, press_on};
     use crate::hotkeys::tests::hotkey;
     use Action::*;
@@ -679,5 +860,169 @@ pub mod tests {
         app.click(cx, "add-hotkey");
         advance(cx, 100);
         assert!(bottom(cx, 30) <= px(900.), "the new one is out of sight");
+    }
+
+    /// The page with this permission.
+    fn over(
+        cx: &mut TestAppContext,
+        name: &str,
+        hotkeys: Vec<Hotkey>,
+        account: Account,
+        allowed: bool,
+    ) -> (WithTray, Arc<Fake>) {
+        let app = open(cx, &format!("over-{name}"), hotkeys);
+        let permission = Arc::new(Fake::new(account, allowed));
+        let used = permission.clone();
+        app.act(cx, |shell, _, cx| shell.use_permission(used, cx));
+        advance(cx, 40);
+        (app, permission)
+    }
+
+    /// The switch, and whether it can be changed.
+    fn switch(app: &WithTray, cx: &mut TestAppContext) -> Option<(bool, bool)> {
+        app.act(cx, |_, window, _| {
+            let switch = window.try_find(OVER)?;
+            Some((switch.checked()?, switch.disabled() != Some(true)))
+        })
+    }
+
+    fn says(app: &WithTray, cx: &mut TestAppContext, text: &'static str) -> bool {
+        app.finds(cx, gpui_kit::SharedString::from(text))
+    }
+
+    fn part(app: &WithTray, cx: &mut TestAppContext, part: Part) {
+        app.act(cx, |shell, window, cx| shell.key_event(crate::keys::Event::Part(part), window, cx));
+    }
+
+    fn problem(app: &WithTray, cx: &mut TestAppContext, id: &'static str) -> Option<String> {
+        app.act(cx, |_, window, _| Some(window.try_find(id)?.label()?.to_owned()))
+    }
+
+    #[gpui_kit::test]
+    fn the_switch_is_shown_only_where_it_can_help(cx: &mut TestAppContext) {
+        let app = open(cx, "over-none", examples());
+        assert!(says(&app, cx, NOT_OVER));
+        assert_eq!(switch(&app, cx), None);
+        for (account, shown, text) in [
+            (Account::Administrator, None, "Hotkeys also act over programs that run as administrator."),
+            (
+                Account::CannotAllow,
+                Some((false, false)),
+                "Hotkeys do not act while a program that runs as administrator is in front. Your Windows account cannot allow it.",
+            ),
+            (Account::CanAllow, Some((false, true)), OFF),
+        ] {
+            let (app, permission) = over(cx, &format!("{account:?}"), examples(), account, false);
+            assert_eq!(switch(&app, cx), shown, "{account:?}");
+            assert!(says(&app, cx, text), "{account:?}");
+            advance(cx, 11_000);
+            assert_eq!((*permission.starts.lock().unwrap(), problem(&app, cx, "over-problem")), (0, None));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn switching_on_and_off_follows_what_windows_says(cx: &mut TestAppContext) {
+        let (app, permission) = over(cx, "switch", examples(), Account::CanAllow, false);
+        let refuse = |reason: &str| *permission.refuses.lock().unwrap() = Some(reason.into());
+        let before = std::fs::read(&app.path).unwrap();
+        refuse("You did not allow it.");
+        app.click(cx, OVER);
+        assert_eq!(switch(&app, cx), Some((false, true)));
+        assert_eq!(problem(&app, cx, "over-refused").as_deref(), Some("You did not allow it."));
+        assert_eq!(*permission.starts.lock().unwrap(), 0);
+
+        press_key(&app, cx, OVER, "space");
+        assert_eq!((switch(&app, cx), problem(&app, cx, "over-refused")), (Some((true, true)), None));
+        assert!(says(&app, cx, ON));
+        assert_eq!(*permission.starts.lock().unwrap(), 1);
+        part(&app, cx, Part::Reported(VERSION));
+        advance(cx, 11_000);
+        assert_eq!(problem(&app, cx, "over-problem"), None);
+
+        refuse("You did not allow it.");
+        app.click(cx, OVER);
+        assert_eq!(switch(&app, cx), Some((true, true)), "it is still there");
+        assert_eq!(problem(&app, cx, "over-refused").as_deref(), Some("You did not allow it."));
+        app.click(cx, OVER);
+        part(&app, cx, Part::Gone);
+        assert_eq!((switch(&app, cx), problem(&app, cx, "over-problem")), (Some((false, true)), None));
+        app.click(cx, OVER);
+        assert_eq!(*permission.starts.lock().unwrap(), 2, "again from the beginning");
+        assert_eq!(std::fs::read(&app.path).unwrap(), before, "nothing of it is in the file");
+    }
+
+    #[gpui_kit::test]
+    fn the_switch_waits_for_the_answer(cx: &mut TestAppContext) {
+        let (app, permission) = over(cx, "asking", examples(), Account::CanAllow, false);
+        let page = app.act(cx, |shell, _, _| shell.hotkeys_page.clone());
+        page.update(cx, |page, cx| {
+            page.asking = true;
+            cx.notify();
+        });
+        assert_eq!(switch(&app, cx), Some((false, false)));
+        assert!(says(&app, cx, "Waiting for your permission…"));
+        app.click(cx, OVER);
+        assert!(!*permission.allowed.lock().unwrap(), "no second question");
+    }
+
+    #[gpui_kit::test]
+    fn the_second_process_starts_once_for_hotkeys_that_can_act(cx: &mut TestAppContext) {
+        let (app, permission) = over(cx, "starts", vec![hotkey(ToggleMute, ["F13"], &[])], Account::CanAllow, true);
+        let starts = || *permission.starts.lock().unwrap();
+        advance(cx, 11_000);
+        assert_eq!((switch(&app, cx), starts()), (Some((true, true)), 0), "the hotkey has no target");
+        assert_eq!(problem(&app, cx, "over-problem"), None, "nothing to wait for");
+        let page = app.act(cx, |shell, _, _| shell.hotkeys_page.clone());
+        page.update(cx, |page, cx| page.toggle(0, MIC, cx));
+        advance(cx, 100);
+        page.update(cx, |page, cx| page.toggle(0, STREAM, cx));
+        advance(cx, 9000);
+        assert_eq!((starts(), problem(&app, cx, "over-problem")), (1, None));
+        advance(cx, 1100);
+        assert!(problem(&app, cx, "over-problem").unwrap().contains("does not run"));
+        part(&app, cx, Part::Reported(VERSION));
+        assert_eq!(problem(&app, cx, "over-problem"), None, "late, but there");
+        part(&app, cx, Part::Reported(VERSION + 1));
+        assert!(problem(&app, cx, "over-problem").unwrap().contains("another version"));
+        part(&app, cx, Part::Gone);
+        assert!(problem(&app, cx, "over-problem").unwrap().contains("does not run"));
+        assert_eq!(starts(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_deleted_task_is_off_when_the_helper_ends(cx: &mut TestAppContext) {
+        let (app, permission) = over(cx, "deleted", examples(), Account::CanAllow, true);
+        part(&app, cx, Part::Reported(VERSION));
+        *permission.allowed.lock().unwrap() = false;
+        part(&app, cx, Part::Gone);
+        advance(cx, 100);
+        assert_eq!(switch(&app, cx), Some((false, true)));
+        assert_eq!(problem(&app, cx, "over-problem"), None);
+    }
+
+    #[gpui_kit::test]
+    fn switching_back_on_without_hotkeys_does_not_reuse_the_previous_failure(cx: &mut TestAppContext) {
+        let (app, permission) = over(cx, "no-keys", examples(), Account::CanAllow, true);
+        part(&app, cx, Part::Reported(VERSION));
+        let page = app.act(cx, |shell, _, _| shell.hotkeys_page.clone());
+        page.update(cx, |page, cx| page.change(Vec::clear, cx));
+        advance(cx, 100);
+        app.click(cx, OVER);
+        part(&app, cx, Part::Gone);
+        app.click(cx, OVER);
+        assert_eq!(switch(&app, cx), Some((true, true)));
+        assert_eq!(*permission.starts.lock().unwrap(), 1, "nothing to start yet");
+        assert_eq!(problem(&app, cx, "over-problem"), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_task_that_cannot_be_started_says_why(cx: &mut TestAppContext) {
+        let app = open(cx, "over-fails", examples());
+        let permission = Arc::new(Fake::new(Account::CanAllow, true));
+        *permission.refuses.lock().unwrap() = Some("The file is missing.".into());
+        app.act(cx, |shell, _, cx| shell.use_permission(permission, cx));
+        advance(cx, 40);
+        assert_eq!(problem(&app, cx, "over-refused").as_deref(), Some("The file is missing."));
+        assert!(problem(&app, cx, "over-problem").unwrap().contains("does not run"));
     }
 }

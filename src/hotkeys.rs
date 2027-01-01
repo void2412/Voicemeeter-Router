@@ -158,6 +158,8 @@ pub struct State {
     held: Vec<Key>,
     /// Their keys that were down when the list changed. They count after their release.
     early: Vec<Key>,
+    /// Up only as a guess, so the next press may be the same one, seen again.
+    guessed: Vec<Key>,
     /// The hotkeys that have begun and are not released, by their place in `hotkeys`.
     active: Vec<usize>,
     /// What "Push to mute" has muted and opens again.
@@ -238,6 +240,10 @@ impl State {
     pub fn release(&mut self, key: Key, guessed: bool) -> Vec<Command> {
         self.held.retain(|held| *held != key);
         self.early.retain(|early| *early != key);
+        self.guessed.retain(|other| *other != key);
+        if guessed {
+            self.guessed.push(key);
+        }
         let over: Vec<_> = self.active.iter().copied().filter(|i| self.hotkeys[*i].keys.contains(&key)).collect();
         let mut commands = Vec::new();
         over.into_iter().for_each(|i| self.end(i, !guessed, &mut commands));
@@ -253,7 +259,7 @@ impl State {
 
     fn begin(&mut self, i: usize, is_muted: &impl Fn(Target) -> bool, commands: &mut Vec<Command>) {
         self.active.push(i);
-        let Hotkey { action, apply_to, .. } = self.hotkeys[i].clone();
+        let Hotkey { action, apply_to, keys } = self.hotkeys[i].clone();
         // Another hotkey with the same keys may have changed it just now.
         let asked = commands.clone();
         let is_muted = |target: &Target| {
@@ -266,6 +272,10 @@ impl State {
         match action {
             Action::ToggleMute => {
                 let mute = !apply_to.iter().all(is_muted);
+                // A second time in one hold could undo the first and open a microphone.
+                if !mute && keys.iter().any(|key| self.guessed.contains(key)) {
+                    return;
+                }
                 self.silenced.retain(|target| !apply_to.contains(target));
                 commands.extend(apply_to.into_iter().map(|target| Command::Mute(target, mute)));
             }
@@ -406,6 +416,36 @@ pub mod tests {
                 assert_eq!(self.is_muted(target), muted, "{target}");
             }
         }
+    }
+
+    #[test]
+    fn a_held_toggle_that_windows_hid_does_not_flip_again() {
+        let talk = hotkey(PushToTalk, ["V"], &[STREAM]);
+        let mut rig = Rig::new(&[hotkey(ToggleMute, ["Ctrl", "M"], &[MIC]), talk]);
+        rig.set(MIC, false);
+        rig.press("Ctrl");
+        rig.press("M");
+        rig.expect([(MIC, true)]);
+        // A program with more rights comes to the front and goes again. The keys were held all the time.
+        rig.guess("Ctrl");
+        rig.guess("M");
+        rig.press("Ctrl");
+        rig.press("M");
+        rig.expect([(MIC, true)]);
+        rig.release("M");
+        rig.release("Ctrl");
+        rig.press("Ctrl");
+        rig.tap("M");
+        rig.expect([(MIC, false)]);
+
+        // "Push to talk" is open again, because the key is held, and only as long.
+        rig.press("V");
+        rig.guess("V");
+        rig.expect([(STREAM, true)]);
+        rig.press("V");
+        rig.expect([(STREAM, false)]);
+        rig.release("V");
+        rig.expect([(STREAM, true)]);
     }
 
     #[test]

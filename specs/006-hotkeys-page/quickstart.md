@@ -38,7 +38,7 @@ Step 16 with these commands in an ordinary PowerShell; both must end with an err
 
 ```powershell
 schtasks /change /tn "Voicemeeter Router keys" /tr notepad.exe
-New-Item "$env:ProgramFiles\Voicemeeter Router\test.txt"
+New-Item "$env:ProgramFiles\Voicemeeter Router keys\test.txt"
 ```
 
 At the end, delete the hotkeys of the check and give the strip back the mute it had.
@@ -52,4 +52,7 @@ At the end, delete the hotkeys of the check and give the strip back the mute it 
 | 1 | Hotkey made and saved. The time was not measured |
 | 2 | Muted and unmuted more than 20 times, twice of them while the window was hidden. Voicemeeter ignored the very first change; the application logged in again and repeated it after 0.8 seconds. Which program was in front is not known |
 | 3 to 12, 18, 19 | Not run. "Push to talk", "Push to mute" and the two page actions have not been tried with real keys |
-| 13 to 17 | Not possible yet, User Story 5 is not built |
+| 13 | Not run with Windows' own window |
+| 14 | 2027-01-02, by the user: the switch was allowed at 03:34:02, and the second process reported itself 0.2 seconds later. F22 muted and unmuted strip 1 six times from 03:34:07 on, each time once, also with presses 0.35 seconds apart. Their verdict: "OK". Which program was in front is not in the log. "Push to talk" was not tried |
+| 15 | Only one second process was running. Starting again without a question, and signing out and in: not run |
+| 16, 17 | 2027-01-02, with a script instead of the switch: nine ways to change, delete or replace the task, the copy and the folder without rights, all "access denied". The task started without a question. After the removal the process, the task and the folder were gone. Read later from the running process: the second one has administrator rights, the application has none |
