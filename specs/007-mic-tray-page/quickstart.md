@@ -40,3 +40,19 @@ After step 12, write down which files it has added to `mic-trays`.
 
 At the end, also if the check was broken off: delete the mic trays and the hotkey of the check, give both strips their mute and the cell its send back, compare them with what was written down, and take
 away only the files in `mic-trays` that were written down as added.
+
+## Results
+
+### 2027-01-02, first check (T019), without overlay and sounds
+
+With Input 4, Input 5 and the cell Input 4 in A5: no device and no sound. Before and after: both strips not muted, the cell off. A script moved the real mouse and pressed real keys; the log was counted.
+
+| # | Outcome |
+|---|---|
+| 1 | Page, window and icon came. The time a user needs was not taken |
+| 2 | 10 slow clicks, 5 double-clicks, 4 fast clicks: 10, 10 and 4 changes, each written once. So a double-click arrives as two clicks. Enter, Space, and Enter with the mouse on the icon opened the menu and changed nothing. Dragging away and back changed nothing. Windows' messages themselves were not written down; what they did is as [research 7](./research.md#7-clicks-and-keys-on-the-icon) expects |
+| 4, 5 | As expected, also with "Mute" and "Unmute" of the window and of the menu |
+| 14 | Only Windows' message that the taskbar has restarted was sent: both icons came back and worked. Explorer itself was not restarted |
+| Icon | It showed the new state 0 to 30 ms after Voicemeeter had reported it |
+
+Still open: 3 with a real hotkey and by hand in Voicemeeter, 6 with a real hotkey, 7 and 14 with real restarts, because they interrupt the user's sound and desktop; dragging the icon to another place; 16.
