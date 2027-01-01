@@ -10,8 +10,11 @@ mod flow;
 mod flow_page;
 mod fx;
 mod fx_page;
+mod hotkeys;
+mod hotkeys_page;
 mod icons;
 mod instance;
+mod keys;
 mod logfile;
 mod mixer;
 mod mixer_page;
@@ -62,6 +65,9 @@ fn main() {
     });
     let (tray, events) = tray.map(|(tray, events)| (Rc::new(tray), events)).unzip();
     let icon = tray.clone();
+    let keys = settings.is_ok().then(keys::Windows::start).and_then(|started| {
+        started.inspect_err(|e| log::error!("hotkeys do not work, because keys cannot be watched: {e}")).ok()
+    });
     let hidden = tray.is_some() && starts_hidden(std::env::args());
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
@@ -95,7 +101,11 @@ fn main() {
                         let mut shell = Shell::new(remote, devices, programs, settings, window, cx);
                         if let Some((tray, events)) = icon.zip(events) {
                             shell.use_tray(tray, hidden);
-                            Shell::follow_tray(events, window, cx);
+                            Shell::follow(events, Shell::tray_event, window, cx);
+                        }
+                        if let Some((keys, events)) = keys {
+                            shell.use_keys(Rc::new(keys));
+                            Shell::follow(events, Shell::key_event, window, cx);
                         }
                         shell
                     })

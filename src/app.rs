@@ -5,7 +5,10 @@ use crate::device_names::{self, DeviceNames, VirtualDevice, original_name};
 use crate::flow_page::{Dots, FlowPage, Lines};
 use crate::fx;
 use crate::fx_page::FxPage;
-use crate::mixer::{Connection, Line, Mixer};
+use crate::hotkeys::{self, Command, Target};
+use crate::hotkeys_page::{Choosing, HotkeysPage};
+use crate::keys::{self, Keys};
+use crate::mixer::{Cell, Connection, Line, Mixer};
 use crate::mixer_page::{AddEffects, MixerPage};
 use crate::programs::Programs;
 use crate::properties;
@@ -67,12 +70,22 @@ pub fn set_look(cx: &mut App) {
     });
 }
 
+/// Voicemeeter only knows on and off for a cell, so an empty one is muted too.
+fn is_muted(target: Target, mixer: &Mixer) -> bool {
+    match target {
+        Target::Line(Line::Strip(strip)) => mixer.strip(strip).mute,
+        Target::Line(Line::Bus(bus)) => mixer.bus(bus).mute,
+        Target::Cell(strip, bus) => mixer.cell(strip, bus) != Cell::On,
+    }
+}
+
 /// The pages that can be chosen in the sidebar.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Mixer,
     AudioFlow,
     SoundFx,
+    Hotkeys,
 }
 
 pub struct Shell {
@@ -85,6 +98,7 @@ pub struct Shell {
     pub lines: Entity<Lines>,
     pub dots: Entity<Dots>,
     pub fx_page: Entity<FxPage>,
+    pub hotkeys_page: Entity<HotkeysPage>,
     pub sources: Entity<Sources>,
     /// Voicemeeter's devices, as Windows last listed them.
     devices: Vec<VirtualDevice>,
@@ -94,6 +108,11 @@ pub struct Shell {
     accelerated: bool,
     /// `None` if there is no icon; then closing the window ends the application.
     tray: Option<Rc<dyn Tray>>,
+    /// `None` if Windows does not report keys.
+    keys: Option<Rc<dyn Keys>>,
+    hotkeys: hotkeys::State,
+    /// Whether Voicemeeter was there at the last step.
+    connected: bool,
     /// What the icon shows.
     look: Option<Look>,
     /// Only in the tray. `visible` is also false while minimized or on another virtual desktop.
@@ -224,6 +243,17 @@ impl Shell {
             window.activate_window();
         })
         .detach();
+        let hotkeys_page = cx.new(|cx| HotkeysPage::new(mixer.clone(), settings.clone(), window, cx));
+        cx.subscribe(&hotkeys_page, |this, _, Choosing(on): &Choosing, cx| {
+            if let Some(keys) = &this.keys {
+                keys.choose(*on);
+            }
+            let commands = this.hotkeys.choose(*on);
+            this.mute(commands, cx);
+        })
+        .detach();
+        // With the window, which is also dropped when the application is told to quit.
+        cx.on_release(|this, cx| this.let_go(cx)).detach();
         let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             shell.update(cx, |shell, cx| shell.may_close(window, cx)).unwrap_or(true)
@@ -239,11 +269,15 @@ impl Shell {
             lines,
             dots,
             fx_page,
+            hotkeys_page,
             sources,
             devices: Vec::new(),
             visible: window.is_visible(),
             accelerated,
             tray: None,
+            keys: None,
+            hotkeys: hotkeys::State::default(),
+            connected: false,
             look: None,
             hidden: false,
             unseen: None,
@@ -263,26 +297,105 @@ impl Shell {
         }
     }
 
-    /// Does what the user wants from the icon.
-    pub fn follow_tray(events: Receiver<Event>, window: &Window, cx: &mut Context<Self>) {
+    pub fn use_keys(&mut self, keys: Rc<dyn Keys>) {
+        self.keys = Some(keys);
+    }
+
+    /// Passes on what a thread reports, such as the one of the icon or of the keys.
+    pub fn follow<T: Send + 'static>(
+        events: Receiver<T>,
+        act: fn(&mut Self, T, &mut Window, &mut Context<Self>),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             let mut events = events;
             loop {
                 let next = cx.background_executor().spawn(async move { (events.recv(), events) });
                 let (event, same) = next.await;
                 events = same;
-                let done = this.update_in(cx, |this, window, cx| match event {
-                    Ok(Event::Open) => this.open(window, cx),
-                    Ok(Event::Exit) => this.exit(window, cx),
-                    Ok(Event::Startup) => this.startup_changed(cx),
-                    Err(_) => (),
-                });
-                if event.is_err() || done.is_err() {
+                let Ok(event) = event else { break };
+                if this.update_in(cx, |this, window, cx| act(this, event, window, cx)).is_err() {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    /// Does what the user wants from the icon.
+    pub fn tray_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Open => self.open(window, cx),
+            Event::Exit => self.exit(window, cx),
+            Event::Startup => self.startup_changed(cx),
+        }
+    }
+
+    /// Does what a hotkey is for.
+    pub fn key_event(&mut self, event: keys::Event, window: &mut Window, cx: &mut Context<Self>) {
+        let mixer = self.mixer.read(cx);
+        let commands = match event {
+            keys::Event::Down(key) => self.hotkeys.press(key, |target| is_muted(target, mixer)),
+            keys::Event::Up(key) => self.hotkeys.release(key, false),
+            keys::Event::Guess(key) => self.hotkeys.release(key, true),
+            keys::Event::Chosen(keys) => return self.hotkeys_page.update(cx, |page, cx| page.choose(keys, cx)),
+        };
+        let page = commands.iter().find_map(|command| match command {
+            Command::Show(page) => Some(*page),
+            Command::Mute(..) => None,
+        });
+        self.mute(commands, cx);
+        if let Some(page) = page {
+            self.open(window, cx);
+            self.show(page, window, cx);
+        }
+    }
+
+    /// Mutes and unmutes as a click does.
+    fn mute(&self, commands: Vec<Command>, cx: &mut App) {
+        if commands.is_empty() {
+            return;
+        }
+        self.mixer.update(cx, |mixer, cx| {
+            for command in commands {
+                match command {
+                    Command::Mute(Target::Line(Line::Strip(strip)), mute) => mixer.set_strip_mute(strip, mute),
+                    Command::Mute(Target::Line(Line::Bus(bus)), mute) => mixer.set_bus_mute(bus, mute),
+                    Command::Mute(Target::Cell(strip, bus), mute) => {
+                        mixer.set_cell(strip, bus, if mute { Cell::Muted } else { Cell::On });
+                    }
+                    Command::Show(_) => (),
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    /// Before the application ends: nothing stays open because its release comes too late.
+    fn let_go(&mut self, cx: &mut App) {
+        let commands = self.hotkeys.let_go();
+        if !commands.is_empty() {
+            self.mute(commands, cx);
+            let now = cx.background_executor().now();
+            self.mixer.update(cx, |mixer, _| mixer.step(now));
+        }
+    }
+
+    /// Takes over changed hotkeys, and mutes what is for talking when Voicemeeter is there.
+    fn step_hotkeys(&mut self, cx: &mut Context<Self>) {
+        if let Some(commands) = self.hotkeys.change(&self.settings.read(cx).hotkeys) {
+            if let Some(keys) = &self.keys {
+                keys.watch(self.hotkeys.keys());
+            }
+            self.mute(commands, cx);
+        }
+        let connected = self.mixer.read(cx).connection() == Connection::Connected;
+        if connected && !self.connected {
+            let commands = self.hotkeys.connected();
+            self.mute(commands, cx);
+        }
+        self.connected = connected;
     }
 
     /// Whether the window may be closed, which ends the application. It is hidden instead if the user wants that and there is
@@ -311,8 +424,10 @@ impl Shell {
 
     /// Brings the window to the front, wherever it is.
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tray) = &self.tray else { return };
-        tray.show(window, cx);
+        match &self.tray {
+            Some(tray) => tray.show(window, cx),
+            None => window.activate_window(),
+        }
         if std::mem::take(&mut self.hidden) {
             log::info!("opened from the tray");
         }
@@ -332,10 +447,7 @@ impl Shell {
         let asks = self.fx_page.read(cx).is_unsaved(cx) || window.has_active_dialog(cx);
         let may = self.fx_page.update(cx, |effects, cx| effects.may_close(window, cx));
         if asks && !may {
-            match self.tray {
-                Some(_) => self.open(window, cx),
-                None => window.activate_window(),
-            }
+            self.open(window, cx);
         }
         may
     }
@@ -415,6 +527,7 @@ impl Shell {
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page.update(cx, |page, cx| page.leave(cx));
+        self.hotkeys_page.update(cx, |page, cx| page.stop(cx));
         self.shown = page;
         cx.notify();
     }
@@ -684,6 +797,7 @@ impl Shell {
         {
             log::error!("the positions of the faders cannot be saved: {e}");
         }
+        self.step_hotkeys(cx);
         self.step_tray(now, cx);
     }
 }
@@ -735,6 +849,7 @@ impl Render for Shell {
                 .child(self.dots.clone().cached(above()))
                 .child(self.meters.clone()),
             Page::SoundFx => area.child(self.fx_page.clone().cached(whole)),
+            Page::Hotkeys => area.child(self.hotkeys_page.clone().cached(whole)),
         };
         div()
             .v_flex()
@@ -760,6 +875,7 @@ impl Render for Shell {
                             .child(page("Audio Flow", Page::AudioFlow))
                             .child(button("Audio Map").disabled(true))
                             .child(page("Sound Fx", Page::SoundFx))
+                            .child(page("Hotkeys", Page::Hotkeys))
                             .child(div().flex_1())
                             .child(
                                 button(settings_window::TITLE)
@@ -797,6 +913,8 @@ impl Render for Problem {
 pub mod tests {
     use super::*;
     use crate::device_names::fake::Fake as FakeDevices;
+    use crate::hotkeys::{Action, Hotkey, tests::hotkey};
+    use crate::keys::fake::{Fake as FakeKeys, key};
     use crate::programs::{Item, fake::Fake as FakePrograms};
     use crate::remote::fake::Fake;
     use crate::remote::{Kind, Output, Stage};
@@ -1066,14 +1184,16 @@ pub mod tests {
         assert!(!available(cx));
     }
 
-    /// The application with an icon in the tray and a settings file of its own.
-    struct WithTray {
-        window: AnyWindowHandle,
-        shell: Entity<Shell>,
+    /// The application with an icon in the tray, hotkeys and a settings file of its own.
+    pub struct WithTray {
+        pub window: AnyWindowHandle,
+        /// Weak, so that it goes away with the window.
+        pub shell: WeakEntity<Shell>,
         tray: Rc<FakeTray>,
-        fake: Arc<Fake>,
+        pub keys: Rc<FakeKeys>,
+        pub fake: Arc<Fake>,
         devices: Arc<FakeDevices>,
-        path: std::path::PathBuf,
+        pub path: std::path::PathBuf,
     }
 
     impl Drop for WithTray {
@@ -1083,7 +1203,7 @@ pub mod tests {
     }
 
     impl WithTray {
-        fn new(cx: &mut TestAppContext, name: &str, hidden: bool, change: impl FnOnce(&mut Settings)) -> Self {
+        pub fn new(cx: &mut TestAppContext, name: &str, hidden: bool, change: impl FnOnce(&mut Settings)) -> Self {
             let path = std::env::temp_dir().join(format!("vmr-tray-{name}-{}.toml", std::process::id()));
             _ = std::fs::remove_file(&path);
             let mut settings = Settings::load(&path).unwrap();
@@ -1092,17 +1212,19 @@ pub mod tests {
             let devices = Arc::new(FakeDevices::new(original_name));
             devices.buffers.lock().unwrap()[5] = 6144;
             cx.update(gpui_kit::init);
-            let (remote, names, icon) = (fake.clone(), devices.clone(), tray.clone());
+            let keys = Rc::new(FakeKeys::default());
+            let (remote, names, icon, watched) = (fake.clone(), devices.clone(), tray.clone(), keys.clone());
             let window = cx.open_window(size(px(1500.), px(900.)), |window, cx| {
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(Ok(remote), Some(names), None, settings, window, cx);
                     shell.use_tray(icon, hidden);
+                    shell.use_keys(watched);
                     shell
                 });
                 Root::new(shell, window, cx)
             });
-            let (window, shell) = (window.into(), shell(cx, window.into()));
-            let this = Self { window, shell, tray, fake, devices, path };
+            let (window, shell) = (window.into(), shell(cx, window.into()).downgrade());
+            let this = Self { window, shell, tray, keys, fake, devices, path };
             if hidden {
                 this.see(cx, false);
             }
@@ -1111,14 +1233,14 @@ pub mod tests {
         }
 
         /// What Windows reports after hiding and showing.
-        fn see(&self, cx: &mut TestAppContext, visible: bool) {
+        pub fn see(&self, cx: &mut TestAppContext, visible: bool) {
             let visibility = if visible { WindowVisibility::Visible } else { WindowVisibility::Hidden };
             VisualTestContext::from_window(self.window, cx).simulate_visibility_change(visibility);
             cx.run_until_parked();
         }
 
         /// The window's ×. Returns whether the window is gone.
-        fn close(&self, cx: &mut TestAppContext) -> bool {
+        pub fn close(&self, cx: &mut TestAppContext) -> bool {
             let gone = VisualTestContext::from_window(self.window, cx).simulate_close();
             advance(cx, 40);
             if !gone && self.tray.added.get() {
@@ -1127,7 +1249,7 @@ pub mod tests {
             gone
         }
 
-        fn act<R>(
+        pub fn act<R>(
             &self,
             cx: &mut TestAppContext,
             act: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> R,
@@ -1135,7 +1257,7 @@ pub mod tests {
             let result = cx
                 .update_window(self.window, |_, window, cx| {
                     window.render_frame(cx);
-                    self.shell.update(cx, |shell, cx| act(shell, window, cx))
+                    self.shell.update(cx, |shell, cx| act(shell, window, cx)).unwrap()
                 })
                 .unwrap();
             self.fake.tick(20);
@@ -1143,12 +1265,12 @@ pub mod tests {
             result
         }
 
-        fn open(&self, cx: &mut TestAppContext) {
+        pub fn open(&self, cx: &mut TestAppContext) {
             self.act(cx, |shell, window, cx| shell.open(window, cx));
             self.see(cx, true);
         }
 
-        fn click(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) {
+        pub fn click(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) {
             cx.update_window(self.window, |_, window, cx| {
                 window.render_frame(cx);
                 window.click(id, cx);
@@ -1157,7 +1279,7 @@ pub mod tests {
             advance(cx, 300);
         }
 
-        fn finds(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) -> bool {
+        pub fn finds(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) -> bool {
             cx.update_window(self.window, |_, window, cx| {
                 window.render_frame(cx);
                 window.try_find(id).is_some()
@@ -1166,7 +1288,7 @@ pub mod tests {
         }
 
         /// A new item on the Sound Fx page that is not saved.
-        fn leave_unsaved(&self, cx: &mut TestAppContext) {
+        pub fn leave_unsaved(&self, cx: &mut TestAppContext) {
             self.click(cx, "Sound Fx");
             self.act(cx, |shell, window, cx| shell.fx_page.update(cx, |page, cx| page.start_new(window, cx)));
             advance(cx, 100);
@@ -1307,7 +1429,7 @@ pub mod tests {
         app.click(cx, "Settings");
         assert_eq!(cx.windows().len(), 2);
         assert!(app.unsaved(cx) && app.act(cx, |shell, _, _| shell.shown == Page::SoundFx), "the page has changed");
-        let (window, view) = app.shell.read_with(cx, |shell, _| shell.settings_window.clone()).unwrap();
+        let (window, view) = app.shell.read_with(cx, |shell, _| shell.settings_window.clone()).unwrap().unwrap();
         assert_eq!(cx.update(|cx| cx.active_window()), Some(window));
 
         // The menu of the icon changes the same setting.
@@ -1452,6 +1574,210 @@ pub mod tests {
         assert!(!app.tray.take().contains(&"show".into()));
     }
 
+    impl WithTray {
+        fn event(&self, cx: &mut TestAppContext, event: keys::Event) {
+            self.act(cx, |shell, window, cx| shell.key_event(event, window, cx));
+        }
+
+        pub fn press(&self, cx: &mut TestAppContext, name: &str) {
+            self.event(cx, keys::Event::Down(key(name)));
+        }
+
+        pub fn release(&self, cx: &mut TestAppContext, name: &str) {
+            self.event(cx, keys::Event::Up(key(name)));
+        }
+
+        pub fn choose(&self, cx: &mut TestAppContext, names: &[&str]) {
+            self.event(cx, keys::Event::Chosen(names.iter().map(|name| key(name)).collect()));
+        }
+
+        fn set_hotkeys(&self, cx: &mut TestAppContext, hotkeys: &[Hotkey]) {
+            self.act(cx, |shell, _, cx| {
+                shell.settings.update(cx, |settings, _| settings.change(|s| s.hotkeys = hotkeys.into())).unwrap()
+            });
+            advance(cx, 60);
+        }
+    }
+
+    const MIC: Target = Target::Line(Line::Strip(0));
+    const STREAM: Target = Target::Line(Line::Bus(6));
+    const IN_B1: Target = Target::Cell(0, 5);
+
+    #[gpui_kit::test]
+    fn a_key_mutes_like_a_click(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "key-toggle", false, |s| {
+            s.hotkeys = vec![hotkey(Action::ToggleMute, ["Ctrl", "F13"], &[MIC, STREAM, IN_B1])];
+        });
+        assert_eq!(app.keys.take(), ["watch [Ctrl, F13]"]);
+        app.fake.put("Strip[0].B1", 1.);
+        advance(cx, 40);
+        for hidden in [false, true] {
+            if hidden {
+                assert!(!app.close(cx));
+            }
+            app.press(cx, "Ctrl");
+            assert_eq!(app.fake.take_writes(), [""; 0]);
+            app.press(cx, "F13");
+            assert_eq!(app.fake.take_writes(), ["Bus[6].Mute=1", "Strip[0].B1=0", "Strip[0].Mute=1"]);
+            let cell = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| shell.mixer.read(cx).cell(0, 5);
+            assert_eq!(app.act(cx, cell), Cell::Muted, "an empty cell would hide it");
+            app.release(cx, "F13");
+            assert_eq!(app.fake.take_writes(), [""; 0]);
+            app.press(cx, "F13");
+            assert_eq!(app.fake.take_writes(), ["Bus[6].Mute=0", "Strip[0].B1=1", "Strip[0].Mute=0"]);
+            app.release(cx, "F13");
+            app.release(cx, "Ctrl");
+        }
+        // Without Voicemeeter nothing happens, also not later.
+        app.fake.state().online = false;
+        advance(cx, 40);
+        app.press(cx, "Ctrl");
+        app.press(cx, "F13");
+        app.release(cx, "F13");
+        app.fake.state().online = true;
+        advance(cx, 200);
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn only_keys_of_hotkeys_are_watched(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "key-watch", false, |_| ());
+        advance(cx, 1000);
+        assert_eq!(app.keys.take(), [""; 0]);
+        app.set_hotkeys(cx, &[hotkey(Action::ToggleMute, ["F13"], &[])]);
+        assert_eq!(app.keys.take(), [""; 0], "it cannot act yet");
+        app.set_hotkeys(cx, &[hotkey(Action::ToggleMute, ["F13"], &[MIC]), hotkey(Action::OpenMixer, ["F14"], &[])]);
+        assert_eq!(app.keys.take(), ["watch [F13, F14]"]);
+        app.set_hotkeys(cx, &[]);
+        assert_eq!(app.keys.take(), ["watch []"]);
+    }
+
+    #[gpui_kit::test]
+    fn push_to_talk_is_muted_from_the_start(cx: &mut TestAppContext) {
+        let talk = hotkey(Action::PushToTalk, ["F13"], &[MIC]);
+        let app = WithTray::new(cx, "key-talk", false, |s| s.hotkeys = vec![talk.clone()]);
+        assert_eq!(app.fake.take_writes(), ["Strip[0].Mute=1"]);
+        // As fast as possible, before Voicemeeter has confirmed anything.
+        for _ in 0..100 {
+            app.shell
+                .update(cx, |shell, cx| {
+                    for down in [true, false] {
+                        let key = key("F13");
+                        let mixer = shell.mixer.read(cx);
+                        let commands = if down {
+                            shell.hotkeys.press(key, |target| is_muted(target, mixer))
+                        } else {
+                            shell.hotkeys.release(key, false)
+                        };
+                        shell.mute(commands, cx);
+                        if down {
+                            shell.step(cx);
+                        }
+                    }
+                })
+                .unwrap();
+            app.fake.tick(20);
+            advance(cx, 20);
+        }
+        app.fake.tick(20);
+        advance(cx, 100);
+        let writes = app.fake.take_writes();
+        assert_eq!(writes, ["Strip[0].Mute=0", "Strip[0].Mute=1"].repeat(100));
+        // The user opens it by hand, and Voicemeeter goes and comes back.
+        app.fake.put("Strip[0].Mute", 0.);
+        advance(cx, 1000);
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+        app.fake.state().online = false;
+        advance(cx, 40);
+        app.fake.state().online = true;
+        advance(cx, 40);
+        assert_eq!(app.fake.take_writes(), ["Strip[0].Mute=1"]);
+        app.fake.tick(20);
+        // From the moment it is complete.
+        app.set_hotkeys(cx, &[talk.clone(), hotkey(Action::PushToTalk, [], &[IN_B1, STREAM])]);
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+        app.set_hotkeys(cx, &[talk, hotkey(Action::PushToTalk, ["F14"], &[IN_B1, STREAM])]);
+        assert_eq!(app.fake.take_writes(), ["Bus[6].Mute=1"], "the cell is off already");
+    }
+
+    #[gpui_kit::test]
+    fn nothing_stays_open_when_the_hotkey_ends(cx: &mut TestAppContext) {
+        let talk = || hotkey(Action::PushToTalk, ["F13"], &[MIC]);
+        type End = fn(&WithTray, &mut TestAppContext);
+        let ends: [(&str, End); 6] = [
+            ("closed", |app, cx| {
+                assert!(app.close(cx));
+                app.act(cx, |_, window, _| window.remove_window());
+            }),
+            ("exit", |app, cx| app.act(cx, |shell, window, cx| shell.exit(window, cx))),
+            ("started again", |_, cx| cx.update(|cx| cx.shutdown())),
+            ("deleted", |app, cx| app.set_hotkeys(cx, &[])),
+            ("changed", |app, cx| app.set_hotkeys(cx, &[hotkey(Action::PushToTalk, ["F14"], &[MIC])])),
+            ("guessed", |app, cx| app.event(cx, keys::Event::Guess(key("F13")))),
+        ];
+        for (name, end) in ends {
+            let app = WithTray::new(cx, "key-end", false, |s| {
+                s.hotkeys = vec![talk()];
+                s.keep_in_tray = false;
+            });
+            app.press(cx, "F13");
+            app.fake.tick(20);
+            advance(cx, 40);
+            assert_eq!(app.fake.take_writes(), ["Strip[0].Mute=1", "Strip[0].Mute=0"]);
+            end(&app, cx);
+            assert_eq!(app.fake.take_writes(), ["Strip[0].Mute=1"], "{name}");
+        }
+        // Hiding is not the end.
+        let app = WithTray::new(cx, "key-hide", false, |s| s.hotkeys = vec![talk()]);
+        app.press(cx, "F13");
+        app.fake.tick(20);
+        advance(cx, 40);
+        app.fake.take_writes();
+        assert!(!app.close(cx));
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn a_key_opens_a_page(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "key-page", false, |s| {
+            s.tray_notice_shown = true;
+            s.hotkeys = vec![hotkey(Action::OpenMixer, ["F13"], &[]), hotkey(Action::OpenAudioFlow, ["F14"], &[])];
+        });
+        let shown = |cx: &mut TestAppContext| app.act(cx, |shell, _, _| shell.shown);
+        app.fake.state().online = false;
+        advance(cx, 40);
+        for hidden in [false, true] {
+            for (name, page) in [("F14", Page::AudioFlow), ("F13", Page::Mixer), ("F13", Page::Mixer)] {
+                if hidden {
+                    assert!(!app.close(cx));
+                } else {
+                    app.see(cx, false);
+                }
+                app.tray.take();
+                app.press(cx, name);
+                app.release(cx, name);
+                assert_eq!((app.tray.take(), shown(cx)), (vec!["show".to_owned()], page));
+                app.see(cx, true);
+            }
+        }
+        // Unsaved changes on the Sound Fx page are asked about, where the user can see it.
+        app.leave_unsaved(cx);
+        assert!(!app.close(cx));
+        app.tray.take();
+        app.press(cx, "F14");
+        assert_eq!((app.tray.take(), shown(cx)), (vec!["show".to_owned()], Page::SoundFx));
+        app.see(cx, true);
+        app.click(cx, "discard-changes");
+        assert_eq!(shown(cx), Page::AudioFlow);
+        // Without an icon in the tray.
+        app.act(cx, |shell, _, _| shell.tray = None);
+        VisualTestContext::from_window(app.window, cx).deactivate_window();
+        app.press(cx, "F13");
+        assert_eq!(shown(cx), Page::Mixer);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(app.window));
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+    }
+
     #[gpui_kit::test]
     fn the_icon_shows_the_connection(cx: &mut TestAppContext) {
         let app = WithTray::new(cx, "look", false, |s| s.tray_notice_shown = true);
@@ -1581,8 +1907,8 @@ pub mod tests {
                     let mut shell = Shell::new(Ok(fake), Some(devices), Some(programs), settings, window, cx);
                     shell.mixer.update(cx, |mixer, _| {
                         mixer.step(Instant::now());
-                        mixer.set_cell(6, 0, crate::mixer::Cell::Muted);
-                        mixer.set_cell(0, 6, crate::mixer::Cell::Muted);
+                        mixer.set_cell(6, 0, Cell::Muted);
+                        mixer.set_cell(0, 6, Cell::Muted);
                     });
                     if std::env::var_os("PREVIEW_SOURCES").is_some() {
                         let on_flow = std::env::var_os("PREVIEW_FLOW").is_some();
@@ -1601,6 +1927,13 @@ pub mod tests {
                     // The number of a kind: its list with 100 items, the first one opened. A higher one stays on the page.
                     if let Some(kind) = std::env::var("PREVIEW_FX").ok().and_then(|kind| kind.parse::<usize>().ok()) {
                         shell.preview_effects(kind, window, cx);
+                    }
+                    if std::env::var_os("PREVIEW_HOTKEYS").is_some() {
+                        shell
+                            .settings
+                            .update(cx, |settings, _| settings.hotkeys = crate::hotkeys_page::tests::examples());
+                        shell.go(Page::Hotkeys, cx);
+                        shell.hotkeys_page.update(cx, |page, cx| page.preview(cx));
                     }
                     if std::env::var_os("PREVIEW_EFFECTS").is_some() {
                         shell.page.update(cx, |page, cx| page.open_effects(crate::mixer::Line::Strip(0), cx));

@@ -29,6 +29,8 @@ windows = { version = "0.101", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
@@ -41,6 +43,7 @@ embed-resource = "3"
 
 [dev-dependencies]
 gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+windows = { version = "0.101", features = ["Win32_System_WindowsProgramming"] }
 
 # The published package with one change: it can also draw without the graphics card.
 [patch.crates-io]

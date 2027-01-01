@@ -2,7 +2,7 @@
 
 What comes after the work in progress, in order. Each item gets its own specification before it is built.
 
-**Now**: hotkeys (item 3) are next. The settings window ([spec 005](../specs/005-settings-window/spec.md)), the system tray
+**Now**: hotkeys (item 3, [spec 006](../specs/006-hotkeys-page/spec.md)) are built, except over programs that run as administrator; the check with real keys is open. The settings window ([spec 005](../specs/005-settings-window/spec.md)), the system tray
 ([spec 004](../specs/004-system-tray/spec.md)) and the Sound Fx page ([spec 003](../specs/003-sound-fx-page/spec.md)) are built; some of their
 manual checks are open.
 
