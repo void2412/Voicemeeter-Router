@@ -11,14 +11,13 @@ use crate::mixer::Mixer;
 use crate::properties;
 use crate::settings::Settings;
 use crate::sources::Sources;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, FocusHandle, KeyDownEvent, Role, WeakEntity, Window, WindowBounds, WindowOptions, div, px,
@@ -265,7 +264,9 @@ impl MicWindow {
         let (i, present) = (muted as usize, mic.look(muted));
         let state = if muted { State::Muted } else { State::Live };
         let button = |id: &'static str, n: usize, text: &str, chosen: bool| {
-            let button = Button::new((id, n)).small().selected(chosen).toggled(chosen);
+            let button = Button::new((id, n)).small().toggled(chosen);
+            // As in the grid.
+            let button = if chosen { button.primary().icon(IconName::Check) } else { button };
             button.accessibility_label(format!("{title}: {text}"))
         };
         let colours = Look::COLOURS.into_iter().enumerate().map(|(n, (look, name))| {
