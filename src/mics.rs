@@ -6,6 +6,8 @@ use crate::mixer::{Connection, Mixer};
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
@@ -168,8 +170,19 @@ pub fn change(settings: &mut Settings, number: u16, change: impl FnOnce(&mut Mic
 
 /// Writes a new file into the folder mic-trays, such as `sound-1.wav` with the kind "sound" and the ending "wav". Returns
 /// its name. No file there is ever overwritten or deleted.
-pub fn keep(_folder: &Path, _kind: &str, _ending: &str, _content: &[u8]) -> Result<String, String> {
-    Err("not written yet".into())
+pub fn keep(folder: &Path, kind: &str, ending: &str, content: &[u8]) -> Result<String, String> {
+    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    for number in 1.. {
+        let name = format!("{kind}-{number}.{ending}");
+        let path = folder.join(&name);
+        match fs::File::create_new(&path) {
+            Ok(mut file) => return file.write_all(content).map(|()| name).map_err(|e| e.to_string()),
+            // Something has the name. For a folder Windows only says that access is denied.
+            Err(_) if path.symlink_metadata().is_ok() => (),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    unreachable!("the numbers do not end")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,12 +405,13 @@ impl Tray {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::mixer::{Cell, Connection, Line};
     use crate::remote::fake::Fake;
     use State::*;
-    use std::sync::Arc;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
     const MIC: Target = Target::Line(Line::Strip(0));
@@ -954,5 +968,152 @@ mod tests {
             assert_eq!(heard(&mut rig), expected, "change {changes}");
             changes += (before != after) as usize;
         }
+    }
+
+    /// A folder mic-trays, not made yet, beside a settings file. Both are taken away at the end of the test.
+    pub struct Folder(PathBuf);
+
+    impl Folder {
+        pub fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("vmr-mics-{name}-{}", std::process::id()));
+            _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir(&folder).unwrap();
+            Self(folder)
+        }
+
+        pub fn beside(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+
+        pub fn mic_trays(&self) -> PathBuf {
+            self.beside("mic-trays")
+        }
+
+        /// All that is in mic-trays. A folder has no content.
+        pub fn files(&self) -> BTreeMap<String, Option<Vec<u8>>> {
+            let Ok(files) = std::fs::read_dir(self.mic_trays()) else { return BTreeMap::new() };
+            let files = files.map(|file| file.unwrap());
+            files.map(|file| (file.file_name().into_string().unwrap(), std::fs::read(file.path()).ok())).collect()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_chosen_file_gets_a_name_that_no_file_has() {
+        let folder = Folder::new("names");
+        let keep = |kind: &str, ending: &str, content: &[u8]| keep(&folder.mic_trays(), kind, ending, content);
+        // Each kind has its own numbers. The same content again is a file of its own.
+        assert_eq!(keep("sound", "wav", b"one"), Ok("sound-1.wav".into()), "the folder is made with the first file");
+        assert_eq!(keep("sound", "wav", b"one"), Ok("sound-2.wav".into()));
+        assert_eq!(keep("picture", "png", b"two\r\n\0\xff"), Ok("picture-1.png".into()));
+        // What the user has put there, in any case of letters, and with a folder and an empty file among it.
+        let put = |name: &str, content: &[u8]| std::fs::write(folder.mic_trays().join(name), content).unwrap();
+        put("SOUND-3.WAV", b"of the user");
+        std::fs::create_dir(folder.mic_trays().join("sound-4.wav")).unwrap();
+        put("sound-4.wav/inside.txt", b"also");
+        put("Sound-5.wav", b"");
+        put("sound-7.wav", b"later");
+        put("Picture-2.PNG", b"painted");
+        put("sound-6.tmp", b"no sound");
+        let mut expected = folder.files();
+        assert_eq!(expected.len(), 9);
+        for (kind, ending, name) in
+            [("sound", "wav", "sound-6.wav"), ("sound", "wav", "sound-8.wav"), ("picture", "png", "picture-3.png")]
+        {
+            assert_eq!(keep(kind, ending, name.as_bytes()), Ok(name.into()));
+            assert!(is_file(name, &format!(".{ending}")), "the settings take it");
+            expected.insert(name.into(), Some(name.into()));
+            assert_eq!(folder.files(), expected, "after {name}");
+        }
+        assert_eq!(std::fs::read(folder.mic_trays().join("sound-4.wav/inside.txt")).unwrap(), b"also");
+    }
+
+    #[test]
+    fn files_that_are_chosen_at_the_same_time_get_different_names() {
+        const THREADS: usize = 8;
+        const EACH: usize = 25;
+        let (folder, together) = (Folder::new("together"), Barrier::new(THREADS));
+        let choose = |thread: usize| {
+            let one = |i: usize| {
+                together.wait();
+                let content = format!("{thread}, {i}").repeat(100).into_bytes();
+                // No panic here: the other threads would wait for ever.
+                (keep(&folder.mic_trays(), "sound", "wav", &content), content)
+            };
+            (0..EACH).map(one).collect::<Vec<_>>()
+        };
+        let kept: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS).map(|thread| scope.spawn(move || choose(thread))).collect();
+            threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+        });
+        let kept: BTreeMap<_, _> = kept.into_iter().map(|(name, content)| (name.unwrap(), Some(content))).collect();
+        assert_eq!(kept.len(), THREADS * EACH);
+        assert!(kept == folder.files(), "each has its own content");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_is_told() {
+        let folder = Folder::new("no-folder");
+        let file = folder.mic_trays();
+        std::fs::write(&file, b"of the user").unwrap();
+        // The last one stands for a folder in which Windows refuses every new file.
+        for (blocked, kind) in [(file.clone(), "sound"), (file.join("below"), "sound"), (folder.beside(""), "sound?")] {
+            // On a thread, because trying all numbers would never end.
+            let (sender, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(keep(&blocked, kind, "wav", b"one")));
+            let reason = answer.recv_timeout(Duration::from_secs(10)).expect("it ends").unwrap_err();
+            assert!(reason.contains("os error"), "the reason of Windows: {reason}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"of the user");
+    }
+
+    #[test]
+    fn no_chosen_file_is_ever_taken_away() {
+        let folder = Folder::new("kept");
+        let path = folder.beside("settings.toml");
+        let mut settings = Settings::load(&path).unwrap();
+        settings.change(|settings| _ = (settings.add_mic(), settings.add_mic())).unwrap();
+        let other = settings.mics[&2].clone();
+        let mut expected = BTreeMap::new();
+        // As it will be done: first the copy, then the settings.
+        let mut choose = |settings: &mut Settings, number: u16, name: &str| {
+            assert_eq!(keep(&folder.mic_trays(), "sound", "wav", name.as_bytes()), Ok(name.into()));
+            expected.insert(name.to_owned(), Some(name.into()));
+            let saved = change(settings, number, |mic| mic.muted_sound = Some(name.into()));
+            assert_eq!(folder.files(), expected, "after {name}");
+            saved
+        };
+        let sound = |settings: &Settings| settings.mics[&1].muted_sound.clone();
+        choose(&mut settings, 1, "sound-1.wav").unwrap();
+        choose(&mut settings, 1, "sound-2.wav").unwrap();
+        assert_eq!(sound(&settings).as_deref(), Some("sound-2.wav"));
+        assert_eq!(Settings::load(&path).unwrap().mics, settings.mics);
+
+        // It cannot be saved: a folder has the name of the file.
+        let (before, text) = (settings.mics.clone(), std::fs::read(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(choose(&mut settings, 1, "sound-3.wav").is_err());
+        assert_eq!(settings.mics, before);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        choose(&mut settings, 1, "sound-4.wav").unwrap();
+
+        // Back to the built-in one, and then its mic tray is deleted while a dialog is open.
+        change(&mut settings, 1, |mic| mic.muted_sound = None).unwrap();
+        settings.change(|settings| _ = settings.mics.remove(&1)).unwrap();
+        let text = std::fs::read(&path).unwrap();
+        choose(&mut settings, 1, "sound-5.wav").unwrap();
+        assert_eq!(settings.mics, BTreeMap::from([(2, other.clone())]), "it goes to no other one");
+        assert_eq!(std::fs::read(&path).unwrap(), text);
+        // Nor to the next one.
+        settings.change(|settings| assert_eq!(settings.add_mic(), Some(3))).unwrap();
+        choose(&mut settings, 1, "sound-6.wav").unwrap();
+        assert_eq!(settings.mics, BTreeMap::from([(2, other), (3, Mic::default())]));
     }
 }

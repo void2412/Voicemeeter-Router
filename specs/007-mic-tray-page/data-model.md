@@ -78,7 +78,7 @@ For each complete mic tray with sounds on, `Shell` looks at every step:
   heard.
 - Sounds switched on later do not play for what was before.
 - Mic trays that change in the same step, with the same sound and the same output: once. In different steps each is heard.
-- A sound ends the one before of the same mic tray.
+- A sound ends the one before of the same mic tray, also if another mic tray shared it.
 
 ## Where an overlay may be
 

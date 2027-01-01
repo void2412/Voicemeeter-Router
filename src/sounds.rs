@@ -2,7 +2,7 @@
 //! Measured in research.md of spec 007, 4.
 
 use crate::app::TITLE;
-use crate::mics::Sound;
+use crate::mics::{self, Sound};
 use std::cell::OnceCell;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -49,8 +49,10 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// Copies a file that the user has chosen into the folder mic-trays, if it can be played. Returns its name there.
-pub fn copy(_from: &Path, _folder: &Path) -> Result<String, String> {
-    Err("not written yet".into())
+pub fn copy(from: &Path, folder: &Path) -> Result<String, String> {
+    let bytes = read(from)?;
+    Wav::parse(&bytes)?;
+    mics::keep(folder, "sound", "wav", &bytes)
 }
 
 impl Wav {
@@ -301,6 +303,7 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mics::tests::Folder;
 
     fn part(name: &[u8; 4], content: &[u8]) -> Vec<u8> {
         let mut part = [name.as_slice(), &(content.len() as u32).to_le_bytes(), content].concat();
@@ -397,6 +400,51 @@ mod tests {
                 assert!(Wav::parse(&bytes).is_err(), "{size} at {at}");
             }
         }
+    }
+
+    #[test]
+    fn a_chosen_sound_is_copied_as_it_is() {
+        let folder = Folder::new("sounds-copied");
+        // With other parts, which are not needed to play it, and an ending in capitals.
+        let parts = [part(b"LIST", b"abc"), part(b"fmt ", &format(PCM, 1, 8000, 8)), part(b"data", &[1, 2, 3])];
+        let sound = [riff(&parts), b"more".into()].concat();
+        let (from, trays) = (folder.beside("Beep & more.WAV"), folder.mic_trays());
+        std::fs::write(&from, &sound).unwrap();
+        assert_eq!(copy(&from, &trays), Ok("sound-1.wav".into()));
+        assert_eq!(std::fs::read(&from).unwrap(), sound, "the user's own stays");
+        // The original is not needed any more, and a copy can be chosen too.
+        std::fs::remove_file(&from).unwrap();
+        assert_eq!(copy(&trays.join("sound-1.wav"), &trays), Ok("sound-2.wav".into()));
+        let files = [1, 2].map(|number| (format!("sound-{number}.wav"), Some(sound.clone())));
+        assert_eq!(folder.files(), files.into());
+    }
+
+    #[test]
+    fn what_cannot_be_played_is_not_copied() {
+        let folder = Folder::new("sounds-refused");
+        let (from, trays) = (folder.beside("chosen.wav"), folder.mic_trays());
+        let sound = file(&format(PCM, 2, 44100, 16), 100);
+        for (what, bytes, reason) in [
+            ("text", b"Some text that is no sound at all".as_slice(), "it is not a WAV file"),
+            ("nothing", b"", "it is not a WAV file"),
+            ("cut off", &sound[..300], "it is damaged"),
+            ("too long", &file(&format(PCM, 1, 8000, 8), 480_001), "it is longer than 60 seconds"),
+        ] {
+            std::fs::write(&from, bytes).unwrap();
+            assert_eq!(copy(&from, &trays), Err(reason.into()), "{what}");
+        }
+        for (what, from) in [("missing", folder.beside("gone.wav")), ("a folder", folder.beside(""))] {
+            let reason = copy(&from, &trays).unwrap_err();
+            assert!(reason.contains("os error"), "{what}: {reason}");
+        }
+        assert_eq!(folder.files(), [].into());
+        // A good one, but no folder for it.
+        std::fs::write(&from, &sound).unwrap();
+        _ = std::fs::remove_dir(&trays);
+        std::fs::write(&trays, b"of the user").unwrap();
+        let reason = copy(&from, &trays).unwrap_err();
+        assert!(reason.contains("os error"), "{reason}");
+        assert_eq!(std::fs::read(&trays).unwrap(), b"of the user");
     }
 
     #[test]

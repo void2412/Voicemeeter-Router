@@ -294,7 +294,8 @@ impl<D: Desk> Rules<D> {
                 self.update(overlay.clone(), &screens);
             }
         }
-        for overlay in self.shared.brought.lock().unwrap().split_off(0) {
+        let brought = std::mem::take(&mut *self.shared.brought.lock().unwrap());
+        for overlay in brought {
             let place = screens.near(self.desk.mouse(), self.size(&overlay), self.scale);
             self.send(Placed { number: overlay.number, size: overlay.size, place });
         }
@@ -376,6 +377,9 @@ impl<D: Desk> Rules<D> {
 
     /// Another screen, or another size of one.
     fn screens_changed(&self) {
+        // A drag ends here, and nothing of it was saved.
+        self.shown.borrow_mut().values_mut().for_each(|shown| shown.drag = None);
+        self.refresh();
         let screens = self.desk.screens();
         let mut all: Vec<_> = self.shown.borrow().values().map(|shown| shown.overlay.clone()).collect();
         all.sort_by_key(|overlay| overlay.place.is_none());
@@ -384,7 +388,7 @@ impl<D: Desk> Rules<D> {
         for overlay in all {
             let size = self.size(&overlay);
             let place = self.home(&overlay, size, &screens);
-            self.set(overlay.number, |shown| (shown.area, shown.drag) = (Area::new(place, size), None));
+            self.set(overlay.number, |shown| shown.area = Area::new(place, size));
             self.draw(overlay.number);
         }
         self.set_timers(&screens);
@@ -444,6 +448,9 @@ impl<D: Desk> Rules<D> {
         self.desk.raise(number);
         if drag.moved {
             self.send(Placed { number, size: overlay.size, place: (area.left, area.top) });
+        } else {
+            // The settings may have changed while the button was down.
+            self.refresh();
         }
     }
 
@@ -898,22 +905,34 @@ mod tests {
         calls: RefCell<Vec<String>>,
         taskbar_above: Cell<bool>,
         timers: Cell<[bool; 2]>,
+        shared: Arc<Shared>,
+        /// The calls during which the application would have to wait.
+        locked: RefCell<Vec<&'static str>>,
     }
 
     impl FakeDesk {
         fn note(&self, call: &str, number: u16) {
             self.calls.borrow_mut().push(format!("{call} {number}"));
         }
+
+        fn look(&self, call: &'static str) {
+            if self.shared.overlays.try_lock().is_err() || self.shared.brought.try_lock().is_err() {
+                self.locked.borrow_mut().push(call);
+            }
+        }
     }
 
     impl Desk for Rc<FakeDesk> {
         fn screens(&self) -> Screens {
+            self.look("screens");
             Screens(self.screens.borrow().clone())
         }
         fn mouse(&self) -> Place {
+            self.look("mouse");
             self.mouse.get()
         }
         fn show(&self, number: u16, place: Place, picture: &Pixmap) -> bool {
+            self.look("show");
             self.note("show", number);
             if !self.refuses.get() {
                 self.seen.borrow_mut().insert(number, (place, (picture.width(), picture.height())));
@@ -921,24 +940,31 @@ mod tests {
             !self.refuses.get()
         }
         fn move_to(&self, number: u16, place: Place) {
+            self.look("move_to");
             self.seen.borrow_mut().get_mut(&number).unwrap().0 = place;
         }
         fn raise(&self, number: u16) {
+            self.look("raise");
             self.note("raise", number);
         }
         fn hide(&self, number: u16) {
+            self.look("hide");
             self.seen.borrow_mut().remove(&number);
         }
         fn remove(&self, number: u16) {
+            self.look("remove");
             self.seen.borrow_mut().remove(&number);
         }
         fn is_taskbar(&self, _: Place) -> bool {
+            self.look("is_taskbar");
             self.taskbar_above.get()
         }
         fn set_retry(&self, on: bool) {
+            self.look("set_retry");
             self.timers.set([on, self.timers.get()[1]]);
         }
         fn set_watch(&self, on: bool) {
+            self.look("set_watch");
             self.timers.set([self.timers.get()[0], on]);
         }
     }
@@ -956,7 +982,8 @@ mod tests {
 
     impl Rig {
         fn new(overlays: &[Overlay]) -> Self {
-            let (desk, shared, (sender, events)) = (Rc::<FakeDesk>::default(), Arc::<Shared>::default(), channel());
+            let (desk, (sender, events)) = (Rc::<FakeDesk>::default(), channel());
+            let shared = desk.shared.clone();
             *desk.screens.borrow_mut() = vec![screen(0, 0, 1920, 1080)];
             let rig = Self { rules: Rules::new(desk.clone(), 1., shared.clone(), sender), desk, shared, events };
             rig.show(overlays);
@@ -1109,5 +1136,51 @@ mod tests {
         assert_eq!(rig.desk.calls.take(), ["raise 1"]);
         rig.show(&[Overlay { place: Some((100, 500)), ..overlay(1, Live) }, overlay(2, Live)]);
         assert_eq!(rig.desk.timers.get(), [false; 2]);
+    }
+
+    #[test]
+    fn the_application_never_waits_for_windows() {
+        let rig = Rig::new(&[Overlay { place: Some((100, 1000)), ..overlay(1, Live) }, overlay(2, Live)]);
+        rig.drag(1, (110, 1010), &[(50, 0)]);
+        rig.rules.release(1);
+        rig.rules.watch();
+        rig.rules.screens_changed();
+        rig.desk.refuses.set(true);
+        rig.show(&[overlay(1, Muted)]);
+        rig.rules.retry();
+        rig.shared.brought.lock().unwrap().push(overlay(1, Muted));
+        rig.rules.refresh();
+        // `show` and `bring` of the application need these locks.
+        assert_eq!(rig.desk.locked.take(), [""; 0]);
+    }
+
+    #[test]
+    fn a_drag_that_saves_nothing_leaves_it_where_the_settings_say() {
+        let saved = Overlay { place: Some((500, 300)), ..overlay(1, Live) };
+        let (inside, corner) = ((510, 310), (500 + 154 - 5, 300 + 44 - 5));
+        let size = |percent: u16| mic_art::overlay_size(None, percent as f32 / 100.).unwrap();
+        // It is there, or the settings get to know where it is.
+        let check = |rig: &Rig, what: &str| {
+            let settings = Placed { number: 1, size: 100, place: (500, 300) };
+            let last = rig.placed().pop().unwrap_or(settings);
+            assert_eq!(rig.seen(1), Some((last.place, size(last.size))), "{what}");
+        };
+        for (what, from) in [("moved", inside), ("another size", corner)] {
+            let rig = Rig::new(std::slice::from_ref(&saved));
+            rig.drag(1, from, &[(99, 0)]);
+            // Another screen, or only the room beside the taskbar.
+            rig.rules.screens_changed();
+            rig.rules.release(1);
+            check(&rig, what);
+        }
+        // The first drag could not be saved, which is told while the user has pressed the button again.
+        let rig = Rig::new(std::slice::from_ref(&saved));
+        rig.drag(1, inside, &[(99, 0)]);
+        rig.rules.release(1);
+        assert_eq!(rig.placed().len(), 1);
+        rig.drag(1, (609, 310), &[]);
+        rig.show(std::slice::from_ref(&saved));
+        rig.rules.release(1);
+        check(&rig, "pressed again");
     }
 }
