@@ -1,6 +1,7 @@
 //! What plays into each strip: its input device and the programs, with the volume Windows has for them.
 
 use crate::device_names::place;
+use crate::mics::Device;
 use crate::mixer::{Line, Mixer};
 use crate::programs::{Change, Endpoint, Item, Listing, Programs, SYSTEM_SOUNDS, Volume};
 use crate::remote::{Kind, Output};
@@ -483,6 +484,15 @@ impl Sources {
     pub fn program_on(&self, program: &str, strip: usize) -> Option<(Item, Volume)> {
         let item = Item::Program { program: program.into(), device: self.devices.get(&strip)?.clone() };
         self.volume(&item).map(|volume| (item, volume))
+    }
+
+    /// The playback devices that are connected.
+    pub fn outputs(&self) -> Vec<Device> {
+        let devices = self.listing.outputs.iter();
+        let mut devices: Vec<_> =
+            devices.map(|device| Device { id: device.id.clone(), name: device.name.clone() }).collect();
+        devices.sort_by_cached_key(|device| device.name.to_lowercase());
+        devices
     }
 
     /// The microphone or playback device with this id.

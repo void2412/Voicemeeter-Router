@@ -201,6 +201,11 @@ impl State {
         self.talk_targets().into_iter().map(|target| Command::Mute(target, true)).collect()
     }
 
+    /// The user has decided about these, so "Push to mute" does not open them on release.
+    pub fn forget(&mut self, targets: &[Target]) {
+        self.silenced.retain(|target| !targets.contains(target));
+    }
+
     /// While the user chooses keys, no hotkey acts.
     pub fn choose(&mut self, on: bool) -> Vec<Command> {
         self.choosing = on;
@@ -276,7 +281,7 @@ impl State {
                 if !mute && keys.iter().any(|key| self.guessed.contains(key)) {
                     return;
                 }
-                self.silenced.retain(|target| !apply_to.contains(target));
+                self.forget(&apply_to);
                 commands.extend(apply_to.into_iter().map(|target| Command::Mute(target, mute)));
             }
             Action::PushToMute => {

@@ -140,9 +140,10 @@ The user ticks "Start with Windows" in the tray menu. From then on the applicati
 
 **The icon**
 
-- **FR-001**: While the application runs, it MUST have exactly one icon in the tray. The icon MUST disappear when the
+- **FR-001**: While the application runs, it MUST have exactly one icon of its own in the tray, beside one for each mic tray in use
+  ([spec 007](../007-mic-tray-page/spec.md)). The icon MUST disappear when the
   application ends normally, and MUST come back by itself when the Windows taskbar restarts.
-- **FR-002**: The icon MUST have a different look while Voicemeeter is not connected. Both looks MUST be recognisable on a
+- **FR-002**: This icon MUST have a different look while Voicemeeter is not connected. Both looks MUST be recognisable on a
   light and on a dark taskbar and differ in shape, not only in colour.
 - **FR-003**: Pointing at the icon MUST show the application's name and, while not connected, why: Voicemeeter is not running, or it cannot be
   connected to.
@@ -197,4 +198,4 @@ The user ticks "Start with Windows" in the tray menu. From then on the applicati
   [proposal](./tray-icon-proposal.png). The user got it on 2026-12-31 and has not objected. Another picture only replaces two files.
 - "Start with Windows" is for the signed-in user only and needs no administrator rights. Windows itself keeps that setting,
   so it is not a hidden setting of the application (constitution, Principle IV).
-- MicTray keeps running beside the application, with its own icon, until its feature replaces it.
+- MicTray, the user's own program, has been replaced by [spec 007](../007-mic-tray-page/spec.md) and no longer runs beside the application.

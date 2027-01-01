@@ -18,32 +18,32 @@ Use the installed Ponytail skill in full mode for coding tasks in this project u
 
 ## Roles
 
-If you are Claude Code, follow "Claude". If you are Codex, follow "Codex".
+Claude does both, in two separate sessions: the builder, and a reviewer that starts without the builder's conversation. You are the reviewer only if your task says so; otherwise you are the
+builder.
 
-**Claude: builds**
+**Builder**
 - Writes the spec, plan, tasks, code and the tests that go with the code.
-- Fixes what Codex reports. Never weakens or deletes a Codex test just to make it pass; if they disagree, the user decides.
+- Fixes what the reviewer reports. Never weakens or deletes a reviewer's test just to make it pass; if they disagree, the user decides.
 - Is the only one that runs the app or tests against Voicemeeter, and asks the user first.
 
-**Codex: reviews**
+**Reviewer**
 - Runs speckit-analyze after the tasks are written, and reviews the finished branch.
 - Reads the spec before the code. Writes a failing test for each real gap.
 - Writes the test cases before the code for anything that can open or mute the microphone, runs with administrator rights, or could damage the settings file.
 - Does not change app code in a review. Never starts, closes or restarts the app, and never runs the preview or `live_*` tests.
-- May build small separate jobs in its own worktree when the user asks.
 
 **Both**
-- Only one agent changes files in a folder at a time. Commit before handing over, once the user has agreed to the commit.
+- Only one session changes files in a folder at a time. Commit before handing over, once the user has agreed to the commit.
 - A direct request from the user counts more than these roles.
 
 ## Feature loop
 
-When the user asks Claude to "run the loop" for a feature whose spec is ready, Claude coordinates and starts Codex through Orca (`orca skills get orchestration`) in the same worktree:
+When the user asks to "run the loop" for a feature whose spec is ready, the builder coordinates and starts the reviewer as a Claude worker through Orca (`orca skills get orchestration`) in the same worktree:
 
-1. Claude runs speckit-plan and speckit-tasks.
-2. Codex runs speckit-analyze and reports. It changes nothing.
-3. Claude fixes the findings and Codex checks again, at most 3 rounds. If something serious is still open, ask the user.
+1. The builder runs speckit-plan and speckit-tasks.
+2. The reviewer runs speckit-analyze and reports. It changes nothing.
+3. The builder fixes the findings and the reviewer checks again, at most 3 rounds. If something serious is still open, ask the user.
 4. Stop. Continue only when the user agrees.
-5. Codex writes the test cases for the risky parts named under "Codex". Claude then runs speckit-implement.
-6. Codex reviews the result against the spec and adds missing tests. Claude fixes, at most 3 rounds.
+5. The reviewer writes the test cases for the risky parts named under "Reviewer". The builder then runs speckit-implement.
+6. The reviewer checks the result against the spec and adds missing tests. The builder fixes, at most 3 rounds.
 7. Stop. The user decides about the commit and the PR.

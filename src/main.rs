@@ -17,14 +17,20 @@ mod icons;
 mod instance;
 mod keys;
 mod logfile;
+mod mic_art;
+mod mic_window;
+mod mics;
+mod mics_page;
 mod mixer;
 mod mixer_page;
 mod outputs;
+mod overlay;
 mod programs;
 mod properties;
 mod remote;
 mod settings;
 mod settings_window;
+mod sounds;
 mod sources;
 mod startup;
 mod tray;
@@ -73,6 +79,9 @@ fn main() {
         started.inspect_err(|e| log::error!("hotkeys do not work, because keys cannot be watched: {e}")).ok()
     });
     let hidden = tray.is_some() && starts_hidden(std::env::args());
+    let (overlays, placed) = overlay::Windows::new();
+    let overlays = Rc::new(overlays);
+    let shown = overlays.clone();
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -107,6 +116,10 @@ fn main() {
                             shell.use_tray(tray, hidden);
                             Shell::follow(events, Shell::tray_event, window, cx);
                         }
+                        shell.use_overlays(shown);
+                        shell.use_colours(tray::ask_colour);
+                        shell.use_sounds(Rc::new(sounds::Windows::new(folder.join(mics::FOLDER))));
+                        Shell::follow(placed, Shell::placed, window, cx);
                         if let Some((keys, events)) = keys {
                             shell.use_keys(Rc::new(keys));
                             Shell::follow(events, Shell::key_event, window, cx);
@@ -122,6 +135,7 @@ fn main() {
     if let Some(tray) = tray {
         tray.remove();
     }
+    overlays.remove();
     buffers::wait_until_done();
 }
 
