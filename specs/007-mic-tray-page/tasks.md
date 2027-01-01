@@ -26,7 +26,7 @@ first. Tests sit in the file they test and use the existing fakes. No test shows
 
 ## Phase 1: Setup
 
-- [ ] T001 On branch `007-mic-tray-page`, confirm that `cargo test` and `cargo clippy --all-targets -- -D warnings` pass before anything is changed. Add `tiny-skia` and `image` in the versions that `Cargo.lock` has, `image` with only the formats of `contracts/external-interfaces.md`, Accepted files, and the feature for the colour dialog to `Cargo.toml`. `Cargo.lock` must not get a new package (`plan.md`, Technical Context)
+- [X] T001 On branch `007-mic-tray-page`, confirm that `cargo test` and `cargo clippy --all-targets -- -D warnings` pass before anything is changed. Add `tiny-skia` and `image` in the versions that `Cargo.lock` has, `image` with only the formats of `contracts/external-interfaces.md`, Accepted files, and the feature for the colour dialog to `Cargo.toml`. `Cargo.lock` must not get a new package (`plan.md`, Technical Context)
 
 ---
 

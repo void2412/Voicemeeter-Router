@@ -6,9 +6,11 @@ publish = false
 
 [dependencies]
 gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "ico", "jpeg", "png"] }
 log = "0.4"
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 toml = "1.2"
 windows = { version = "0.101", features = [
     "Win32_Devices_FunctionDiscovery",
@@ -32,6 +34,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

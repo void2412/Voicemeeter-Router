@@ -7543,9 +7543,11 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "gpui-kit",
+ "image",
  "log",
  "raw-window-handle",
  "serde",
+ "tiny-skia",
  "toml 1.2.3+spec-1.1.0",
  "windows 0.101.0",
  "windows-core 0.101.0",
