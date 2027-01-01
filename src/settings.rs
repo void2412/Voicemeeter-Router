@@ -918,6 +918,7 @@ output = { id = "{0.0.0.00000000}.{...}", name = "Speakers" }
             live_sound: Some("sound-1.wav".into()),
             muted_sound: Some("sound-2.wav".into()),
             output: Some(Device { id: "{0.0.0.00000000}.{...}".into(), name: "Speakers".into() }),
+            off: false,
         };
         assert_eq!(settings.mics, BTreeMap::from([(1, expected)]));
         // The same entries, and no others such as a stamp.
@@ -955,6 +956,7 @@ output = { id = "{0.0.0.00000000}.{...}", name = "Speakers" }
                     live_sound: None,
                     muted_sound: Some("Mikrofon aus.wav".into()),
                     output: None,
+                    off: size == 60,
                 };
                 settings.change(|s| s.mics = BTreeMap::from([(1, mic.clone()), (999, mic)])).unwrap();
                 assert_eq!(Settings::load(&folder.file()).unwrap().mics, settings.mics);
@@ -979,6 +981,7 @@ output = { id = "{0.0.0.00000000}.{...}", name = "Speakers" }
             live_sound: None,
             muted_sound: None,
             output: None,
+            off: false,
         };
         let mut settings = Settings::load(&folder.file()).unwrap();
         // A new one has the same.

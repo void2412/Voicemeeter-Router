@@ -10,6 +10,7 @@ use crate::mics_page::{CHOOSE, TITLE, mark, symbol};
 use crate::mixer::Mixer;
 use crate::properties;
 use crate::settings::Settings;
+use crate::sounds;
 use crate::sources::Sources;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
@@ -20,9 +21,10 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, KeyDownEvent, Role, WeakEntity, Window, WindowBounds, WindowOptions, div, px,
-    size,
+    App, Context, Entity, FocusHandle, KeyDownEvent, Role, Task, WeakEntity, Window, WindowBounds, WindowOptions, div,
+    px, size,
 };
+use std::path::{Path, PathBuf};
 
 /// Below the grid, if a cell is chosen.
 const CELL_NOTE: &str = "A cell can be live although its strip is muted.";
@@ -34,8 +36,11 @@ pub struct MicWindow {
     settings: Entity<Settings>,
     sources: Entity<Sources>,
     pictures: Entity<Pictures>,
-    /// Of the sounds for live and for muted, and the pictures for them: the user has chosen one, and the file is gone.
-    gone: [bool; 4],
+    /// Of the sounds for live and for muted, and the pictures for them, if the user has chosen one.
+    files: [Option<PathBuf>; 4],
+    /// What is wrong with each of them.
+    gone: [Option<&'static str>; 4],
+    checking: Option<Task<()>>,
     /// Why the last change failed.
     error: Option<String>,
     focus: FocusHandle,
@@ -69,7 +74,7 @@ impl MicWindow {
         cx.observe(&sources, |_, _, cx| cx.notify()).detach();
         cx.observe(&pictures, |_, _, cx| cx.notify()).detach();
         // The user may have taken a file away.
-        cx.observe_window_activation(window, Self::follow_settings).detach();
+        cx.observe_window_activation(window, |this, _, cx| this.check_files(true, cx)).detach();
         cx.observe_in(&settings, window, |this, _, window, cx| this.follow_settings(window, cx)).detach();
         // So that Tab and Escape work without a click.
         let focus = cx.focus_handle();
@@ -87,7 +92,6 @@ impl MicWindow {
             cx.notify();
         })
         .detach();
-        let (gone, error) = ([false; 4], None);
         let mut this = Self {
             number,
             shell,
@@ -95,8 +99,10 @@ impl MicWindow {
             settings,
             sources,
             pictures,
-            gone,
-            error,
+            files: Default::default(),
+            gone: [None; 4],
+            checking: None,
+            error: None,
             focus,
             mute_focus,
             size,
@@ -116,13 +122,8 @@ impl MicWindow {
 
     /// Goes with its mic tray.
     fn follow_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_files(false, cx);
         let settings = self.settings.read(cx);
-        if let Some(mic) = settings.mics.get(&self.number) {
-            let folder = settings.folder().join(mics::FOLDER);
-            let picture = |look: &Look| if let Look::Picture(file) = look { Some(file.clone()) } else { None };
-            let files = [mic.live_sound.clone(), mic.muted_sound.clone(), picture(&mic.live), picture(&mic.muted)];
-            self.gone = files.map(|file| file.is_some_and(|file| !folder.join(file).is_file()));
-        }
         match settings.mics.get(&self.number).map(|mic| mic.size as f32) {
             None => window.remove_window(),
             Some(size) if !self.sizing && self.size.read(cx).value().end() != size => {
@@ -131,6 +132,41 @@ impl MicWindow {
             Some(_) => (),
         }
         cx.notify();
+    }
+
+    /// Looks whether the chosen files can be used, in the background because sounds can be large. `again`: also if they are
+    /// the same as before.
+    fn check_files(&mut self, again: bool, cx: &mut Context<Self>) {
+        let settings = self.settings.read(cx);
+        let Some(mic) = settings.mics.get(&self.number) else { return };
+        let folder = settings.folder().join(mics::FOLDER);
+        let picture = |look: &Look| if let Look::Picture(file) = look { Some(folder.join(file)) } else { None };
+        let sound = |file: &Option<String>| file.as_ref().map(|file| folder.join(file));
+        let files = [sound(&mic.live_sound), sound(&mic.muted_sound), picture(&mic.live), picture(&mic.muted)];
+        if files == self.files && !again {
+            return;
+        }
+        for i in (0..files.len()).filter(|i| files[*i] != self.files[*i]) {
+            self.gone[i] = None;
+        }
+        self.files = files.clone();
+        let checked = cx.background_executor().spawn(async move {
+            let sound: fn(&Path) -> bool = |file| sounds::check(file).is_ok();
+            let picture: fn(&Path) -> bool = |file| mic_art::read_picture(file).is_ok();
+            let mut usable = [sound, sound, picture, picture].into_iter();
+            files.map(|file| {
+                let (usable, file) = (usable.next()?, file?);
+                if !file.is_file() { Some(MISSING) } else { (!usable(&file)).then_some(UNUSABLE) }
+            })
+        });
+        self.checking = Some(cx.spawn(async move |this, cx| {
+            let gone = checked.await;
+            this.update(cx, |this, cx| {
+                this.gone = gone;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Mic), cx: &mut Context<Self>) {
@@ -182,6 +218,7 @@ impl MicWindow {
                 let change = Change::Mute(mute, stamp);
                 shell.update(cx, |shell, cx| shell.change_mic(number, change, "in its window", cx)).ok();
             });
+        let on = cx.listener(|this, on: &bool, _, cx| this.change(|mic| mic.off = !*on, cx));
         div()
             .h_flex()
             .gap_3()
@@ -197,6 +234,7 @@ impl MicWindow {
                     .child(div().font_semibold().child(names))
                     .child(div().text_sm().child(state.word())),
             )
+            .child(Switch::new("mic-on").label("Use this mic tray").checked(!mic.off).on_click(on))
             .child(div().flex_none().child(button))
     }
 
@@ -239,7 +277,13 @@ impl MicWindow {
                 .text_sm()
                 .child(Switch::new("mic-overlay").label("Show overlay").checked(mic.overlay).on_click(show))
                 .child(slider)
-                .child(Button::new("mic-bring").small().label("Bring overlay here").on_click(bring))
+                .child(
+                    Button::new("mic-bring")
+                        .small()
+                        .label("Bring overlay here")
+                        .disabled(!mic.is_used())
+                        .on_click(bring),
+                )
                 .child(
                     Button::new("mic-reset")
                         .small()
@@ -294,7 +338,7 @@ impl MicWindow {
             .children(colours)
             .child(own.on_click(ask(Change::AskColour)))
             .child(picture.on_click(ask(Change::AskPicture)));
-        let gone = self.gone[2 + i].then(|| file_gone(2 + i, cx));
+        let gone = self.gone[2 + i].map(|text| file_gone(2 + i, text, cx));
         div().v_flex().gap_1().child(row).children(gone)
     }
 
@@ -372,15 +416,18 @@ impl MicWindow {
             .child(button("mic-sound-choose", "Choose…").on_click(choose))
             .child(button("mic-sound-built-in", "Built-in").disabled(file.is_none()).on_click(built_in))
             .child(button("mic-sound-test", "Test").on_click(test));
-        let gone = self.gone[i].then(|| file_gone(i, cx));
+        let gone = self.gone[i].map(|text| file_gone(i, text, cx));
         div().v_flex().gap_1().child(row).children(gone)
     }
 }
 
+const MISSING: &str = "The file is missing, so the built-in one is used.";
+const UNUSABLE: &str = "The file cannot be used, so the built-in one is used.";
+
 /// Below a chosen file, which is the one with this place in `gone`.
-fn file_gone(i: usize, cx: &App) -> impl IntoElement + use<> {
-    let text = div().id(("mic-gone", i)).test_support().text_sm().text_color(cx.theme().warning);
-    text.child("The file is missing, so the built-in one is used.")
+fn file_gone(i: usize, text: &'static str, cx: &App) -> impl IntoElement + use<> {
+    let this = div().id(("mic-gone", i)).role(Role::Label).aria_label(text).aria_value(text).test_support();
+    this.text_sm().text_color(cx.theme().warning).child(text)
 }
 
 impl Render for MicWindow {
@@ -956,5 +1003,64 @@ pub mod tests {
         assert_eq!(gone(cx), [false, false]);
         std::fs::remove_file(folder.mic_trays().join("picture-1.png")).unwrap();
         assert_eq!(gone(cx), [false, true]);
+    }
+
+    /// The window of a mic tray with own sounds and pictures for both states. Each file there has this content, if any.
+    fn open_with_files(cx: &mut TestAppContext, name: &str, content: Option<&str>) -> (WithTray, Folder) {
+        let folder = Folder::new(name);
+        let file = |file: &str| {
+            if let Some(content) = content {
+                std::fs::create_dir_all(folder.mic_trays()).unwrap();
+                std::fs::write(folder.mic_trays().join(file), content).unwrap();
+            }
+            file.to_owned()
+        };
+        let mic = Mic {
+            live_sound: Some(file("sound-1.wav")),
+            muted_sound: Some(file("sound-2.wav")),
+            live: Look::Picture(file("picture-1.png")),
+            muted: Look::Picture(file("picture-2.png")),
+            ..mic(&[MIC])
+        };
+        let app = WithTray::at(cx, folder.beside("settings.toml"), false, |s| {
+            s.tray_notice_shown = true;
+            s.mics = [(1, mic)].into();
+        });
+        app.edit_mic(cx, 1);
+        (app, folder)
+    }
+
+    #[gpui_kit::test]
+    fn a_file_that_cannot_be_used_later_is_told(cx: &mut TestAppContext) {
+        // They are there, but the built-in sounds and the first colours are used instead.
+        let (app, _folder) = open_with_files(cx, "window-damaged", Some("damaged"));
+        let told =
+            app.in_mic_window(cx, |window, _| [0usize, 1, 2, 3].map(|i| window.try_find(("mic-gone", i)).is_some()));
+        assert_eq!(told, [true; 4], "the sounds for live and muted, the pictures for live and muted");
+    }
+
+    #[gpui_kit::test]
+    fn a_screen_reader_says_that_a_file_is_missing(cx: &mut TestAppContext) {
+        let (app, _folder) = open_with_files(cx, "window-read-out", None);
+        let said = app.in_mic_window(cx, |window, _| {
+            [0usize, 1, 2, 3].map(|i| window.find(("mic-gone", i)).label().map(str::to_owned))
+        });
+        assert_eq!(said, [(); 4].map(|()| Some("The file is missing, so the built-in one is used.".to_owned())));
+    }
+
+    #[gpui_kit::test]
+    fn a_mic_tray_is_switched_off_and_on_in_its_window(cx: &mut TestAppContext) {
+        let app = open(cx, "window-off", &[&[MIC]]);
+        app.click(cx, ("mic-edit", 1usize));
+        let seen = |cx: &mut TestAppContext| {
+            app.in_mic_window(cx, |window, _| {
+                (window.find("mic-on").checked().unwrap(), !window.find("mic-bring").disabled().unwrap_or(false))
+            })
+        };
+        assert_eq!(seen(cx), (true, true));
+        app.act(cx, |shell, _, cx| shell.change_mic(1, Change::Off, "", cx));
+        assert_eq!(seen(cx), (false, false));
+        app.in_mic_window(cx, |window, cx| window.click("mic-on", cx));
+        assert_eq!((seen(cx), app.mic(cx, 1)), ((true, true), mic(&[MIC])));
     }
 }

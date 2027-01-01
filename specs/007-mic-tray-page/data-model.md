@@ -13,9 +13,11 @@
 | `Mic.sounds` | On or off | | On |
 | `Mic.live_sound`, `Mic.muted_sound` | File name, or none | Ends with `.wav`. None: the built-in tone | None |
 | `Mic.output` | Id and name of a playback device, or none | None: as Windows' volume mixer says | None |
+| `Mic.off` | Yes or no | Written only if yes | No |
 
-- **Complete**: it has at least one target. Only complete ones have an icon, an overlay and sounds.
-- A file name has no folder in it, and the file is in the folder `mic-trays`. A missing file is no error: the built-in tone, or the first colour, is used and the window
+- **Complete**: it has at least one target. Only complete ones that are not off have an icon, an overlay and sounds. Below, and for the names on the overlays, one that is off counts as not complete; only its stamp and
+  the baseline of its sounds go on.
+- A file name has no folder in it, and the file is in the folder `mic-trays`. A missing or damaged file is no error: the built-in tone, or the first colour, is used and the window
   says so.
 
 ## Stamp
@@ -48,6 +50,7 @@ change for a number that is gone does nothing, also if it comes from a dialog th
 | Click | Has the state that the icon showed. If a wish of a Click of this mic tray is open (see [below](#a-wish)): the opposite of that wish. Otherwise: unmutes all targets if it showed muted, mutes all if it showed live. Nothing if it showed unknown, or while the state is unknown. What others have asked for does not count. Comes only from an icon that is [there](#what-is-shown-for-each-icon) |
 | Mute, Unmute | Exactly that, for all targets. Nothing while unknown |
 | Link | Adds or takes away one target |
+| Off, on | "Exit" in the menu: off. The switches on the page and in the window: both |
 | Overlay on, off | |
 | Size | |
 | Place | Also switches the overlay on, if it comes from "Bring overlay here" |
@@ -115,7 +118,7 @@ the next step, and notices also a change that was changed back.
 | Windows has added it and refused its version | It is taken away at once, and then as above |
 | A message comes from an icon that is not there | Nothing is done |
 | The taskbar has restarted | Every icon is added again, each with its own retries |
-| Its mic tray is deleted or has no links any more | It is taken away. If Windows refuses that, it counts as not there and this is tried again every second, until it succeeds or the taskbar has restarted |
+| Its mic tray is deleted, switched off, or has no links any more | It is taken away. If Windows refuses that, it counts as not there and this is tried again every second, until it succeeds or the taskbar has restarted |
 
 All of this is also true for the application's own icon. Before this feature, a refused change and a refused version of it were ignored.
 

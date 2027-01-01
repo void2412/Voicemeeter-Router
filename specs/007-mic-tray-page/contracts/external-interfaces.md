@@ -24,6 +24,8 @@ live_sound = "sound-1.wav"
 muted_sound = "sound-2.wav"
 # Missing: as Windows' volume mixer says.
 output = { id = "{0.0.0.00000000}.{...}", name = "Speakers" }
+# Only there while it is switched off.
+off = true
 ```
 
 - Every entry may be missing and then has its first value from the [data model](../data-model.md#mic-tray-settingsmics-by-number). Without mic trays there is no `mics`.
@@ -78,7 +80,7 @@ Names as on the Hotkeys page: "Mic (Hardware In 1), Mic in Stream (B2)".
 | - | |
 | Mic Tray page | Opens the window with that page |
 | Start with Windows | Tick, as in the application's own menu |
-| Exit | Ends the application, as in its own menu |
+| Exit | Switches this mic tray off. The application goes on |
 
 Sound files are chosen in the window only; MicTray's menu has no entry for them either.
 
@@ -90,7 +92,7 @@ Sound files are chosen in the window only; MicTray's menu has no entry for them 
 | Below the title | Each has an icon beside the clock. A click on it mutes or unmutes. New icons may be behind the arrow there; drag them out to see them always. |
 | Empty list | There are no mic trays yet. |
 | Button | Add mic tray |
-| A line | Icon, *names*, *state*, Edit, Delete |
+| A line | Icon, *names*, *state*, a switch, Edit, Delete. Switched off: no icon, and "Off" as the state |
 | A line without links | Choose what it applies to |
 | Failed change | It cannot be saved: *reason* |
 
@@ -100,15 +102,16 @@ Title: Mic Tray. From top to bottom:
 
 | Part | Text |
 |---|---|
-| Heading | *names*, *state*, and a button Mute or Unmute. Without links: Not linked yet, Unknown, and Mute in grey |
+| Heading | *names*, *state*, a switch "Use this mic tray", and a button Mute or Unmute. Without links: Not linked yet, Unknown, and Mute in grey |
 | Links | Applies to; the grid of the Hotkeys page |
 | Below the grid, with a cell | A cell can be live although its strip is muted. |
 | Below the grid, nothing chosen | Choose what it applies to |
-| Overlay | Show overlay (switch); Size (slider with the percentage); Bring overlay here; Reset overlay position |
+| Overlay | Show overlay (switch); Size (slider with the percentage); Bring overlay here, grey while it is switched off or has no links; Reset overlay position |
 | Look | Live icon, Muted icon: the six colours as buttons with the symbol; Own colour…; Picture… |
-| Sounds | Play sounds (switch); Mute sound, Unmute sound: the name "Built-in" or "Own file", Choose…, Built-in, Test; Output of the sounds |
+| Sounds | Play sounds (switch); Output of the sounds; Mute sound, Unmute sound: the name "Built-in" or "Own file", Choose…, Built-in, Test |
 | Missing output | *name* is not connected, so nothing is played. |
 | Missing file | The file is missing, so the built-in one is used. |
+| Damaged file | The file cannot be used, so the built-in one is used. |
 | File not accepted | It cannot be used: *reason* |
 
 ## The overlay

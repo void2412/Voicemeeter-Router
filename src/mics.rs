@@ -36,6 +36,9 @@ pub struct Mic {
     pub muted_sound: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<Device>,
+    /// The user has switched it off: it has no icon, overlay or sounds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
 
 impl Default for Mic {
@@ -51,6 +54,7 @@ impl Default for Mic {
             live_sound: None,
             muted_sound: None,
             output: None,
+            off: false,
         }
     }
 }
@@ -242,6 +246,11 @@ pub struct Sound {
 }
 
 impl Mic {
+    /// Whether it has an icon, and may have an overlay and sounds.
+    pub fn is_used(&self) -> bool {
+        !self.off && !self.apply_to.is_empty()
+    }
+
     pub fn sound(&self, number: u16, muted: bool) -> Sound {
         let file = if muted { &self.muted_sound } else { &self.live_sound }.clone();
         Sound { mics: vec![number], muted, file, output: self.output.as_ref().map(|device| device.id.clone()) }
@@ -302,6 +311,8 @@ pub enum Change {
     AskColour(bool),
     /// The same for a picture.
     AskPicture(bool),
+    /// Switches the whole mic tray off.
+    Off,
     /// Whether they are played.
     Sounds(bool),
     /// Where they are played. `None`: where Windows' volume mixer wants them.
@@ -317,6 +328,7 @@ impl Change {
             Self::Overlay(on) => mic.overlay = on,
             Self::Size(size) => mic.size = size,
             Self::ResetPlace => mic.place = None,
+            Self::Off => mic.off = true,
             Self::Sounds(on) => mic.sounds = on,
             Self::Output(output) => mic.output = output,
             Self::Look(muted, look) => *mic.look_mut(muted) = look,
@@ -391,7 +403,7 @@ impl Trays {
             if tray.heard.is_none() && mic.apply_to.iter().any(|target| mixer.is_changing_mute(*target)) {
                 continue;
             }
-            if tray.heard.replace(state).is_none() || !mic.sounds {
+            if tray.heard.replace(state).is_none() || !mic.sounds || mic.off {
                 continue;
             }
             let new = mic.sound(*number, state == State::Muted);
@@ -495,6 +507,7 @@ pub mod tests {
             live_sound: None,
             muted_sound: None,
             output: None,
+            off: false,
         }
     }
 

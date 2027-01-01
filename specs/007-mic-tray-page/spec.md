@@ -32,6 +32,7 @@ an icon in the tray, an overlay and sounds that show whether that is muted. The 
   the settings of its tray menu, except the ones that are not used here, such as the hotkey.
 - Q: What can a mic tray be linked to? → A: Strips, buses and single cells, one or more, as "Toggle mute" of a hotkey.
 - Q: What does a left click on its icon do? → A: It mutes or unmutes at once.
+- Q: What does "Exit" in its menu do? → A: It switches only this mic tray off. The application goes on. (After the first version, in which it ended the application.)
 
 ## Why
 
@@ -86,7 +87,9 @@ change, and the new size in its tray menu.
 4. **Given** the list, **When** the user clicks "Edit" on a line, **Then** a window opens that names it and has its settings.
 5. **Given** the window is open, **When** the user changes a setting, **Then** it works at once, without "Save", and the tray menu shows it too.
 6. **Given** the window is open, **When** the user changes the same setting in the tray menu, **Then** the window shows the new value.
-7. **Given** a mic tray, **When** the user deletes it, **Then** its icon, its overlay and its window disappear, and what it was linked to stays as it is.
+7. **Given** two mic trays, **When** the user chooses "Exit" in the menu of one, **Then** its icon and overlay disappear and its line says "Off", the other and the application go on,
+   and the switch in its line brings it back as it was.
+8. **Given** a mic tray, **When** the user deletes it, **Then** its icon, its overlay and its window disappear, and what it was linked to stays as it is.
 
 ---
 
@@ -149,6 +152,7 @@ With several mic trays, the user gives each its own colours or pictures, so that
 ### Edge Cases
 
 - A mic tray is linked to nothing, because it was just added or its last link was taken away: it has no icon, overlay or sounds, and its line says what is missing.
+- A mic tray is switched off while what it is linked to is muted: that stays muted. Hotkeys and the Mixer page still work for it.
 - Several mic trays are linked to the same strip: all of them show its state, and each can change it.
 - A cell is empty (off): it counts as muted, and unmuting sends the strip to that bus, as with a hotkey.
 - A strip is muted and a mic tray is linked only to one of its cells that is on: it says live, although nothing is heard, because the strip itself is muted. The
@@ -199,11 +203,12 @@ With several mic trays, the user gives each its own colours or pictures, so that
 **The page**
 
 - **FR-001**: The side bar MUST have a page "Mic Tray", below "Hotkeys".
-- **FR-002**: The page MUST have a button "Add mic tray" and list all mic trays, one line each, with the icon it has now, what it is linked to by name, its state in words,
-  "Edit" and "Delete". An empty list MUST say so. Nothing is in the list until the user adds it.
+- **FR-002**: The page MUST have a button "Add mic tray" and list all mic trays, one line each, with the icon it has now, what it is linked to by name, its state in words or "Off",
+  a switch that turns it off and on, "Edit" and "Delete". An empty list MUST say so. Nothing is in the list until the user adds it.
 - **FR-003**: Each mic tray MUST be linked to one or more strips, buses and single cells, also mixed, chosen in the same way as what a hotkey applies to (spec 006,
-  FR-014). Without a link, it MUST have no icon, overlay or sounds, and its line MUST say what is missing.
-- **FR-004**: "Add mic tray" and "Edit" MUST open a window for that one alone. It MUST name it and offer: its links, mute and unmute, overlay on or off, its size,
+  FR-014). Without a link, it MUST have no icon, overlay or sounds, and its line MUST say what is missing. While it is switched off, it MUST have none of them either,
+  and MUST keep all its settings, also after a new start. Switching it MUST NOT mute, unmute or play anything.
+- **FR-004**: "Add mic tray" and "Edit" MUST open a window for that one alone. It MUST name it and offer: whether it is used, its links, mute and unmute, overlay on or off, its size,
   "Bring overlay here", "Reset overlay position", the look for live and for muted, sounds on or off, both sound files, their output, and "Test
   sounds". It MUST NOT offer a hotkey.
 - **FR-005**: A change MUST work and be kept at once, without a "Save" button. If it cannot be kept, the reason MUST be shown and the setting MUST stay as it
@@ -212,15 +217,15 @@ With several mic trays, the user gives each its own colours or pictures, so that
 
 **Icon in the tray**
 
-- **FR-007**: Each mic tray MUST have one icon in the tray, beside the application's own. It MUST show muted if everything it is linked to is muted, live if anything of it
+- **FR-007**: Each mic tray that is linked and not switched off MUST have one icon in the tray, beside the application's own. It MUST show muted if everything it is linked to is muted, live if anything of it
   is not, or not known. These MUST differ in shape, not only in colour, unless the user chose pictures. Not known, while Voicemeeter is not connected, MUST be a
   question mark.
 - **FR-008**: The icon, the overlay and the sounds MUST follow what Voicemeeter reports, whoever changed it, and MUST NOT show a change that was only asked for.
 - **FR-009**: Pointing at the icon MUST show the names of what it is linked to and its state in words. If that is too long, the names MUST be cut, never the state.
 - **FR-010**: A right-click on the icon MUST open a menu with what MicTray's has today: the name and state, "Mute" or "Unmute" in bold, show overlay, overlay size,
   bring overlay here, reset overlay position, the look for live and for muted, sounds on or off, output of the sounds, test sounds, "Start with Windows", and
-  "Exit". In place of MicTray's entries for its hotkey, it MUST have one that opens the Mic Tray page. "Start with Windows" and "Exit" MUST be those of the
-  application (spec 004, spec 005).
+  "Exit". In place of MicTray's entries for its hotkey, it MUST have one that opens the Mic Tray page. "Start with Windows" MUST be that of the
+  application (spec 004, spec 005). "Exit" MUST switch only this mic tray off.
 - **FR-011**: A left click on the icon MUST do the opposite of what the icon shows: mute everything it is linked to, or unmute it if the icon says muted. Each click MUST
   count once, also of a double-click: a click before the last one of the same icon is confirmed does the opposite of that one. A change that something else has asked for MUST NOT turn a
   click around. While the state is not known, a click MUST change nothing. Enter and Space on the icon MUST open its menu, whose first entry is "Mute" or "Unmute".
@@ -231,7 +236,7 @@ With several mic trays, the user gives each its own colours or pictures, so that
 **Overlay**
 
 - **FR-013**: Each mic tray MUST have an overlay that can be switched on and off. It MUST show the icon's look and "Mic muted", "Mic live" or "Unknown". As soon as
-  more than one mic tray is linked to something, with their overlays on or off, each overlay MUST show the name of the first thing it is linked to instead of "Mic". An overlay MUST NOT go on showing
+  more than one mic tray is linked to something and not switched off, with their overlays on or off, each overlay MUST show the name of the first thing it is linked to instead of "Mic". An overlay MUST NOT go on showing
   an old state because the taskbar does not answer or Windows refuses a new picture.
 - **FR-014**: The overlay MUST be above all other windows, also while the application's window is minimised or hidden. It MUST NOT take the keyboard from the
   program in front, and MUST NOT have a button in the taskbar.

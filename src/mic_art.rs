@@ -69,6 +69,7 @@ pub struct Pictures(BTreeMap<String, Chosen>);
 
 impl Pictures {
     /// Reads what is new. One that is missing is looked for again each time.
+    // shortcut: on the thread of the window, because copies are small; in the background if users put large files there by hand.
     pub fn update(&mut self, mics: &BTreeMap<u16, Mic>, folder: &Path) {
         let mut before = std::mem::take(&mut self.0);
         for look in mics.values().flat_map(|mic| [&mic.live, &mic.muted]) {
@@ -93,7 +94,7 @@ impl Pictures {
     }
 }
 
-fn read_picture(path: &Path) -> std::result::Result<Pixmap, String> {
+pub fn read_picture(path: &Path) -> std::result::Result<Pixmap, String> {
     parse_picture(mics::read(path, LARGEST_FILE, "it is larger than 50 MB")?)
 }
 

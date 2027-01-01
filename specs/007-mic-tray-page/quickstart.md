@@ -29,7 +29,7 @@ Build, run and log: see [the Mixer page](../001-mixer-page/quickstart.md). `carg
 | 12 | Choose another colour, a picture, an own WAV file, both from the test folder; delete these two copies there; restart | All kept | US5, FR-022, FR-023, SC-004 |
 | 13 | Add a second mic tray for the second agreed strip | Two icons; the overlays show names and are not on top of each other. With the first overlay switched off, the second still shows its name | FR-013, FR-016 |
 | 14 | Restart Windows Explorer in the Task Manager, also with the window hidden | All icons come back, each with its real state; the window can be opened | FR-007 |
-| 15 | Hide the window, then steps 3 and 10 again; "Exit" from a mic tray's menu | As before, with the same limits; then all icons and overlays are gone | FR-010, SC-002 |
+| 15 | Hide the window, then steps 3 and 10 again; "Exit" from a mic tray's menu, its switch on the page, then "Exit" of the application | As before, with the same limits; only this one goes, and comes back; then all icons and overlays are gone | FR-010, SC-002 |
 | 16 | Steps 1, 2 and 13 of [spec 004](../004-system-tray/quickstart.md) | As there | - |
 | 17 | Link three mic trays: to each agreed strip and to the cell, all with overlay and sounds on. Measure the processor cycles, hidden, for 30 seconds: without them, with them, and with all three overlays over the taskbar | At most 0.5% of one core more, both times | SC-006, FR-025 |
 | 18 | With the window hidden, one mic tray for the first agreed strip, and a free key as a hotkey for that strip: a script presses it 100 times, at least 1 second apart, and the user mutes 10 times in Voicemeeter. The script compares the log, change by change | For each change one line "is", then one each of "icon shows", "overlay shows" and "plays" with the same state, within the limits of step 10: none missing and none twice. The user sees the overlay follow in Voicemeeter's changes | SC-002, SC-003 |
@@ -69,7 +69,7 @@ WAV file on a virtual cable. Before and after: both strips not muted, the cell o
 | 13 | Three overlays below each other, each with its name |
 | 17 | More than without mic trays (0.86% of one core): 0.19%, and 0.43% with the overlays at the place of the taskbar. The game covered the taskbar, so the second is to be measured again |
 | 18, part | 108 changes, one every 0.37 s: for each one "is", "icon shows", "overlay shows" and "plays" with the same state, none missing and none twice. After "is", the icon took 1 to 13 ms, the overlay 1 to 4 ms, the sound 5 to 8 ms. Changed with clicks, not with a hotkey or in Voicemeeter |
-| 18a, part | 5 rounds of 50 clicks within 0.2 s: 4 to 6 changes each, because a click while one is pending does nothing. At the end icon, overlay and sound had the state of Voicemeeter |
+| 18a, part | 5 rounds of 50 clicks within 0.2 s: 4 to 6 changes each, because the clicks within one step of 20 ms become one change, to what the last of them wants. At the end icon, overlay and sound had the state of Voicemeeter |
 | Overlay | It came and changed over the game without taking the focus |
 
-Still open: 2 on dragging, 8, 9 and 19, and what the parts above leave out.
+The user has tried dragging an overlay and changing its size (step 8) and finds both good. Still open: the rest of 8, 9 and 19, and what the parts above leave out.

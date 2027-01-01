@@ -41,11 +41,16 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     mics::read(path, LARGEST_FILE, &format!("it is longer than {SECONDS} seconds"))
 }
 
+/// Returns what is in the file if it can be played.
+pub fn check(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = read(path)?;
+    Wav::parse(&bytes)?;
+    Ok(bytes)
+}
+
 /// Copies a file that the user has chosen into the folder mic-trays, if it can be played. Returns its name there.
 pub fn copy(from: &Path, folder: &Path) -> Result<String, String> {
-    let bytes = read(from)?;
-    Wav::parse(&bytes)?;
-    mics::keep(folder, "sound", "wav", &bytes)
+    mics::keep(folder, "sound", "wav", &check(from)?)
 }
 
 impl Wav {

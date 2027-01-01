@@ -392,7 +392,7 @@ fn entries(mic: &MicIcon, settings: &Mic, devices: &[Device], startup: bool) -> 
         Entry::Separator,
         item("Mic Tray page", Event::MicPage),
         startup_item(startup),
-        item("Exit", Event::Exit),
+        change("Exit", false, false, Change::Off),
     ]
 }
 
@@ -1352,7 +1352,7 @@ mod tests {
                     Entry::Separator,
                     item("Mic Tray page", false, false, false, Some(Event::MicPage)),
                     item("Start with Windows", startup, false, false, Some(Event::Startup)),
-                    item("Exit", false, false, false, Some(Event::Exit)),
+                    item("Exit", false, false, false, Some(Event::Mic(1, Change::Off))),
                 ];
                 assert!(entries.starts_with(&first), "{entries:#?}");
                 assert!(entries.ends_with(&last), "{entries:#?}");

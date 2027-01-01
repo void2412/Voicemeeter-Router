@@ -406,7 +406,7 @@ impl Shell {
         match change {
             Change::Click(..) | Change::Mute(..) => (),
             Change::Bring => {
-                let Some(mic) = mics.get(&number) else { return };
+                let Some(mic) = mics.get(&number).filter(|mic| mic.is_used()) else { return };
                 let overlay = overlay(number, mic, &mics, self.mixer.read(cx), self.pictures.read(cx));
                 if let Some(overlays) = &self.overlays {
                     overlays.bring(overlay);
@@ -488,7 +488,11 @@ impl Shell {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let (chosen, folder) = (cx.prompt_for_paths(options), self.settings.read(cx).folder().join(mics::FOLDER));
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(files))) = chosen.await else { return };
+            let files = match chosen.await {
+                Ok(Ok(Some(files))) => files,
+                Ok(Err(e)) => return log::error!("the dialog for a file does not open: {e}"),
+                _ => return,
+            };
             let Some(file) = files.into_iter().next() else { return };
             let copied = cx.background_executor().spawn(async move { copy(&file, &folder) }).await;
             this.update(cx, |this, cx| match copied {
@@ -527,7 +531,7 @@ impl Shell {
             });
         }
         let (mixer, mics, pictures) = (self.mixer.read(cx), &self.settings.read(cx).mics, self.pictures.read(cx));
-        let shown = mics.iter().filter(|(_, mic)| mic.overlay && !mic.apply_to.is_empty());
+        let shown = mics.iter().filter(|(_, mic)| mic.overlay && mic.is_used());
         let shown: Vec<_> = shown.map(|(number, mic)| overlay(*number, mic, mics, mixer, pictures)).collect();
         if let Some(overlays) = self.overlays.as_ref().filter(|_| shown != self.shown_overlays) {
             overlays.show(shown.clone());
@@ -554,7 +558,7 @@ impl Shell {
             let (names, picture) = (names(&mic.apply_to, mixer), pictures.of(mic, state));
             Some(MicIcon { number: *number, names, state, stamp, colour, picture })
         };
-        let icons: Vec<_> = mics.iter().filter(|(_, mic)| !mic.apply_to.is_empty()).filter_map(icon).collect();
+        let icons: Vec<_> = mics.iter().filter(|(_, mic)| mic.is_used()).filter_map(icon).collect();
         if icons == self.mic_icons {
             return;
         }
@@ -1085,7 +1089,7 @@ impl Shell {
 
 /// The overlay of this mic tray, whether it is switched on or not.
 fn overlay(number: u16, mic: &Mic, mics: &BTreeMap<u16, Mic>, mixer: &Mixer, pictures: &Pictures) -> Overlay {
-    let several = mics.values().filter(|mic| !mic.apply_to.is_empty()).count() > 1;
+    let several = mics.values().filter(|mic| mic.is_used()).count() > 1;
     let first = mic.apply_to.first().filter(|_| several);
     let name = first.map(|target| match target {
         Target::Line(line) => mixer.title(*line),
@@ -3281,5 +3285,49 @@ pub mod tests {
         menu(cx, 2, Change::AskColour(true));
         menu(cx, 2, Change::AskPicture(true));
         assert!(!cx.did_prompt_for_paths(), "nothing is asked for one that is gone");
+    }
+
+    #[gpui_kit::test]
+    fn exit_in_its_menu_switches_only_that_mic_tray_off(cx: &mut TestAppContext) {
+        let app = WithTray::with_mic(cx, "mic-off", &[MIC], &[]);
+        app.change_mics(cx, |mics| _ = mics.insert(2, mic_tray(&[STREAM])));
+        app.click(cx, mics_page::TITLE);
+        let before = app.mic(cx, 1);
+        let icons = || app.tray.mics.borrow().last().unwrap().iter().map(|icon| icon.number).collect::<Vec<_>>();
+        let last = || app.overlays().pop().unwrap().into_iter().map(|(_, text, _)| text).collect::<Vec<_>>();
+        let line = |cx: &mut TestAppContext| {
+            cx.update_window(app.window, |_, window, cx| {
+                window.render_frame(cx);
+                let switch = window.find(("mic-on", 1usize)).checked();
+                (window.find(("mic", 1usize)).label().unwrap().to_owned(), switch)
+            })
+            .unwrap()
+        };
+        assert_eq!((icons(), last()), (vec![1, 2], vec!["Hardware In 1 live".to_owned(), "B2 live".into()]));
+        let on = line(cx);
+        assert!(on.0.ends_with(", Live") && on.1 == Some(true), "{on:?}");
+        app.tray.take();
+        app.fake.take_writes();
+
+        app.tray_events(cx, vec![Event::Mic(1, Change::Off)]);
+        app.settle(cx);
+        assert_eq!((icons(), last()), (vec![2], vec!["Mic live".to_owned()]), "the only one that is used has no name");
+        assert_eq!(line(cx), (on.0.replace(", Live", ", Off"), Some(false)));
+        assert_eq!(app.mic(cx, 1), Mic { off: true, ..before.clone() }, "it keeps its settings");
+        assert!(app.tray.take().is_empty(), "the application stays as it is");
+        // It is silent, and an old menu does not show its overlay.
+        app.fake.put("Strip[0].Mute", 1.);
+        app.settle(cx);
+        app.tray_events(cx, vec![Event::Mic(1, Change::Bring)]);
+        assert!(app.heard().is_empty() && app.overlays.brought.take().is_empty());
+
+        app.click(cx, ("mic-on", 1usize));
+        app.settle(cx);
+        assert_eq!((icons(), last()), (vec![1, 2], vec!["Hardware In 1 muted".to_owned(), "B2 live".into()]));
+        assert_eq!((app.mic(cx, 1), app.heard()), (before, vec![]), "nothing is played because of the switch");
+        app.fake.put("Strip[0].Mute", 0.);
+        app.settle(cx);
+        assert_eq!(app.heard(), [(vec![1], false)]);
+        assert_eq!(app.fake.take_writes(), [""; 0], "nothing is muted or unmuted");
     }
 }

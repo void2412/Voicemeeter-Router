@@ -9,6 +9,7 @@ use crate::mixer::Mixer;
 use crate::settings::Settings;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -130,13 +131,12 @@ impl MicsPage {
 
     fn line(&self, number: u16, mic: &Mic, window: &Window, cx: &Context<Self>) -> AnyElement {
         let mixer = self.mixer.read(cx);
-        // Without links it has no icon either.
-        let state = (!mic.apply_to.is_empty()).then(|| mic.state(mixer));
-        let names = if state.is_some() { names(&mic.apply_to, mixer) } else { CHOOSE.into() };
-        let label = match state {
-            Some(state) => format!("Mic tray {number}: {names}, {}", state.word()),
-            None => format!("Mic tray {number}: {names}"),
-        };
+        // Otherwise it has no icon in the tray either.
+        let state = mic.is_used().then(|| mic.state(mixer));
+        let linked = !mic.apply_to.is_empty();
+        let names = if linked { names(&mic.apply_to, mixer) } else { CHOOSE.into() };
+        let word = if mic.off { Some("Off") } else { state.map(State::word) };
+        let label = format!("Mic tray {number}: {names}{}", word.map(|word| format!(", {word}")).unwrap_or_default());
         let button = |id, text: &'static str| {
             Button::new((id, number as usize))
                 .outline()
@@ -146,6 +146,12 @@ impl MicsPage {
         let edit = button("mic-edit", "Edit").on_click(cx.listener(move |_, _, _, cx| cx.emit(Edit(number))));
         let delete = button("mic-delete", "Delete")
             .on_click(cx.listener(move |this, _, window, cx| this.delete(number, window, cx)));
+        let on = Switch::new(("mic-on", number as usize)).checked(!mic.off);
+        let on = on.accessibility_label(format!("Use mic tray {number}: {names}")).on_click(cx.listener(
+            move |this, on: &bool, _, cx| {
+                this.change(|settings| _ = settings.mics.get_mut(&number).map(|mic| mic.off = !*on), cx);
+            },
+        ));
         let icon = state.map(|state| mark(mic, state, self.pictures.read(cx), window, cx));
         div()
             .id(("mic", number as usize))
@@ -163,7 +169,8 @@ impl MicsPage {
             .gap_3()
             .child(div().flex_none().size(px(24.)).children(icon))
             .child(div().flex_1().min_w_0().truncate().child(names))
-            .child(div().flex_none().w(px(80.)).children(state.map(State::word)))
+            .child(div().flex_none().w(px(80.)).children(word))
+            .child(div().flex_none().child(on))
             .child(div().flex_none().child(edit))
             .child(div().flex_none().child(delete))
             .into_any_element()
