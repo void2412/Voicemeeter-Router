@@ -1,4 +1,4 @@
-//! The window of one mic tray: what it is linked to, its state and its overlay. Texts: contracts/external-interfaces.md of spec 007.
+//! The window of one mic tray: what it is linked to, its state, its overlay and its sounds. Texts: contracts/external-interfaces.md of spec 007.
 
 use crate::app::Shell;
 use crate::fx_page::{note, status, words};
@@ -10,8 +10,10 @@ use crate::mics_page::{CHOOSE, TITLE, symbol};
 use crate::mixer::Mixer;
 use crate::properties;
 use crate::settings::Settings;
+use crate::sources::Sources;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar};
@@ -29,6 +31,9 @@ pub struct MicWindow {
     shell: WeakEntity<Shell>,
     mixer: Entity<Mixer>,
     settings: Entity<Settings>,
+    sources: Entity<Sources>,
+    /// Of the sounds for live and for muted: the user has chosen one, and the file is gone.
+    gone: [bool; 2],
     /// Why the last change failed.
     error: Option<String>,
     focus: FocusHandle,
@@ -42,7 +47,7 @@ pub struct MicWindow {
 
 /// Wide enough for the whole grid, if the screen is.
 pub fn window_options(cx: &App) -> WindowOptions {
-    let mut wanted = size(px(960.), px(780.));
+    let mut wanted = size(px(960.), px(900.));
     if let Some(display) = cx.primary_display() {
         wanted = wanted.min(&(display.bounds().size - size(px(40.), px(80.))));
     }
@@ -54,11 +59,14 @@ impl MicWindow {
     pub fn new(
         number: u16,
         shell: WeakEntity<Shell>,
-        (mixer, settings): (Entity<Mixer>, Entity<Settings>),
+        (mixer, settings, sources): (Entity<Mixer>, Entity<Settings>, Entity<Sources>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&mixer, |_, _, cx| cx.notify()).detach();
+        cx.observe(&sources, |_, _, cx| cx.notify()).detach();
+        // The user may have taken a file away.
+        cx.observe_window_activation(window, Self::follow_settings).detach();
         cx.observe_in(&settings, window, |this, _, window, cx| this.follow_settings(window, cx)).detach();
         // So that Tab and Escape work without a click.
         let focus = cx.focus_handle();
@@ -76,7 +84,9 @@ impl MicWindow {
             cx.notify();
         })
         .detach();
-        let mut this = Self { number, shell, mixer, settings, error: None, focus, mute_focus, size, sizing: false };
+        let (gone, error) = ([false; 2], None);
+        let mut this =
+            Self { number, shell, mixer, settings, sources, gone, error, focus, mute_focus, size, sizing: false };
         this.follow_settings(window, cx);
         this
     }
@@ -91,7 +101,13 @@ impl MicWindow {
 
     /// Goes with its mic tray.
     fn follow_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.settings.read(cx).mics.get(&self.number).map(|mic| mic.size as f32) {
+        let settings = self.settings.read(cx);
+        if let Some(mic) = settings.mics.get(&self.number) {
+            let folder = settings.folder().join(mics::FOLDER);
+            let gone = |file: &Option<String>| file.as_ref().is_some_and(|file| !folder.join(file).is_file());
+            self.gone = [gone(&mic.live_sound), gone(&mic.muted_sound)];
+        }
+        match settings.mics.get(&self.number).map(|mic| mic.size as f32) {
             None => window.remove_window(),
             Some(size) if !self.sizing && self.size.read(cx).value().end() != size => {
                 self.size.update(cx, |slider, cx| slider.set_value(size, window, cx));
@@ -110,7 +126,24 @@ impl MicWindow {
         if let Err(e) = &saved {
             log::error!("mic tray {number} cannot be saved: {e}");
         }
-        self.error = saved.err();
+        self.error = saved.err().map(|reason| format!("It cannot be saved: {reason}"));
+        cx.notify();
+    }
+
+    /// Returns whether it is the window of this mic tray, which shows the problem then.
+    pub fn tell(&mut self, number: u16, problem: &str, cx: &mut Context<Self>) -> bool {
+        if self.number == number {
+            self.error = Some(problem.into());
+            cx.notify();
+        }
+        self.number == number
+    }
+
+    /// Lets the shell do something for this mic tray.
+    fn ask(&mut self, cx: &mut Context<Self>, act: impl FnOnce(&mut Shell, u16, &mut Context<Shell>)) {
+        let number = self.number;
+        self.error = None;
+        self.shell.update(cx, |shell, cx| act(shell, number, cx)).ok();
         cx.notify();
     }
 
@@ -172,8 +205,7 @@ impl MicWindow {
         let slider = Slider::new(&self.size).accessibility_label(format!("Size, {size}"));
         let show = cx.listener(|this, on: &bool, _, cx| this.change(|mic| mic.overlay = *on, cx));
         let bring = cx.listener(|this, _, _, cx| {
-            let number = this.number;
-            this.shell.update(cx, |shell, cx| shell.change_mic(number, Change::Bring, "", cx)).ok();
+            this.ask(cx, |shell, number, cx| shell.change_mic(number, Change::Bring, "", cx));
         });
         let reset = cx.listener(|this, _, _, cx| this.change(|mic| mic.place = None, cx));
         let slider = div()
@@ -203,6 +235,91 @@ impl MicWindow {
     }
 }
 
+impl MicWindow {
+    fn sounds(&self, mic: &Mic, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let play = cx.listener(|this, on: &bool, _, cx| this.change(|mic| mic.sounds = *on, cx));
+        let devices = self.sources.read(cx).outputs();
+        let (this, choices) = (cx.entity(), mic.outputs(&devices));
+        let missing = mic.missing_output(&devices).map(|device| &device.name);
+        let missing = missing.map(|name| format!("{name} is not connected, so nothing is played."));
+        let choices: Vec<_> = choices.into_iter().map(|(at, text)| (mic.plays_on(at.as_ref()), at, text)).collect();
+        let present = choices.iter().find(|(chosen, ..)| *chosen).map(|(.., text)| text.clone()).unwrap_or_default();
+        let output = Button::new("mic-output")
+            .outline()
+            .small()
+            .dropdown_caret(true)
+            .accessibility_label(format!("Output of the sounds: {present}"))
+            .label(present)
+            .dropdown_menu(move |menu, _, _| {
+                choices.iter().cloned().fold(menu, |menu, (chosen, output, text)| {
+                    let this = this.clone();
+                    let choose = move |_: &_, _: &mut Window, cx: &mut App| {
+                        this.update(cx, |this, cx| this.change(|mic| mic.output = output.clone(), cx));
+                    };
+                    menu.item(PopupMenuItem::new(text).checked(chosen).on_click(choose))
+                })
+            });
+        let row = || div().h_flex().flex_wrap().gap_x_6().gap_y_2().text_sm();
+        div()
+            .v_flex()
+            .gap_2()
+            .child(div().font_semibold().child("Sounds"))
+            .child(
+                row()
+                    .child(Switch::new("mic-sounds").label("Play sounds").checked(mic.sounds).on_click(play))
+                    .child(div().h_flex().gap_2().child("Output of the sounds").child(output)),
+            )
+            .children(missing.map(|text| status("mic-output-missing", text, cx.theme().warning)))
+            .child(self.sound(true, "Mute sound", &mic.muted_sound, cx))
+            .child(self.sound(false, "Unmute sound", &mic.live_sound, cx))
+    }
+
+    /// The sound for muted, or for live.
+    fn sound(
+        &self,
+        muted: bool,
+        title: &'static str,
+        file: &Option<String>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let i = muted as usize;
+        let choose = cx.listener(move |this, _, _, cx| {
+            this.ask(cx, |shell, number, cx| shell.choose_sound(number, muted, cx));
+        });
+        let built_in = cx.listener(move |this, _, _, cx| this.change(|mic| *mic.sound_mut(muted) = None, cx));
+        let test = cx.listener(move |this, _, _, cx| {
+            this.ask(cx, |shell, number, cx| shell.change_mic(number, Change::Test(muted), "", cx));
+        });
+        let button = |id: &'static str, text: &'static str| {
+            Button::new((id, i)).small().label(text).accessibility_label(format!("{title}: {text}"))
+        };
+        let word = if file.is_some() { "Own file" } else { "Built-in" };
+        let word = div()
+            .id(("mic-sound", i))
+            .role(Role::Label)
+            .aria_label(format!("{title}: {word}"))
+            .test_support()
+            .w(px(72.))
+            .child(word);
+        let row = div()
+            .h_flex()
+            .gap_3()
+            .text_sm()
+            .child(div().w(px(104.)).child(title))
+            .child(word)
+            .child(button("mic-sound-choose", "Choose…").on_click(choose))
+            .child(button("mic-sound-built-in", "Built-in").disabled(file.is_none()).on_click(built_in))
+            .child(button("mic-sound-test", "Test").on_click(test));
+        let gone = self.gone[i].then(|| {
+            div().id(("mic-sound-gone", i)).test_support().text_sm().text_color(cx.theme().warning).child(FILE_GONE)
+        });
+        div().v_flex().gap_1().child(row).children(gone)
+    }
+}
+
+/// Below a chosen file.
+const FILE_GONE: &str = "The file is missing, so the built-in one is used.";
+
 impl Render for MicWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let close = |event: &KeyDownEvent, window: &mut Window, _: &mut App| {
@@ -213,9 +330,8 @@ impl Render for MicWindow {
         // It is gone just before the window closes.
         let parts = self.settings.read(cx).mics.get(&self.number).map(|mic| {
             let parts = div().v_flex().gap_6().child(self.heading(mic, window, cx));
-            parts.child(self.links(mic, cx)).child(self.overlay(mic, cx))
+            parts.child(self.links(mic, cx)).child(self.overlay(mic, cx)).child(self.sounds(mic, cx))
         });
-        let error = self.error.as_ref().map(|reason| format!("It cannot be saved: {reason}"));
         div()
             .v_flex()
             .size_full()
@@ -224,7 +340,11 @@ impl Render for MicWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(TitleBar::new().child(TITLE))
-            .children(error.map(|error| div().px_4().pt_4().child(status("mic-error", error, cx.theme().danger))))
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| div().px_4().pt_4().child(status("mic-error", error, cx.theme().danger))),
+            )
             .child(div().id("content").v_flex().flex_1().min_h_0().overflow_y_scroll().p_4().children(parts))
     }
 }
@@ -235,7 +355,7 @@ pub mod tests {
     use crate::app::tests::{WithTray, advance, press_on};
     use crate::hotkeys::Target;
     use crate::hotkeys_page::index;
-    use crate::mics::Mic;
+    use crate::mics::{Mic, tests::Folder};
     use crate::mics_page::{self, CHOOSE, Edit, tests::mic};
     use crate::mixer::Line;
     use crate::overlay::Placed;
@@ -523,7 +643,7 @@ pub mod tests {
         assert_eq!(overlay(&app, cx), (false, 300., false));
         let mine = saved(&app)[&1].clone();
         assert_eq!(mine, Mic { overlay: false, size: 300, ..mic(&[MIC]) });
-        assert_eq!(app.tray.menus.borrow()[&1], mine);
+        assert_eq!(app.tray.menus.borrow().mics[&1], mine);
         app.in_mic_window(cx, |window, cx| window.click("mic-bring", cx));
         assert_eq!(app.overlays.brought.take().len(), 1);
 
@@ -573,5 +693,142 @@ pub mod tests {
         assert_eq!(app.in_mic_window(cx, |window, _| window.find("mic-unmute").focused()), Some(true));
         app.in_mic_window(cx, |window, cx| window.press("enter", cx));
         assert_eq!(app.fake.number("Strip[0].Mute"), 0.);
+    }
+
+    /// A short WAV file.
+    fn wav() -> Vec<u8> {
+        let head = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x04\0\0\0";
+        [head.as_slice(), &[128; 4]].concat()
+    }
+
+    /// Each test has a folder of its own: here the settings of all tests would share one.
+    fn open_in_folder(cx: &mut TestAppContext, name: &str) -> (WithTray, Folder) {
+        let folder = Folder::new(name);
+        let app = WithTray::at(cx, folder.beside("settings.toml"), false, |s| {
+            s.tray_notice_shown = true;
+            s.mics = [(1, mic(&[MIC])), (2, mic(&[GAME]))].into();
+        });
+        app.click(cx, mics_page::TITLE);
+        app.click(cx, ("mic-edit", 1usize));
+        (app, folder)
+    }
+
+    fn answer(app: &WithTray, cx: &mut TestAppContext, file: Option<std::path::PathBuf>) {
+        cx.simulate_path_prompt_response(|_| file.map(|file| vec![file]));
+        for _ in 0..3 {
+            app.fake.tick(20);
+            advance(cx, 20);
+        }
+    }
+
+    fn error(app: &WithTray, cx: &mut TestAppContext) -> Option<String> {
+        app.in_mic_window(cx, |window, _| Some(window.try_find("mic-error")?.label()?.to_owned()))
+    }
+
+    /// What is played for live and for muted.
+    fn sounds(app: &WithTray, cx: &mut TestAppContext) -> [String; 2] {
+        app.in_mic_window(cx, |window, _| {
+            [0usize, 1].map(|i| window.find(("mic-sound", i)).label().unwrap().to_owned())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_sounds_are_set_in_the_window_and_in_the_menu(cx: &mut TestAppContext) {
+        let app = open(cx, "sounds", &[&[MIC], &[GAME]]);
+        app.click(cx, ("mic-edit", 1usize));
+        app.connect_outputs(cx, &["Headphones", "Speakers"]);
+        let on =
+            |cx: &mut TestAppContext| app.in_mic_window(cx, |window, _| window.find("mic-sounds").checked().unwrap());
+        let output = |cx: &mut TestAppContext| {
+            app.in_mic_window(cx, |window, _| {
+                let missing = window.try_find("mic-output-missing").and_then(|text| text.label().map(str::to_owned));
+                (window.find("mic-output").label().unwrap().to_owned(), missing)
+            })
+        };
+        assert!(on(cx));
+        app.in_mic_window(cx, |window, cx| window.click("mic-sounds", cx));
+        assert!(!on(cx) && !app.tray.menus.borrow().mics[&1].sounds && app.tray.menus.borrow().mics[&2].sounds);
+        app.act(cx, |shell, _, cx| shell.change_mic(1, Change::Sounds(true), "", cx));
+        assert!(on(cx));
+        assert_eq!(output(cx), ("Output of the sounds: Windows volume mixer".into(), None));
+        // With the keyboard: the second device.
+        app.in_mic_window(cx, |window, cx| press_on(window, "mic-output", "enter", cx));
+        for key in ["down", "down", "enter"] {
+            app.in_mic_window(cx, |window, cx| window.press(key, cx));
+        }
+        assert_eq!(output(cx), ("Output of the sounds: Speakers".into(), None));
+        assert_eq!(app.tray.menus.borrow().mics[&1].output.as_ref().unwrap().id, "id of Speakers");
+        app.connect_outputs(cx, &["Headphones"]);
+        let missing = "Speakers is not connected, so nothing is played.";
+        assert_eq!(output(cx), ("Output of the sounds: Speakers (not connected)".into(), Some(missing.into())));
+        app.connect_outputs(cx, &["Headphones", "Speakers"]);
+        assert_eq!(output(cx).1, None);
+        app.act(cx, |shell, _, cx| shell.change_mic(1, Change::Output(None), "", cx));
+        assert_eq!(output(cx).0, "Output of the sounds: Windows volume mixer");
+        // "Test" mutes nothing.
+        app.heard();
+        for i in [1usize, 0] {
+            app.in_mic_window(cx, |window, cx| window.click(("mic-sound-test", i), cx));
+        }
+        assert_eq!(app.heard(), [(vec![1], true), (vec![1], false)]);
+        assert_eq!(app.fake.take_writes(), [""; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn own_sounds_are_chosen_in_the_window(cx: &mut TestAppContext) {
+        let (app, folder) = open_in_folder(cx, "window-sounds");
+        let from = folder.beside("beep.wav");
+        std::fs::write(&from, wav()).unwrap();
+        let choose = |cx: &mut TestAppContext, i: usize| {
+            app.in_mic_window(cx, |window, cx| window.click(("mic-sound-choose", i), cx));
+        };
+        assert_eq!(sounds(&app, cx), ["Unmute sound: Built-in", "Mute sound: Built-in"]);
+        // The dialog is closed without a choice.
+        choose(cx, 1);
+        answer(&app, cx, None);
+        assert_eq!((app.mic(cx, 1), error(&app, cx)), (mic(&[MIC]), None));
+        choose(cx, 1);
+        answer(&app, cx, Some(from.clone()));
+        let muted = Mic { muted_sound: Some("sound-1.wav".into()), ..mic(&[MIC]) };
+        assert_eq!((app.mic(cx, 1), app.mic(cx, 2)), (muted.clone(), mic(&[GAME])));
+        assert_eq!(sounds(&app, cx), ["Unmute sound: Built-in", "Mute sound: Own file"]);
+        std::fs::remove_file(&from).unwrap();
+        app.in_mic_window(cx, |window, cx| window.click(("mic-sound-test", 1usize), cx));
+        assert_eq!(app.sounds.0.take()[0].file.as_deref(), Some("sound-1.wav"));
+        // One that cannot be used.
+        std::fs::write(&from, "no sound").unwrap();
+        choose(cx, 1);
+        answer(&app, cx, Some(from.clone()));
+        assert_eq!(error(&app, cx).as_deref(), Some("It cannot be used: it is not a WAV file"));
+        assert_eq!(app.mic(cx, 1), muted);
+        // Another mic tray is in the window when the user answers.
+        std::fs::write(&from, wav()).unwrap();
+        choose(cx, 0);
+        assert_eq!(error(&app, cx), None);
+        app.click(cx, ("mic-edit", 2usize));
+        answer(&app, cx, Some(from.clone()));
+        assert_eq!(app.mic(cx, 1).live_sound.as_deref(), Some("sound-2.wav"));
+        assert_eq!(app.mic(cx, 2), mic(&[GAME]));
+        app.click(cx, ("mic-edit", 1usize));
+        assert!(!app.in_mic_window(cx, |window, _| window.try_find(("mic-sound-gone", 1usize)).is_some()));
+        std::fs::remove_file(folder.mic_trays().join("sound-1.wav")).unwrap();
+        app.click(cx, ("mic-edit", 2usize));
+        app.click(cx, ("mic-edit", 1usize));
+        assert!(app.in_mic_window(cx, |window, _| window.try_find(("mic-sound-gone", 1usize)).is_some()));
+        app.in_mic_window(cx, |window, cx| window.click(("mic-sound-built-in", 1usize), cx));
+        assert_eq!(sounds(&app, cx), ["Unmute sound: Own file", "Mute sound: Built-in"]);
+        assert!(!app.in_mic_window(cx, |window, _| window.try_find(("mic-sound-gone", 1usize)).is_some()));
+
+        // Deleted while the dialog is open, and the window gone with it.
+        choose(cx, 1);
+        app.click(cx, ("mic-delete", 1usize));
+        answer(&app, cx, Some(from.clone()));
+        assert_eq!(app.act(cx, |shell, _, cx| shell.settings.read(cx).mics.clone()), [(2, mic(&[GAME]))].into());
+        // Without a window the problem is a notification.
+        app.act(cx, |shell, _, cx| shell.choose_sound(2, true, cx));
+        std::fs::write(&from, "no sound").unwrap();
+        app.tray.take();
+        answer(&app, cx, Some(from));
+        assert_eq!(app.tray.take(), ["It cannot be used: it is not a WAV file"]);
     }
 }

@@ -11,6 +11,8 @@ use std::io::Write as _;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
+/// Beside the settings file. Chosen sounds and pictures are there.
+pub const FOLDER: &str = "mic-trays";
 pub const NUMBERS: RangeInclusive<u16> = 1..=999;
 /// Of an overlay, in percent.
 pub const SIZES: RangeInclusive<u16> = 60..=300;
@@ -111,7 +113,7 @@ fn is_file(name: &str, ending: &str) -> bool {
 }
 
 /// A playback device.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
     pub id: String,
@@ -231,6 +233,28 @@ impl Mic {
         let file = if muted { &self.muted_sound } else { &self.live_sound }.clone();
         Sound { mics: vec![number], muted, file, output: self.output.as_ref().map(|device| device.id.clone()) }
     }
+
+    pub fn sound_mut(&mut self, muted: bool) -> &mut Option<String> {
+        if muted { &mut self.muted_sound } else { &mut self.live_sound }
+    }
+
+    /// Where the sounds can be played, each with its text. `devices` are those that are connected.
+    pub fn outputs(&self, devices: &[Device]) -> Vec<(Option<Device>, String)> {
+        let mixer = (None, "Windows volume mixer".to_owned());
+        let there = devices.iter().map(|device| (Some(device.clone()), device.name.clone()));
+        let missing =
+            self.missing_output(devices).map(|one| (Some(one.clone()), format!("{} (not connected)", one.name)));
+        std::iter::once(mixer).chain(there).chain(missing).collect()
+    }
+
+    pub fn missing_output(&self, devices: &[Device]) -> Option<&Device> {
+        self.output.as_ref().filter(|chosen| devices.iter().all(|device| device.id != chosen.id))
+    }
+
+    /// Whether the sounds are played there.
+    pub fn plays_on(&self, output: Option<&Device>) -> bool {
+        self.output.as_ref().map(|device| &device.id) == output.map(|device| &device.id)
+    }
 }
 
 /// What can mute carries the one it was offered with. With another one it does nothing.
@@ -238,7 +262,7 @@ impl Mic {
 pub struct Stamp(u64);
 
 /// What the user wants from a mic tray.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     /// With what the icon showed.
     Click(State, Stamp),
@@ -251,6 +275,12 @@ pub enum Change {
     /// Brings the overlay onto the screen with the mouse.
     Bring,
     ResetPlace,
+    /// Whether they are played.
+    Sounds(bool),
+    /// Where they are played. `None`: where Windows' volume mixer wants them.
+    Output(Option<Device>),
+    /// Plays the sound for muted, or for live if false.
+    Test(bool),
 }
 
 impl Change {
@@ -260,7 +290,9 @@ impl Change {
             Self::Overlay(on) => mic.overlay = on,
             Self::Size(size) => mic.size = size,
             Self::ResetPlace => mic.place = None,
-            Self::Click(..) | Self::Mute(..) | Self::Bring => (),
+            Self::Sounds(on) => mic.sounds = on,
+            Self::Output(output) => mic.output = output,
+            Self::Click(..) | Self::Mute(..) | Self::Bring | Self::Test(_) => (),
         }
     }
 }
@@ -740,7 +772,7 @@ pub mod tests {
                 let mut rig = Rig::new(&[&[MIC]], [true; 3]);
                 let change = old(rig.stamp(1));
                 event(&mut rig);
-                rig.act(1, change);
+                rig.act(1, change.clone());
                 rig.expect([true; 3], &format!("{name}: {change:?}"));
                 // A new one works.
                 let linked = rig.mics[&1].apply_to.len() == 3;

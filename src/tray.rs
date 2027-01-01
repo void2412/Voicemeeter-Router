@@ -4,7 +4,7 @@
 
 use crate::app::TITLE;
 use crate::mic_art::{self, Rgb};
-use crate::mics::{Change, Mic, Stamp, State};
+use crate::mics::{Change, Device, Mic, Stamp, State};
 use crate::mixer::Connection;
 use crate::startup::Startup;
 use gpui_kit::{App, Window};
@@ -29,7 +29,7 @@ pub const STILL_RUNNING: &str = "Voicemeeter Router is still running. Its icon i
      To end it, right-click the icon and choose Exit.";
 
 /// What the user did with an icon, and what the icons of the mic trays show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Open,
     Exit,
@@ -85,6 +85,14 @@ impl Look {
     }
 }
 
+/// What the menus of the mic trays show besides the state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Menus {
+    pub mics: BTreeMap<u16, Mic>,
+    /// The playback devices that are connected.
+    pub devices: Vec<Device>,
+}
+
 /// The part of the tray that the application needs, so that it can be tested without one.
 pub trait Tray {
     /// Whether the user can see the icon. Without it, the window must not be hidden.
@@ -92,8 +100,7 @@ pub trait Tray {
     fn set_look(&self, look: Look);
     /// All mic trays that have an icon.
     fn set_mics(&self, mics: Vec<MicIcon>);
-    /// What the menus of the mic trays show besides that.
-    fn set_menus(&self, mics: BTreeMap<u16, Mic>);
+    fn set_menus(&self, menus: Menus);
     fn notify(&self, text: &str);
     fn hide(&self, window: &Window, cx: &mut App);
     /// Also brings it to the front.
@@ -112,7 +119,7 @@ struct Shared {
     added: AtomicBool,
     look: Mutex<Option<Look>>,
     mics: Mutex<Vec<MicIcon>>,
-    menus: Mutex<BTreeMap<u16, Mic>>,
+    menus: Mutex<Menus>,
     notices: Mutex<Vec<String>>,
 }
 
@@ -168,8 +175,8 @@ impl Tray for Windows {
         self.post(REFRESH);
     }
 
-    fn set_menus(&self, mics: BTreeMap<u16, Mic>) {
-        *self.shared.menus.lock().unwrap() = mics;
+    fn set_menus(&self, menus: Menus) {
+        *self.shared.menus.lock().unwrap() = menus;
     }
 
     fn notify(&self, text: &str) {
@@ -302,7 +309,7 @@ fn own_entries(startup: bool) -> Vec<Entry> {
 }
 
 /// The entries in the menu of a mic tray. `startup`: whether the application starts with Windows.
-fn entries(mic: &MicIcon, settings: &Mic, startup: bool) -> Vec<Entry> {
+fn entries(mic: &MicIcon, settings: &Mic, devices: &[Device], startup: bool) -> Vec<Entry> {
     let mute = mic.state != State::Muted;
     let change = |text: &str, tick, grey, change| {
         let (text, event) = (text.into(), Some(Event::Mic(mic.number, change)));
@@ -312,6 +319,11 @@ fn entries(mic: &MicIcon, settings: &Mic, startup: bool) -> Vec<Entry> {
         let text = format!("{size}%{}", if size == Mic::default().size { " (default)" } else { "" });
         change(&text, size == settings.size, false, Change::Size(size))
     };
+    let outputs = settings.outputs(devices).into_iter();
+    let mut outputs: Vec<_> = outputs
+        .map(|(output, text)| change(&text, settings.plays_on(output.as_ref()), false, Change::Output(output)))
+        .collect();
+    outputs.insert(1, Entry::Separator);
     vec![
         Entry::Item { text: mic.text(usize::MAX), tick: false, grey: true, bold: false, event: None },
         Entry::Item {
@@ -329,6 +341,16 @@ fn entries(mic: &MicIcon, settings: &Mic, startup: bool) -> Vec<Entry> {
         },
         change("Bring overlay here", false, false, Change::Bring),
         change("Reset overlay position", false, !settings.overlay, Change::ResetPlace),
+        Entry::Separator,
+        change("Play sounds", settings.sounds, false, Change::Sounds(!settings.sounds)),
+        Entry::Sub { text: "Output of the sounds".into(), entries: outputs },
+        Entry::Sub {
+            text: "Test sounds".into(),
+            entries: vec![
+                change("Mute sound", false, false, Change::Test(true)),
+                change("Unmute sound", false, false, Change::Test(false)),
+            ],
+        },
         Entry::Separator,
         item("Mic Tray page", Event::MicPage),
         startup_item(startup),
@@ -829,8 +851,9 @@ impl Thread {
         let entries = match menu {
             Menu::Own => own_entries(startup),
             Menu::Mic(mic) => {
-                let settings = self.icons.shared.menus.lock().unwrap().get(&mic.number).cloned();
-                entries(mic, &settings.unwrap_or_default(), startup)
+                let menus = self.icons.shared.menus.lock().unwrap().clone();
+                let settings = menus.mics.get(&mic.number).cloned().unwrap_or_default();
+                entries(mic, &settings, &menus.devices, startup)
             }
         };
         match self.choose(&entries, x, y) {
@@ -860,7 +883,7 @@ impl Thread {
             _ = DestroyMenu(menu);
             filled?;
             // 0 if the user has chosen nothing.
-            Ok((chosen.0 as usize).checked_sub(1).and_then(|index| events.get(index).copied().flatten()))
+            Ok((chosen.0 as usize).checked_sub(1).and_then(|index| events.get(index).cloned().flatten()))
         }
     }
 }
@@ -880,7 +903,7 @@ unsafe fn fill(menu: HMENU, entries: &[Entry], events: &mut Vec<Option<Event>>) 
                     fill(sub, entries, events)?;
                 }
                 Entry::Item { text, tick, grey, bold, event } => {
-                    events.push(*event);
+                    events.push(event.clone());
                     let tick = if *tick { MF_CHECKED } else { MF_UNCHECKED };
                     let grey = if *grey { MF_GRAYED } else { MF_ENABLED };
                     AppendMenuW(menu, MF_STRING | tick | grey, events.len(), &plain(text))?;
@@ -916,7 +939,7 @@ pub mod fake {
         pub calls: RefCell<Vec<String>>,
         /// Each list of mic trays it was told.
         pub mics: RefCell<Vec<Vec<MicIcon>>>,
-        pub menus: RefCell<BTreeMap<u16, Mic>>,
+        pub menus: RefCell<Menus>,
     }
 
     impl Fake {
@@ -945,8 +968,8 @@ pub mod fake {
         fn set_mics(&self, mics: Vec<MicIcon>) {
             self.mics.borrow_mut().push(mics);
         }
-        fn set_menus(&self, mics: BTreeMap<u16, Mic>) {
-            self.menus.replace(mics);
+        fn set_menus(&self, menus: Menus) {
+            self.menus.replace(menus);
         }
         fn notify(&self, text: &str) {
             self.note(text);
@@ -1200,7 +1223,7 @@ mod tests {
         ] {
             for startup in [false, true] {
                 let mic = mic(1, state);
-                let mut entries = entries(&mic, &Mic::default(), startup);
+                let mut entries = entries(&mic, &Mic::default(), &[], startup);
                 // What a grey entry would do does not matter.
                 if let (None, Some(Entry::Item { event, grey: true, .. })) = (other, entries.get_mut(1)) {
                     *event = None;
@@ -1252,8 +1275,49 @@ mod tests {
                 change("Reset overlay position", false, !overlay, Change::ResetPlace),
                 Entry::Separator,
             ];
-            let entries = entries(&mic(1, Live), &Mic { overlay, size, ..Default::default() }, false);
+            let entries = entries(&mic(1, Live), &Mic { overlay, size, ..Default::default() }, &[], false);
             assert_eq!(entries[3..8], expected);
+        }
+    }
+
+    #[test]
+    fn the_menu_has_the_settings_of_the_sounds() {
+        let change = |text: &str, tick, change| {
+            let (text, event) = (text.to_owned(), Some(Event::Mic(1, change)));
+            Entry::Item { text, tick, grey: false, bold: false, event }
+        };
+        let device = |id: &str, name: &str| Device { id: id.into(), name: name.into() };
+        let (speakers, headphones) = (device("a", "Speakers"), device("b", "Headphones"));
+        // Its name was another one when it was chosen.
+        let renamed = device("a", "Old name");
+        for (sounds, output, chosen, missing) in [
+            (true, None, 0, None),
+            (false, Some(&renamed), 1, None),
+            (true, Some(&headphones), 2, None),
+            (true, Some(&device("c", "Gone")), 3, Some("Gone (not connected)")),
+        ] {
+            let mut outputs = vec![
+                change("Windows volume mixer", chosen == 0, Change::Output(None)),
+                Entry::Separator,
+                change("Speakers", chosen == 1, Change::Output(Some(speakers.clone()))),
+                change("Headphones", chosen == 2, Change::Output(Some(headphones.clone()))),
+            ];
+            outputs.extend(missing.map(|text| change(text, chosen == 3, Change::Output(output.cloned()))));
+            let expected = [
+                change("Play sounds", sounds, Change::Sounds(!sounds)),
+                Entry::Sub { text: "Output of the sounds".into(), entries: outputs },
+                Entry::Sub {
+                    text: "Test sounds".into(),
+                    entries: vec![
+                        change("Mute sound", false, Change::Test(true)),
+                        change("Unmute sound", false, Change::Test(false)),
+                    ],
+                },
+                Entry::Separator,
+            ];
+            let settings = Mic { sounds, output: output.cloned(), ..Default::default() };
+            let entries = entries(&mic(1, Live), &settings, &[speakers.clone(), headphones.clone()], false);
+            assert_eq!(entries[entries.len() - 7..entries.len() - 3], expected);
         }
     }
 
@@ -1262,23 +1326,24 @@ mod tests {
         // Without opening it.
         unsafe {
             let (menu, mut events) = (CreatePopupMenu().unwrap(), Vec::new());
-            let entries = entries(&mic(1, Live), &Mic::default(), false);
+            let entries = entries(&mic(1, Live), &Mic::default(), &[], false);
             fill(menu, &entries, &mut events).unwrap();
             let mut wanted = Vec::new();
             for (place, entry) in entries.iter().enumerate() {
                 match entry {
                     Entry::Separator => (),
-                    Entry::Item { event, .. } => wanted.push((menu, place, *event)),
+                    Entry::Item { event, .. } => wanted.push((menu, place, event.clone())),
                     Entry::Sub { entries, .. } => {
                         let sub = GetSubMenu(menu, place as i32);
-                        wanted.extend(entries.iter().enumerate().map(|(place, entry)| match entry {
-                            Entry::Item { event, .. } => (sub, place, *event),
+                        wanted.extend(entries.iter().enumerate().filter_map(|(place, entry)| match entry {
+                            Entry::Item { event, .. } => Some((sub, place, event.clone())),
+                            Entry::Separator => None,
                             other => panic!("{other:?}"),
                         }));
                     }
                 }
             }
-            assert_eq!(wanted.len(), 17);
+            assert_eq!(wanted.len(), 21);
             for (menu, place, event) in wanted {
                 assert_eq!(events[GetMenuItemID(menu, place as i32) as usize - 1], event);
             }
