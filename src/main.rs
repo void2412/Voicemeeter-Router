@@ -1,6 +1,7 @@
 // No console window beside the application.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod administrator;
 mod app;
 mod buffers;
 mod controls;
@@ -10,8 +11,11 @@ mod flow;
 mod flow_page;
 mod fx;
 mod fx_page;
+mod hotkeys;
+mod hotkeys_page;
 mod icons;
 mod instance;
+mod keys;
 mod logfile;
 mod mixer;
 mod mixer_page;
@@ -39,6 +43,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn main() {
+    if let Some(code) = administrator::start(std::env::args()) {
+        std::process::exit(code);
+    }
     // Before anything else, so that the one before has saved its settings and left Voicemeeter.
     let instance = claim_instance();
     let folder = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(app::TITLE);
@@ -62,6 +69,9 @@ fn main() {
     });
     let (tray, events) = tray.map(|(tray, events)| (Rc::new(tray), events)).unzip();
     let icon = tray.clone();
+    let keys = settings.is_ok().then(keys::Windows::start).and_then(|started| {
+        started.inspect_err(|e| log::error!("hotkeys do not work, because keys cannot be watched: {e}")).ok()
+    });
     let hidden = tray.is_some() && starts_hidden(std::env::args());
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
@@ -95,7 +105,12 @@ fn main() {
                         let mut shell = Shell::new(remote, devices, programs, settings, window, cx);
                         if let Some((tray, events)) = icon.zip(events) {
                             shell.use_tray(tray, hidden);
-                            Shell::follow_tray(events, window, cx);
+                            Shell::follow(events, Shell::tray_event, window, cx);
+                        }
+                        if let Some((keys, events)) = keys {
+                            shell.use_keys(Rc::new(keys));
+                            Shell::follow(events, Shell::key_event, window, cx);
+                            shell.use_permission(Arc::new(administrator::Windows), cx);
                         }
                         shell
                     })

@@ -23,6 +23,9 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoIncrementMTAUsage, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -533,6 +536,28 @@ unsafe fn owned(text: PWSTR) -> String {
         CoTaskMemFree(Some(text.as_ptr().cast()));
         copy
     }
+}
+
+/// The processes of a program.
+pub fn running(program: &Path) -> Vec<u32> {
+    let mut found = Vec::new();
+    // SAFETY: the list is closed once, after its last use.
+    unsafe {
+        let Ok(list) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(list, &mut entry);
+        while more.is_ok() {
+            found.push(entry.th32ProcessID);
+            more = Process32NextW(list, &mut entry);
+        }
+        CloseHandle(list).ok();
+    }
+    found.retain(|process| is_of(*process, program));
+    found
+}
+
+pub fn is_of(process: u32, program: &Path) -> bool {
+    file(process).is_some_and(|file| file.as_os_str().eq_ignore_ascii_case(program))
 }
 
 /// The file of a running program.

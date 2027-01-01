@@ -2,6 +2,7 @@
 
 use crate::buffers::CHOICES;
 use crate::fx::{self, Effect, Type, Values};
+use crate::hotkeys::{self, Hotkey};
 use crate::icons::{self, LineIcon};
 use crate::mixer::{Line, MAX_LEVEL, MIN_LEVEL};
 use crate::remote::{Kind, Output};
@@ -160,7 +161,7 @@ pub struct Return {
 }
 
 /// The entry of a strip or bus in `Settings::formats`.
-fn entry(line: Line) -> String {
+pub fn entry(line: Line) -> String {
     match line {
         Line::Strip(i) => format!("strip-{}", i + 1),
         Line::Bus(i) => format!("bus-{}", i + 1),
@@ -209,6 +210,8 @@ pub struct Settings {
     /// By `Type::Reverb` or `Type::Delay` and by bus. It is kept for the next time one is switched on.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     returns: BTreeMap<Type, BTreeMap<String, Return>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hotkeys: Vec<Hotkey>,
     /// The item that is being edited, with its unsaved values.
     #[serde(skip)]
     pub draft: Option<(String, Effect)>,
@@ -235,6 +238,7 @@ impl Default for Settings {
             effects: BTreeMap::new(),
             uses: BTreeMap::new(),
             returns: BTreeMap::new(),
+            hotkeys: Vec::new(),
             draft: None,
             path: PathBuf::new(),
         }
@@ -305,6 +309,7 @@ impl Settings {
             }
         }
         settings.check_effects().map_err(|e| format!("{}\n\n{e}", path.display()))?;
+        hotkeys::check(&settings.hotkeys).map_err(|e| format!("{}\n\n{e}", path.display()))?;
         settings.words = settings.words.tidy();
         settings.path = path.to_owned();
         Ok(settings)
@@ -686,6 +691,27 @@ mod tests {
     }
 
     #[test]
+    fn hotkeys_are_kept() {
+        let folder = Folder::new("hotkeys");
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        settings.change(|_| ()).unwrap();
+        assert!(!fs::read_to_string(folder.file()).unwrap().contains("hotkeys"));
+        // As in the contract.
+        let text = "[[hotkeys]]\naction = \"push-to-talk\"\nkeys = [\"Ctrl\", \"M\"]\n\
+                    apply_to = [\"strip-2\", \"strip-1/bus-6\"]\n\n\
+                    [[hotkeys]]\naction = \"open-mixer\"\nkeys = [\"F13\"]\n";
+        fs::write(folder.file(), text).unwrap();
+        let mut settings = Settings::load(&folder.file()).unwrap();
+        assert_eq!(settings.hotkeys.len(), 2);
+        settings.change(|_| ()).unwrap();
+        let saved = fs::read_to_string(folder.file()).unwrap();
+        assert!(saved.contains(text), "{saved}");
+        assert_eq!(Settings::load(&folder.file()).unwrap(), settings);
+        settings.change(|s| s.hotkeys.truncate(1)).unwrap();
+        assert_eq!(Settings::load(&folder.file()).unwrap().hotkeys, settings.hotkeys);
+    }
+
+    #[test]
     fn closing_hides_unless_the_file_says_otherwise() {
         let folder = Folder::new("keep-in-tray");
         for (text, keep) in [("hardware_acceleration = true", true), ("keep_in_tray = false", false)] {
@@ -776,12 +802,33 @@ mod tests {
             ("[icons]\nstrip-1 = \"musik\"", "icons.strip-1: \"musik\""),
             ("[buffers]\nvaio-9 = 7168", "buffers.vaio-9"),
             ("[buffers]\nvaio-1 = 7000", "buffers.vaio-1: 7000"),
+            ("[[hotkeys]]\nkeys = [\"M\"]", "action"),
+            ("[[hotkeys]]\naction = \"mute\"", "action = \"mute\""),
+            ("[[hotkeys]]\naction = \"toggle-mute\"\nkeys = [\"Tab\"]", "there is no key \"Tab\""),
+            ("[[hotkeys]]\naction = \"toggle-mute\"\napply_to = [\"strip-9\"]", "there is no \"strip-9\""),
+            (
+                "[[hotkeys]]\naction = \"open-mixer\"\n[[hotkeys]]\naction = \"toggle-mute\"\nkeys = [\"M\", \"m\"]",
+                "hotkeys, number 2: M is there twice",
+            ),
         ] {
             fs::write(folder.file(), text).unwrap();
             let error = Settings::load(&folder.file()).unwrap_err();
             assert!(error.contains(entry) && error.contains("settings.toml"), "{error}");
             assert_eq!(fs::read_to_string(folder.file()).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_failed_hotkey_edit_preserves_the_existing_file() {
+        let folder = Folder::new("hotkey-edit");
+        let file = folder.file();
+        let text = "[[hotkeys]]\naction = 'push-to-talk'\nkeys = ['M']\napply_to = ['strip-1']\n";
+        fs::write(&file, text).unwrap();
+        let mut settings = Settings::load(&file).unwrap();
+        fs::create_dir(file.with_extension("tmp")).unwrap();
+        assert!(settings.change(|s| s.hotkeys.clear()).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(settings, Settings::load(&file).unwrap());
     }
 
     #[test]

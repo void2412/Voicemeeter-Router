@@ -162,6 +162,10 @@ struct Change {
     written: Option<Written>,
     /// Written once more after a new login; the next time it is an error.
     repeated: bool,
+    /// Something was written for it already, which Voicemeeter may still have to carry out.
+    sent: bool,
+    /// Silences, and something was sent before. A report of silence may be from before that, so it does not count at once.
+    overtakes: bool,
 }
 
 /// See "Change of an effect" in data-model.md of spec 003.
@@ -229,6 +233,11 @@ fn clamp(level: f32) -> f32 {
 
 fn is_level(parameter: &str) -> bool {
     parameter.contains("Gain")
+}
+
+/// Whether nothing is heard after this change of a mute or a send.
+fn silences(parameter: &str, value: f32) -> bool {
+    if parameter.ends_with(".Mute") { value != 0.0 } else { value == 0.0 && !is_level(parameter) }
 }
 
 fn vaio_extensions() -> impl Iterator<Item = String> {
@@ -378,7 +387,11 @@ impl Mixer {
 
     /// Whatever is not confirmed yet may have been ignored too.
     fn repeat_all(&mut self) {
-        self.pending.values_mut().for_each(|change| (change.written, change.repeated) = (None, true));
+        for change in self.pending.values_mut() {
+            // A target that was not written yet has both tries left.
+            change.repeated |= change.written.is_some_and(|written| written.value == change.target);
+            change.written = None;
+        }
         self.names.values_mut().for_each(|name| (name.written, name.repeated) = (None, true));
         self.devices.values_mut().for_each(|device| (device.written, device.repeated) = (None, true));
         for change in self.effects.values_mut() {
@@ -417,10 +430,11 @@ impl Mixer {
                 && value == change.target
             {
                 let tolerance = if is_level(&parameter) { 0.1 } else { 0.0 };
-                if now >= due && (reported - value).abs() <= tolerance {
+                let (is_there, late) = ((reported - value).abs() <= tolerance, now > due + CONFIRM);
+                if now >= due && is_there && (late || !change.overtakes) {
                     continue;
                 }
-                if now > due + CONFIRM && !self.repeat(&parameter, change.repeated) {
+                if late && !self.repeat(&parameter, change.repeated) {
                     failed.push(format!("Voicemeeter did not confirm the change of {parameter}."));
                     continue;
                 }
@@ -428,6 +442,8 @@ impl Mixer {
                 let from = change.written.map_or(reported, |written| written.value);
                 let fading = change.written.is_some_and(|written| now < written.due);
                 let (value, fade) = next(&parameter, from, change.target, fading);
+                change.overtakes = change.sent && silences(&parameter, value);
+                change.sent = true;
                 match write(remote, &parameter, from, value, fade) {
                     Ok(()) => change.written = Some(Written { value, due: if fade { now + FADE } else { now } }),
                     Err(-2) => {
@@ -881,7 +897,10 @@ impl Mixer {
     }
 
     pub fn set_cell(&mut self, strip: usize, bus: usize, cell: Cell) {
-        if cell == Cell::Muted && self.connection == Connection::Connected {
+        if self.connection != Connection::Connected {
+            return;
+        }
+        if cell == Cell::Muted {
             self.muted.insert((strip, bus));
         } else {
             self.muted.remove(&(strip, bus));
@@ -1030,7 +1049,9 @@ impl Mixer {
         if self.connection != Connection::Connected || target.is_nan() || self.number(&parameter) == target {
             return;
         }
-        self.pending.entry(parameter).or_insert(Change { target, written: None, repeated: false }).target = target;
+        let new = Change { target, written: None, repeated: false, sent: false, overtakes: false };
+        let change = self.pending.entry(parameter).or_insert(new);
+        (change.target, change.repeated) = (target, false);
     }
 
     /// Messages about failed changes since the last call.
@@ -1617,6 +1638,112 @@ mod tests {
             assert!(!rig.mixer.strip(0).sends[0]);
             assert_eq!(rig.mixer.take_errors(), NOTHING);
         }
+    }
+
+    #[test]
+    fn a_delayed_unmute_is_not_confirmed_by_an_old_mute() {
+        let mut rig = Rig::new(|f| f.put("Strip[0].Mute", 1.));
+        rig.mixer.set_strip_mute(0, false);
+        rig.steps(1);
+        rig.fake.state().deaf = true;
+        rig.mixer.set_strip_mute(0, true);
+        // Voicemeeter has not applied the press yet and ignores the release.
+        for _ in 0..7 {
+            rig.now += Duration::from_millis(20);
+            rig.mixer.step(rig.now);
+        }
+        assert_eq!(rig.fake.take_writes(), ["Strip[0].Mute=0", "Strip[0].Mute=1"]);
+        rig.steps(40);
+        assert_eq!(rig.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[test]
+    fn a_reported_unmute_is_not_retried_over_a_manual_mute() {
+        let mut rig = Rig::new(|_| ());
+        // A short push to mute. Both writes take effect and are read back.
+        rig.mixer.set_strip_mute(0, true);
+        rig.steps(1);
+        rig.mixer.set_strip_mute(0, false);
+        rig.steps(2);
+        assert_eq!(rig.fake.number("Strip[0].Mute"), 0.);
+        rig.fake.put("Strip[0].Mute", 1.);
+        rig.steps(50);
+        assert_eq!(rig.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[test]
+    fn a_retried_unmute_does_not_use_up_the_retry_for_the_release() {
+        let mut rig = Rig::new(|f| f.put("Strip[0].Mute", 1.));
+        rig.fake.state().deaf = true;
+        rig.mixer.set_strip_mute(0, false);
+        rig.steps(28);
+        assert_eq!(rig.fake.take_writes(), ["Strip[0].Mute=0", "Strip[0].Mute=0"]);
+        // The release comes before the next read, on a connection that has gone deaf again.
+        rig.fake.state().deaf = true;
+        rig.mixer.set_strip_mute(0, true);
+        rig.steps(45);
+        assert_eq!(rig.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[test]
+    fn the_first_release_cannot_confirm_the_second_one() {
+        let mut rig = Rig::new(|f| f.put("Strip[0].Mute", 1.));
+        rig.mixer.set_strip_mute(0, false);
+        rig.steps(2);
+        assert_eq!(rig.fake.number("Strip[0].Mute"), 0.);
+        // The first release and the next press are both still in flight.
+        for (mute, ignored) in [(true, false), (false, false), (true, true)] {
+            rig.fake.state().deaf = ignored;
+            rig.mixer.set_strip_mute(0, mute);
+            rig.now += Duration::from_millis(20);
+            rig.mixer.step(rig.now);
+        }
+        // Report the first release alone before tick applies the rest of the queue.
+        rig.fake.put("Strip[0].Mute", 1.);
+        rig.now += Duration::from_millis(20);
+        rig.mixer.step(rig.now);
+        rig.steps(40);
+        assert_eq!(rig.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[test]
+    fn a_release_queued_just_before_another_parameters_reconnect_gets_its_own_retry() {
+        let mut rig = Rig::new(|f| {
+            f.put("Strip[0].Mute", 1.);
+            f.state().ignore.insert("Bus[0].Mute".into());
+        });
+        rig.mixer.set_bus_mute(0, true);
+        rig.steps(26);
+        rig.mixer.set_strip_mute(0, false);
+        rig.steps(1);
+        assert!(rig.mixer.reconnect);
+        // The first write of the release will be after the login for the bus.
+        rig.mixer.set_strip_mute(0, true);
+        rig.steps(1);
+        assert_eq!(rig.fake.number("Strip[0].Mute"), 0.);
+        rig.fake.state().ignore.insert("Strip[0].Mute".into());
+        rig.steps(1);
+        rig.fake.state().ignore.clear();
+        rig.steps(45);
+        assert_eq!(rig.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[test]
+    fn an_ignored_release_does_not_keep_logging_in() {
+        let mut rig = Rig::new(|f| {
+            f.state().ignore.insert("Strip[0].Mute".into());
+        });
+        rig.mixer.set_strip_mute(0, true);
+        for _ in 0..150 {
+            rig.mixer.set_strip_mute(0, true);
+            rig.steps(1);
+            if !rig.mixer.take_errors().is_empty() {
+                break;
+            }
+        }
+        rig.steps(150);
+        assert_eq!(rig.fake.state().reconnects, 1);
+        assert_eq!(rig.fake.take_writes(), ["Strip[0].Mute=1", "Strip[0].Mute=1"]);
     }
 
     #[test]

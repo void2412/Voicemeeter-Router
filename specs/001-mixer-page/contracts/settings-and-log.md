@@ -53,6 +53,12 @@ vaio-6 = 7168
 [formats.strip-6]
 bits = 24
 rate = 48000
+
+# What keys do in every program. Actions, names of keys and rules: contract of spec 006.
+[[hotkeys]]
+action = "push-to-talk"
+keys = ["Ctrl", "M"]
+apply_to = ["strip-2", "strip-1/bus-6"]
 ```
 
 - A missing file or entry means the default. The file is created when the user first changes something.
@@ -80,6 +86,8 @@ One line for each event, in local time:
 ```
 
 - Every write is logged, including each step of a fade the application makes itself.
+- What a hotkey mutes is logged as every other write. How many hotkeys there are and the part with administrator rights:
+  [contract of spec 006](../../006-hotkeys-page/contracts/external-interfaces.md#log). Keys are never logged.
 - When the log reaches 1 MB, at start or while running, it is renamed to `voicemeeter-router.old.log`, replacing
   the previous one, and a new one is started.
 - A warning is written when two 20 ms steps are more than 50 ms apart.
