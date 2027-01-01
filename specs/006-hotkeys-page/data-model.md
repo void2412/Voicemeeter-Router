@@ -62,9 +62,9 @@ that they begin nothing again. In the same way, a key that is down already when 
 | When | Then also |
 |---|---|
 | Windows calls a held key "up" without having reported its release (locked, sleep, a program with more rights in front) | The key counts as up. Concerns the hotkeys with this key |
-| The list of hotkeys changes | Targets of a complete "Push to talk" that were not targets of one before are muted. The others stay as they are |
+| The list of hotkeys changes | Keys that are down count for no hotkey until they were released, also not for a new one. Targets of a complete "Push to talk" that were not targets of one before are muted. The others stay as they are |
 | Keys are being chosen | Nothing acts until that ends |
-| Voicemeeter is gone | Nothing is written, and the state is forgotten |
+| Voicemeeter is gone | Nothing is written, muted cells stay shown as muted, and the state is forgotten |
 | The application ends | One more write to Voicemeeter |
 
 **Connected** (at the start, or Voicemeeter comes back): all targets of complete "Push to talk" hotkeys are muted.

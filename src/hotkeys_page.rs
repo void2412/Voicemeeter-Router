@@ -43,12 +43,15 @@ pub struct HotkeysPage {
 
 impl EventEmitter<Choosing> for HotkeysPage {}
 
-/// "Mic (Hardware In 1)", or "Mic in Stream (B2)" for a cell.
+/// "Mic (Hardware In 1)", or "Mic in Stream (B2)" for a cell. With the place of the strip if its name is there twice.
 fn name(target: Target, mixer: &Mixer) -> String {
     match target {
         Target::Line(line) => place(line, mixer),
         Target::Cell(strip, bus) => {
-            format!("{} in {}", mixer.title(Line::Strip(strip)), place(Line::Bus(bus), mixer))
+            let strip = Line::Strip(strip);
+            let title = mixer.title(strip);
+            let title = if mixer.others_named(strip, &title).is_empty() { title } else { place(strip, mixer) };
+            format!("{title} in {}", place(Line::Bus(bus), mixer))
         }
     }
 }
@@ -547,6 +550,16 @@ pub mod tests {
         }
         app.press(cx, "Space");
         assert_eq!(app.fake.take_writes(), ["Bus[6].Mute=1"], "hotkeys act again");
+    }
+
+    #[gpui_kit::test]
+    fn cells_on_strips_with_the_same_name_are_distinguishable(cx: &mut TestAppContext) {
+        let app = open(cx, "same-name", vec![hotkey(PushToTalk, ["F13"], &[IN_B2])]);
+        app.fake.put_text("Strip[1].Label", "Mic");
+        advance(cx, 40);
+        app.click(cx, ("hotkey-targets", 0usize));
+        let cells = [0, 1].map(|strip| label(&app, cx, ("hotkey-target", index(Target::Cell(strip, 6)))));
+        assert_ne!(cells[0], cells[1]);
     }
 
     #[gpui_kit::test]

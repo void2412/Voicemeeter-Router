@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, VK_SHIFT};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE,
     RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -212,12 +212,17 @@ struct Watcher {
     held: Vec<Key>,
     /// Chosen keys that were down before they were chosen. They count after their release.
     early: Vec<Key>,
+    /// Went down after the last look. Windows may not know it yet, so the next look leaves them out.
+    fresh: Vec<Key>,
+    /// Chosen keys that are down, with the side: there are two of Ctrl, Shift, Alt and Win.
+    sides: Vec<(Key, u16)>,
     recorder: Option<Recorder>,
 }
 
 impl Watcher {
     fn watch(&mut self, keys: Vec<Key>, is_down: impl Fn(Key) -> bool) {
         self.held.retain(|key| keys.contains(key));
+        self.sides.retain(|(key, _)| keys.contains(key));
         self.early.retain(|key| keys.contains(key));
         self.early.extend(keys.iter().filter(|key| !self.chosen.contains(key) && is_down(**key)));
         self.chosen = keys;
@@ -225,6 +230,17 @@ impl Watcher {
 
     fn choose(&mut self, on: bool, is_down: impl Fn(Key) -> bool) {
         self.recorder = on.then(|| Recorder::new(is_down));
+    }
+
+    /// A key that is there twice is up when both are.
+    fn side(&mut self, key: Key, side: u16, down: bool) -> Vec<Event> {
+        self.sides.retain(|other| *other != (key, side));
+        if down && self.chosen.contains(&key) {
+            self.sides.push((key, side));
+        } else if self.sides.iter().any(|(other, _)| *other == key) {
+            return Vec::new();
+        }
+        self.key(key, down)
     }
 
     /// Windows repeats a key while it is held; that is no other press.
@@ -241,6 +257,7 @@ impl Watcher {
         } else if self.chosen.contains(&key) && self.held.contains(&key) != down {
             if down {
                 self.held.push(key);
+                self.fresh.push(key);
                 events.push(Event::Down(key));
             } else {
                 self.held.retain(|held| *held != key);
@@ -253,9 +270,12 @@ impl Watcher {
 
     /// Finds releases that Windows has not reported.
     fn look(&mut self, is_down: impl Fn(Key) -> bool) -> Vec<Event> {
+        let fresh = std::mem::take(&mut self.fresh);
         self.early.retain(|key| is_down(*key));
-        let (held, up) = std::mem::take(&mut self.held).into_iter().partition(|key| is_down(*key));
+        let is_held = |key: &Key| fresh.contains(key) || is_down(*key);
+        let (held, up): (_, Vec<_>) = std::mem::take(&mut self.held).into_iter().partition(is_held);
         self.held = held;
+        self.sides.retain(|(key, _)| !up.contains(key));
         up.into_iter().map(Event::Guess).collect()
     }
 
@@ -271,6 +291,7 @@ impl Watcher {
 }
 
 const RI_KEY_BREAK: u16 = 1;
+const RI_KEY_E0: u16 = 2;
 /// The button, and its flags for "down" and "up".
 const BUTTONS: [(u16, u32, u32); 3] = [
     (0x04, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP),
@@ -394,14 +415,9 @@ unsafe extern "system" fn handle(window: HWND, message: u32, wparam: WPARAM, lpa
 impl Listener {
     fn handle(&self, message: u32, wparam: WPARAM, lparam: LPARAM) {
         let mut watcher = self.watcher.borrow_mut();
+        let was_held = watcher.is_held();
         let events = match message {
-            WM_INPUT => {
-                let events = read(HRAWINPUT(lparam.0 as *mut c_void), &mut watcher);
-                if events.iter().any(|event| matches!(event, Event::Down(_))) {
-                    self.look_later();
-                }
-                events
-            }
+            WM_INPUT => read(HRAWINPUT(lparam.0 as *mut c_void), &mut watcher),
             WM_TIMER if wparam.0 == LOOK => {
                 let events = watcher.look(Key::is_down);
                 if !watcher.is_held() {
@@ -412,9 +428,6 @@ impl Listener {
             }
             NEW_KEYS => {
                 watcher.watch(self.wanted.lock().unwrap().clone(), Key::is_down);
-                if watcher.is_held() {
-                    self.look_later();
-                }
                 Vec::new()
             }
             CHOOSE => {
@@ -423,15 +436,14 @@ impl Listener {
             }
             _ => return,
         };
+        // Not anew with each press, or other presses would put off finding a missed release.
+        if !was_held && watcher.is_held() {
+            // SAFETY: the timer belongs to the window of this thread.
+            unsafe { SetTimer(Some(self.window), LOOK, LOOK_MS, None) };
+        }
         self.listen(watcher.needs());
         // Fails only while the application ends.
         events.into_iter().for_each(|event| _ = self.events.send(event));
-    }
-
-    /// Begins anew with each press: programs that check keys themselves can keep Windows from knowing at once that it is down.
-    fn look_later(&self) {
-        // SAFETY: the timer belongs to the window of this thread.
-        unsafe { SetTimer(Some(self.window), LOOK, LOOK_MS, None) };
     }
 
     /// Lets Windows report the keyboard and the mouse, whatever program is in front, or stops that.
@@ -460,8 +472,10 @@ fn read(input: HRAWINPUT, watcher: &mut Watcher) -> Vec<Event> {
             return Vec::new();
         }
         if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
-            let changed = read_key(raw.data.keyboard.VKey, raw.data.keyboard.Flags);
-            changed.map_or_else(Vec::new, |(key, down)| watcher.key(key, down))
+            let (code, flags, make) = (raw.data.keyboard.VKey, raw.data.keyboard.Flags, raw.data.keyboard.MakeCode);
+            // Both Win keys have a code of their own. Only the place on the keyboard tells both Shift keys apart.
+            let side = if code == VK_SHIFT.0 { make } else { code | (flags & RI_KEY_E0) << 8 };
+            read_key(code, flags).map_or_else(Vec::new, |(key, down)| watcher.side(key, side, down))
         } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
             let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
             read_buttons(flags).flat_map(|(key, down)| watcher.key(key, down)).collect()
@@ -637,6 +651,19 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_stays_down_until_both_sides_are_released() {
+        let mut watcher = watcher(["Ctrl"]);
+        let mut ctrl = |flags| {
+            let (key, down) = read_key(17, flags).unwrap();
+            watcher.side(key, flags & RI_KEY_E0, down)
+        };
+        assert_eq!(ctrl(0), [Down(key("Ctrl"))]);
+        assert_eq!(ctrl(2), []);
+        assert_eq!(ctrl(RI_KEY_BREAK), [], "right Ctrl is still held");
+        assert_eq!(ctrl(RI_KEY_BREAK | 2), [Up(key("Ctrl"))]);
+    }
+
+    #[test]
     fn a_missed_release_is_guessed() {
         let (m, ctrl) = (key("M"), key("Ctrl"));
         let mut watcher = watcher(["Ctrl", "M"]);
@@ -648,8 +675,31 @@ mod tests {
         // The real release comes after all, and later another press.
         assert_eq!(watcher.key(m, false), []);
         assert_eq!(watcher.key(m, true), [Down(m)]);
-        assert_eq!(watcher.look(|_| false), [Guess(ctrl), Guess(m)]);
+        // Windows may not know of a new press yet.
+        assert_eq!(watcher.look(|_| false), [Guess(ctrl)]);
+        assert_eq!(watcher.look(|_| false), [Guess(m)]);
         assert!(!watcher.is_held());
+    }
+
+    #[test]
+    fn other_presses_do_not_put_off_a_guess() {
+        let (m, f13) = (key("M"), key("F13"));
+        let mut watcher = watcher(["M", "F13"]);
+        watcher.key(f13, true);
+        assert_eq!(watcher.look(|_| false), []);
+        watcher.key(m, true);
+        assert_eq!(watcher.look(|_| false), [Guess(f13)]);
+    }
+
+    #[test]
+    fn a_guess_forgets_both_sides() {
+        let (ctrl, mut watcher) = (key("Ctrl"), watcher(["Ctrl"]));
+        watcher.side(ctrl, 0, true);
+        watcher.side(ctrl, RI_KEY_E0, true);
+        watcher.look(|_| true);
+        assert_eq!(watcher.look(|_| false), [Guess(ctrl)]);
+        assert_eq!(watcher.side(ctrl, 0, true), [Down(ctrl)]);
+        assert_eq!(watcher.side(ctrl, 0, false), [Up(ctrl)]);
     }
 
     #[test]

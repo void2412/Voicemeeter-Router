@@ -819,6 +819,19 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_hotkey_edit_preserves_the_existing_file() {
+        let folder = Folder::new("hotkey-edit");
+        let file = folder.file();
+        let text = "[[hotkeys]]\naction = 'push-to-talk'\nkeys = ['M']\napply_to = ['strip-1']\n";
+        fs::write(&file, text).unwrap();
+        let mut settings = Settings::load(&file).unwrap();
+        fs::create_dir(file.with_extension("tmp")).unwrap();
+        assert!(settings.change(|s| s.hotkeys.clear()).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(settings, Settings::load(&file).unwrap());
+    }
+
+    #[test]
     fn failed_save_changes_nothing() {
         let folder = Folder::new("failed");
         let mut settings = Settings::load(&folder.file()).unwrap();

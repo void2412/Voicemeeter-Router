@@ -27,6 +27,8 @@ pub const MAX_LEVEL: f32 = 12.0;
 /// The most a per-bus level moves in one step: the whole range in 300 ms.
 const MAX_STEP: f32 = 4.8;
 const CONFIRM: Duration = Duration::from_millis(500);
+/// How long Voicemeeter may still report the value from before a change that was replaced at once.
+const STALE: Duration = Duration::from_millis(100);
 /// Voicemeeter must open the device first.
 const CONFIRM_DEVICE: Duration = Duration::from_secs(5);
 /// Larger changes of a bus are faded by Voicemeeter.
@@ -428,8 +430,17 @@ impl Mixer {
                 let from = change.written.map_or(reported, |written| written.value);
                 let fading = change.written.is_some_and(|written| now < written.due);
                 let (value, fade) = next(&parameter, from, change.target, fading);
+                // Back to the value from before: a report of it does not confirm this change yet.
+                let replaces = change.written.is_some() && !is_level(&parameter);
+                let wait = if fade {
+                    FADE
+                } else if replaces {
+                    STALE
+                } else {
+                    Duration::ZERO
+                };
                 match write(remote, &parameter, from, value, fade) {
-                    Ok(()) => change.written = Some(Written { value, due: if fade { now + FADE } else { now } }),
+                    Ok(()) => change.written = Some(Written { value, due: now + wait }),
                     Err(-2) => {
                         self.connection = Connection::Disconnected;
                         return true;
@@ -881,7 +892,10 @@ impl Mixer {
     }
 
     pub fn set_cell(&mut self, strip: usize, bus: usize, cell: Cell) {
-        if cell == Cell::Muted && self.connection == Connection::Connected {
+        if self.connection != Connection::Connected {
+            return;
+        }
+        if cell == Cell::Muted {
             self.muted.insert((strip, bus));
         } else {
             self.muted.remove(&(strip, bus));

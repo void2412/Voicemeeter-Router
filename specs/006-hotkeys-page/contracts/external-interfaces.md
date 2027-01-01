@@ -77,7 +77,7 @@ The second process accepts nothing else from a program without administrator rig
 | Keys, none | Choose keys |
 | Keys, while choosing | Press keys… (Esc: cancel) |
 | Applies to, none | Choose what it applies to |
-| Applies to | The names, such as "Mic (Hardware In 1), Mic in Stream (B2)" |
+| Applies to | The names, such as "Mic (Hardware In 1), Mic in Stream (B2)". If another strip or bus has the name of the strip: "Mic (Hardware In 1) in Stream (B2)" |
 | Button at the end of a line | Delete |
 | Push to talk, when targets are chosen | Muted from now on, except while you hold the keys. |
 | Notes | Same keys as another hotkey. · Also acts while you write. |

@@ -375,11 +375,10 @@ impl Shell {
     /// Before the application ends: nothing stays open because its release comes too late.
     fn let_go(&mut self, cx: &mut App) {
         let commands = self.hotkeys.let_go();
-        if !commands.is_empty() {
-            self.mute(commands, cx);
-            let now = cx.background_executor().now();
-            self.mixer.update(cx, |mixer, _| mixer.step(now));
-        }
+        self.mute(commands, cx);
+        // Also without commands: the mute of the last release may not be written yet.
+        let now = cx.background_executor().now();
+        self.mixer.update(cx, |mixer, _| mixer.step(now));
     }
 
     /// Takes over changed hotkeys, and mutes what is for talking when Voicemeeter is there.
@@ -1698,6 +1697,99 @@ pub mod tests {
         assert_eq!(app.fake.take_writes(), [""; 0]);
         app.set_hotkeys(cx, &[talk, hotkey(Action::PushToTalk, ["F14"], &[IN_B1, STREAM])]);
         assert_eq!(app.fake.take_writes(), ["Bus[6].Mute=1"], "the cell is off already");
+    }
+
+    #[gpui_kit::test]
+    fn exit_flushes_a_release_before_the_next_step(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "key-release-exit", false, |s| {
+            s.hotkeys = vec![hotkey(Action::PushToTalk, ["F13"], &[MIC])];
+        });
+        app.press(cx, "F13");
+        app.fake.tick(20);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 0.);
+        app.act(cx, |shell, window, cx| {
+            shell.key_event(keys::Event::Up(key("F13")), window, cx);
+            shell.exit(window, cx);
+        });
+        assert_eq!(app.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[gpui_kit::test]
+    fn a_late_unmute_cannot_hide_an_ignored_release(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "key-late", false, |s| {
+            s.hotkeys = vec![hotkey(Action::PushToTalk, ["F13"], &[MIC])];
+        });
+        app.press(cx, "F13");
+        app.fake.state().deaf = true;
+        // The old mute is still reported for two steps after the release.
+        app.shell
+            .update(cx, |shell, cx| {
+                let commands = shell.hotkeys.release(key("F13"), false);
+                shell.mute(commands, cx);
+            })
+            .unwrap();
+        advance(cx, 40);
+        assert_eq!(app.fake.take_writes(), ["Strip[0].Mute=1", "Strip[0].Mute=0", "Strip[0].Mute=1"]);
+        app.fake.tick(20);
+        advance(cx, 900);
+        app.fake.tick(20);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[gpui_kit::test]
+    fn a_guessed_release_retries_an_ignored_mute(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "key-deaf", true, |s| {
+            s.hotkeys = vec![hotkey(Action::PushToTalk, ["F13"], &[MIC])];
+        });
+        app.press(cx, "F13");
+        app.fake.tick(20);
+        advance(cx, 40);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 0.);
+        app.fake.state().deaf = true;
+        app.event(cx, keys::Event::Guess(key("F13")));
+        advance(cx, 900);
+        app.fake.tick(20);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[gpui_kit::test]
+    fn an_unreadable_talk_target_is_muted_when_it_returns(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "key-missing", false, |s| {
+            s.hotkeys = vec![hotkey(Action::PushToTalk, ["F13"], &[MIC])];
+        });
+        app.press(cx, "F13");
+        app.fake.tick(20);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 0.);
+        app.fake.state().unreadable.insert("Strip[0].Mute".into());
+        advance(cx, 40);
+        app.fake.take_writes();
+        app.release(cx, "F13");
+        assert!(app.fake.take_writes().is_empty());
+        app.fake.state().unreadable.clear();
+        advance(cx, 60);
+        app.fake.tick(20);
+        assert_eq!(app.fake.number("Strip[0].Mute"), 1.);
+    }
+
+    #[gpui_kit::test]
+    fn offline_presses_leave_muted_cells_visible(cx: &mut TestAppContext) {
+        let app = WithTray::new(cx, "key-offline-cell", false, |s| {
+            s.hotkeys = vec![hotkey(Action::ToggleMute, ["F13"], &[IN_B1])];
+        });
+        app.fake.put("Strip[0].B1", 1.);
+        advance(cx, 40);
+        app.press(cx, "F13");
+        app.release(cx, "F13");
+        let cell = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| shell.mixer.read(cx).cell(0, 5);
+        assert_eq!(app.act(cx, cell), Cell::Muted);
+        app.fake.state().online = false;
+        advance(cx, 40);
+        app.press(cx, "F13");
+        app.release(cx, "F13");
+        app.fake.state().online = true;
+        advance(cx, 40);
+        assert_eq!(app.fake.take_writes(), ["Strip[0].B1=0"]);
+        assert_eq!(app.act(cx, cell), Cell::Muted);
     }
 
     #[gpui_kit::test]

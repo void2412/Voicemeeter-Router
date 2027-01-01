@@ -99,9 +99,11 @@ Windows → thread in keys.rs → channel → Shell → rules in hotkeys.rs → 
 - The thread has a window that is never shown. With at least one complete hotkey it asks Windows for raw input: of keyboards, and of mice only
   if a mouse button is used, because every movement would be reported too. Without a hotkey it asks for nothing (FR-020).
 - A key that is not chosen is dropped as the first thing. Nothing else of it is looked at (FR-011).
-- While a chosen key is held, and only then, the thread asks Windows every 100 ms whether it is still down. Windows says "up" when the screen is
+- While a chosen key is held, and only then, the thread asks Windows every 100 ms whether it is still down. Other presses do not put that off, and a
+  key that went down after the last question is left out once, because Windows may not know it yet. So a missed release is found within 200 ms. Windows says "up" when the screen is
   locked and when a program with more rights is in front. So one rule covers every release that is missed (FR-016).
   Such an "up" is reported as a guess: it mutes "Push to talk", and never unmutes anything.
+- Ctrl, Shift, Alt and Win are there twice. Such a key is up when both are.
 - Not on the thread of the tray icon: an open menu stops that one.
 
 ### The rules (`hotkeys.rs`)
@@ -109,11 +111,13 @@ Windows → thread in keys.rs → channel → Shell → rules in hotkeys.rs → 
 - State: the held keys, the active hotkeys, and what "Push to mute" has muted itself. They ask through a function whether something is muted. Input: key down, key up (reported or guessed), new list, connected. Output: a list of
   commands, "mute this", "unmute this", "show this page". Tables in [data-model.md](./data-model.md#what-a-press-and-a-release-do).
 - A hotkey begins only if the key just pressed is one of its keys. So releasing Ctrl of Ctrl+M does not begin a hotkey M.
+- A mute that replaces an unmute before Voicemeeter has reported that one is confirmed after 100 ms at the earliest. Otherwise the old report, still
+  "muted", would count as the confirmation, and a mute that Voicemeeter ignored would not be repeated.
 - `Shell` carries the commands out with `set_strip_mute`, `set_bus_mute` and `set_cell`, and looks for "connected" in its 20 ms step.
 
 ### Before the end
 
-- `Shell` lets go of all active hotkeys and lets `Mixer` write once more. This happens when `Shell` goes away (×, "Exit") and when the application is
+- `Shell` lets go of all active hotkeys and lets `Mixer` write once more, also if none is active: the last release may not be written yet. This happens when `Shell` goes away (×, "Exit") and when the application is
   told to quit (second start, signing out).
 - After a crash, "Push to talk" stays open until the next start. Nothing in the application can prevent that.
 

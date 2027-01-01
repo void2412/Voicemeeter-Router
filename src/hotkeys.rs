@@ -156,6 +156,8 @@ pub struct State {
     hotkeys: Vec<Hotkey>,
     /// Their keys that are down.
     held: Vec<Key>,
+    /// Their keys that were down when the list changed. They count after their release.
+    early: Vec<Key>,
     /// The hotkeys that have begun and are not released, by their place in `hotkeys`.
     active: Vec<usize>,
     /// What "Push to mute" has muted and opens again.
@@ -183,7 +185,8 @@ impl State {
         let before = self.talk_targets();
         self.hotkeys = complete().cloned().collect();
         let keys = self.keys();
-        self.held.retain(|key| keys.contains(key));
+        self.early.append(&mut self.held);
+        self.early.retain(|key| keys.contains(key));
         let new = self.talk_targets().into_iter().filter(|target| !before.contains(target));
         commands.extend(new.map(|target| Command::Mute(target, true)));
         Some(commands)
@@ -204,7 +207,7 @@ impl State {
 
     pub fn press(&mut self, key: Key, is_muted: impl Fn(Target) -> bool) -> Vec<Command> {
         let is_known = self.hotkeys.iter().any(|hotkey| hotkey.keys.contains(&key));
-        if !is_known || self.held.contains(&key) {
+        if !is_known || self.held.contains(&key) || self.early.contains(&key) {
             return Vec::new();
         }
         self.held.push(key);
@@ -234,6 +237,7 @@ impl State {
     /// `guessed`: Windows says that the key is up, but has not reported its release. The user may still hold it.
     pub fn release(&mut self, key: Key, guessed: bool) -> Vec<Command> {
         self.held.retain(|held| *held != key);
+        self.early.retain(|early| *early != key);
         let over: Vec<_> = self.active.iter().copied().filter(|i| self.hotkeys[*i].keys.contains(&key)).collect();
         let mut commands = Vec::new();
         over.into_iter().for_each(|i| self.end(i, !guessed, &mut commands));
@@ -650,6 +654,19 @@ pub mod tests {
         rig.set(MIC, false);
         rig.tap("F14");
         rig.expect([(MIC, true)]);
+    }
+
+    #[test]
+    fn a_new_talk_combination_waits_for_an_already_watched_key_to_go_up() {
+        let other = hotkey(OpenMixer, ["Ctrl", "M"], &[]);
+        let mut rig = Rig::new(std::slice::from_ref(&other));
+        rig.press("Ctrl");
+        rig.change(&[other, hotkey(PushToTalk, ["Ctrl", "T"], &[MIC])]);
+        rig.press("T");
+        rig.expect([(MIC, true)]);
+        rig.release("Ctrl");
+        rig.press("Ctrl");
+        rig.expect([(MIC, false)]);
     }
 
     #[test]
